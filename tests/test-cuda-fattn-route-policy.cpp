@@ -1,9 +1,12 @@
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
+#include "../ggml/src/ggml-cuda/fattn-kvarn-geometry-policy.h"
 #include "../ggml/src/ggml-cuda/fattn-kvarn-route-policy.h"
 
 static std::string read_file(const std::string & path) {
@@ -43,6 +46,16 @@ static size_t count_occurrences(const std::string & text, const std::string & ne
         ++count;
     }
     return count;
+}
+
+template<int D>
+static bool expect_split_shapes(const std::vector<std::array<int, 4>> & expected) {
+    std::vector<std::array<int, 4>> actual;
+    ggml_cuda_kvarn_visit_split_shapes<D>([&](auto shape) {
+        actual.push_back({shape.gqa, shape.split_tokens, shape.nwarps, shape.q_tile});
+        return false;
+    });
+    return expect(actual == expected, "KVarN split decode must preserve the tuned candidates and tie order");
 }
 
 int main(int argc, char ** argv) {
@@ -314,16 +327,23 @@ int main(int argc, char ** argv) {
                  unpack_pair.find("uint64_t packed") != std::string::npos &&
                  count_occurrences(unpack_pair, "ggml_cuda_fattn_kvarn_decode_unpack<BITS>") == 0,
         "packed 3/5/6-bit pairs must share one word load instead of scalar reloads");
-    const std::string d128_decode = slice_between(kvarn_decode,
-            "} else if constexpr (D == 128) {",
-            "if (!best.use_split || best.n_splits <= 1)");
-    ok &= expect(!d128_decode.empty() &&
-                 d128_decode.find("decode_consider<D, 2, 64, 4") != std::string::npos &&
-                 d128_decode.find("decode_consider<D, 4, 64, 4") != std::string::npos,
-        "D128 split decode must offer exact GQA2/GQA4 CTA shapes");
-    ok &= expect(d128_decode.find("decode_consider<D, 2, 128, 8") != std::string::npos &&
-                 d128_decode.find("decode_consider<D, 4, 128, 8") != std::string::npos,
-        "D128 split decode must offer parallel split-128 CTA shapes");
+    ok &= expect_split_shapes<64>({
+        { 4, 64, 4, 1 }, { 4, 128, 8, 1 }, { 4, 128, 4, 1 },
+        { 6, 64, 4, 1 }, { 8, 64, 4, 1 }, { 6, 128, 8, 1 },
+        { 8, 128, 8, 1 }, { 6, 128, 4, 1 }, { 8, 128, 4, 1 },
+    });
+    ok &= expect_split_shapes<128>({
+        { 2, 64, 4, 1 }, { 4, 64, 4, 1 }, { 2, 128, 8, 1 },
+        { 4, 128, 8, 1 }, { 6, 64, 4, 1 }, { 8, 64, 4, 1 },
+    });
+    ok &= expect_split_shapes<256>({
+        { 6, 64, 8, 1 }, { 8, 64, 8, 1 }, { 6, 128, 8, 1 },
+        { 8, 128, 8, 1 }, { 6, 128, 8, 2 }, { 6, 128, 8, 3 },
+    });
+    ok &= expect_split_shapes<512>({
+        { 6, 64, 8, 1 }, { 8, 64, 8, 1 }, { 6, 64, 16, 1 },
+        { 8, 64, 16, 1 },
+    });
     ok &= expect(kvarn_decode.find("n_kv < 4096") == std::string::npos &&
                  kvarn_decode.find("n_kv < 32768") == std::string::npos &&
                  kvarn_decode.find("ggml_cuda_kvarn_geometry_work") != std::string::npos,
