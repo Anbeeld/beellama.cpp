@@ -1915,6 +1915,10 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
         return false;
     }
 
+    if (params.n_chunks >= 0) {
+        n_chunk = std::min(n_chunk, params.n_chunks);
+    }
+
     const int n_ctx_i = static_cast<int>(n_ctx);
     const int n_batch = std::max(1, std::min(n_ctx_i, params.n_batch));
     const int num_batches = (n_ctx_i + n_batch - 1) / n_batch;

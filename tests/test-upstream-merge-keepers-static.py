@@ -287,10 +287,17 @@ def main() -> None:
         raise AssertionError("DFlash must rotate injected K for both base and ISWA quantized caches")
     if dflash.count("Vcur = llama_mul_mat_hadamard(ctx0, Vcur") != 2:
         raise AssertionError("DFlash must rotate injected V for both base and ISWA quantized caches")
-    injection = dflash.split("// KV cache injection", 1)[1].split("// tok_embd from the target model", 1)[0]
-    if injection.count("build_kv_store(") != 2:
+    store, injection = dflash.split("void llama_model_dflash::graph_base::store_inject_kv(", 1)[1].split(
+        "// KV cache injection", 1
+    )
+    injection = injection.split("ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens", 1)[0]
+    if store.count("build_kv_store(") != 2:
         raise AssertionError("DFlash base and iSWA injection must use the generic body+exact-tail KV store helper")
-    if "->cpy_k(" in injection or "->cpy_v(" in injection:
+    require(store, "inp_attn_iswa->get_tail_idxs(is_swa)", "DFlash iSWA injection must pass its subcache tail rows")
+    require(store, "self_tail_idxs", "DFlash base injection must pass its tail rows")
+    if injection.count("store_inject_kv(Kcur, Vcur, il)") != 2:
+        raise AssertionError("DFlash fused and layer-local injections must share the tail-aware store")
+    if any(call in store or call in injection for call in ("->cpy_k(", "->cpy_v(")):
         raise AssertionError("DFlash injection must not bypass exact-tail storage with direct body-only writes")
 
     server_context = (ROOT / "tools/server/server-context.cpp").read_text(encoding="utf-8")

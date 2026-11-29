@@ -75,6 +75,7 @@ int main(int argc, char ** argv) {
     const std::string kvarn = read_file(root + "/ggml/src/ggml-cuda/fattn-kvarn-dispatch.cu");
     const std::string cuda_backend = read_file(root + "/ggml/src/ggml-cuda/ggml-cuda.cu");
     const std::string cmake = read_file(root + "/ggml/CMakeLists.txt");
+    const std::string cuda_common_cmake = read_file(root + "/ggml/cmake/common.cmake");
     const std::string cuda_cmake = read_file(root + "/ggml/src/ggml-cuda/CMakeLists.txt");
     const std::string hip_cmake = read_file(root + "/ggml/src/ggml-hip/CMakeLists.txt");
     const std::string musa_cmake = read_file(root + "/ggml/src/ggml-musa/CMakeLists.txt");
@@ -422,8 +423,11 @@ int main(int argc, char ** argv) {
         "CMake must retain exactly the 15-pair default KVarN fast-decode policy without HALF");
     ok &= expect(count_occurrences(release, "-DGGML_CUDA_KVARN=ON") == 4,
         "all Linux/Windows CUDA and ROCm release builds must explicitly enable KVarN");
-    ok &= expect(hip_cmake.find("ggml_cuda_select_kvarn_fast_decode_sources") != std::string::npos &&
-                 musa_cmake.find("ggml_cuda_select_kvarn_fast_decode_sources") != std::string::npos &&
+    ok &= expect(cuda_cmake.find("ggml_cuda_fattn_instances(") != std::string::npos &&
+                 hip_cmake.find("ggml_cuda_fattn_instances(") != std::string::npos &&
+                 musa_cmake.find("ggml_cuda_fattn_instances(") != std::string::npos &&
+                 cuda_common_cmake.find("ggml_cuda_select_kvarn_fast_decode_sources(KVARN_SRCS") != std::string::npos &&
+                 cuda_common_cmake.find("list(APPEND SRCS ${KVARN_SRCS})") != std::string::npos &&
                  cmake.find("GGML_CUDA_KVARN_ALL_PAIR_COUNT 36") != std::string::npos &&
                  cmake.find("_selected_pair_count EQUAL _expected_pair_count") != std::string::npos,
         "shared CUDA/HIP/MUSA configuration must validate the selected KVarN pair matrix");

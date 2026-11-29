@@ -443,6 +443,7 @@ struct server_slot {
             return nullptr;
         }
 
+        const int64_t t_start = ggml_time_us();
         std::vector<uint8_t> speculative_state;
         common_speculative_get_state(spec, id, speculative_state);
         constexpr llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_SELF_CONTAINED;
@@ -476,7 +477,11 @@ struct server_slot {
             return nullptr;
         }
 
-        return prompt_cache.insert(prompt, std::move(data));
+        auto * saved = prompt_cache.insert(prompt, std::move(data));
+        if (saved) {
+            SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        }
+        return saved;
     }
 
     bool prompt_load(
@@ -1838,16 +1843,7 @@ private:
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
 
-        if (!params_base.model_alias.empty()) {
-            // backward compat: use first alias as model name
-            model_name = *params_base.model_alias.begin();
-        } else if (!params_base.model.get_name().empty()) {
-            model_name = params_base.model.get_name();
-        } else {
-            // fallback: derive model name from file name
-            auto model_path = std::filesystem::path(params_base.model.path);
-            model_name = model_path.filename().string();
-        }
+        model_name = server_get_model_name(params_base);
 
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
@@ -2037,21 +2033,60 @@ private:
         return res;
     }
 
+    // Save idle slots to RAM before releasing their unified KV cells.
+    void cache_idle_slots(int32_t id_slot_keep = -1) {
+        if (!params_base.cache_idle_slots || !prompt_cache) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            if (slot.id != id_slot_keep && !slot.is_processing()) {
+                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
+
+                if (slot.prompt_save(*prompt_cache)) {
+                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                    prompt_cache->update();
+                    // KVarN can reject a snapshot while another sequence owns its stream.
+                    if (params_base.kv_unified) {
+                        // [TAG_IDLE_SLOT_CLEAR]
+                        slot.prompt_clear();
+                    }
+                }
+            }
+        }
+    }
+
     // Call only when the task is sure to launch on this slot.
     void update_prompt_cache(server_slot & slot, const server_task & task) {
         if (!prompt_cache || task.is_stateless() || !task.params.cache_prompt) {
             return;
         }
+        SRV_TRC("%s", "updating prompt cache\n");
+        const auto lora = get_task_lora(task);
+        const uint32_t rollback_limit = uses_mtp() ? 0 : UINT32_MAX;
+        const int32_t reuse_alignment = prompt_reuse_alignment();
         const int64_t t_start = ggml_time_us();
-        int64_t t_phase = ggml_time_us();
+        int64_t t_phase = t_start;
         const auto * admitted = slot.prompt_save(*prompt_cache);
         slot.stats.cache_ram_save_ms = (ggml_time_us() - t_phase) / 1000.0;
 
         t_phase = ggml_time_us();
         if (!slot.prompt_load(*prompt_cache, task.tokens,
                     prompt_live_native_restorable(slot, task.tokens),
-                    prompt_reuse_alignment(), get_task_lora(task), admitted, uses_mtp() ? 0 : UINT32_MAX)) {
+                    reuse_alignment, lora, admitted, rollback_limit)) {
             slot.prompt_clear();
+
+            // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+            // the cache entry is kept on failure, so free those slots and retry once
+            if (params_base.kv_unified && params_base.cache_idle_slots) {
+                cache_idle_slots(slot.id);
+
+                SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+
+                if (!slot.prompt_load(*prompt_cache, task.tokens, 0, reuse_alignment, lora, nullptr, rollback_limit)) {
+                    slot.prompt_clear();
+                }
+            }
         }
         slot.stats.cache_ram_load_ms = (ggml_time_us() - t_phase) / 1000.0;
 
@@ -3387,7 +3422,8 @@ private:
                     const int id_task = task.id;
 
                     const int64_t t_slot_start = ggml_time_us();
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task));
+                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task),
+                            prompt_cache.get(), uses_mtp() ? 0 : UINT32_MAX);
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3447,28 +3483,7 @@ private:
                         break; // drop the task
                     }
 
-                    if (params_base.cache_idle_slots) {
-                        for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
-                                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
-
-                                const bool saved = slot.prompt_save(*prompt_cache);
-                                if (saved) {
-                                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                                    prompt_cache->update();
-                                }
-
-                                // A unified sequence may be cleared only after its complete
-                                // target/draft state was durably admitted to the RAM cache.
-                                // KVarN deliberately rejects a per-sequence snapshot while
-                                // another logical sequence owns the shared stream.
-                                if (params_base.kv_unified && saved) {
-                                    // [TAG_IDLE_SLOT_CLEAR]
-                                    slot.prompt_clear();
-                                }
-                            }
-                        }
-                    }
+                    cache_idle_slots();
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
@@ -4891,7 +4906,9 @@ private:
 
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
-                        if (batch.size() + slot.task->n_tokens() > n_batch) {
+                        // with non-causal attention the whole batch must fit in one ubatch, see llama_decode
+                        const int32_t n_batch_max = llama_get_causal_attn(ctx_tgt) ? n_batch : std::min(n_batch, n_ubatch);
+                        if (batch.size() + slot.task->n_tokens() > n_batch_max) {
                             return;
                         }
                     }
@@ -6478,6 +6495,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "build_info",                  meta.build_info },
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
+        { "ui_agent",                    params.ui_agent },
     };
 
     if (!params.server_connect_code.empty()) {
@@ -6943,7 +6961,7 @@ void server_routes::init_routes() {
         // models that answer after the audio hold a conversation, see server-realtime.h
         // live transcription: Voxtral Realtime (no chat), or an "asr" model in a session opened with ?intent=transcription
         const bool live_asr = !ctx_server.asr_prompt.empty() && req.get_param("intent") == "transcription";
-        if (ctx_server.mtmd_cap.audio_stream && ctx_server.mtmd_cap.chat && !live_asr) {
+        if (ctx_server.mtmd_cap.audio_duplex || (ctx_server.mtmd_cap.audio_stream && ctx_server.mtmd_cap.chat && !live_asr)) {
             server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab}, conn);
             return;
         }
@@ -7299,7 +7317,7 @@ void server_routes::init_routes() {
         }
 
         const json body = json::parse(req.body);
-        const auto questions = decision.parse_questions(body);
+        const auto questions = decision.parse_questions(body, meta->has_inp_audio);
         const size_t set_size = decision.set_size(questions);
 
         std::vector<raw_buffer> files;

@@ -83,10 +83,12 @@ int main(int argc, char ** argv) {
                  instances.find("if (GGML_CUDA_FA_ALL_QUANTS)") != std::string::npos &&
                  instances.find("foreach (TYPE_V IN LISTS FA_TYPES)") != std::string::npos,
         "the compiled default and ALL modes must use the validated CMake pair lists");
-    ok &= expect(fattn.find("#if defined(GGML_CUDA_FA_ALL_QUANTS)") != std::string::npos &&
-                 fattn.find("return true;", fattn.find("#if defined(GGML_CUDA_FA_ALL_QUANTS)")) != std::string::npos &&
-                 fattn.find("ggml_cuda_fattn_default_quant_pair(type_K, type_V)") != std::string::npos,
-        "runtime compiled-pair gate must select all pairs in ALL mode and enforce the default quant policy otherwise");
+    const std::string vec_gate = slice_between(fattn, "#define FATTN_VEC_CASE(", "#define FATTN_VEC_CASES_ALL_D(");
+    ok &= expect(instances.find("IN_LIST FA_COMBINATIONS") != std::string::npos &&
+                 instances.find("add_compile_definitions(${COMBINATION_DEF}=${COMPILED})") != std::string::npos &&
+                 vec_gate.find("if constexpr (GGML_CUDA_FA_##type_K_case##_##type_V_case)") != std::string::npos &&
+                 fattn.find("return ggml_cuda_get_fattn_vec_case(128, type_K, type_V) != nullptr;") != std::string::npos,
+        "vector dispatch must honor the compiled-pair definition from the same CMake list that selects the sources");
 
 
     const int group_sizes[] = { 1, 2, 2, 2, 2, 2 };

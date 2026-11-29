@@ -31,7 +31,7 @@ static ggml_type gguf_type_from_wire(int32_t type) {
         case 144: return GGML_TYPE_Q6_0;
         // Internal FP8 ID 49 is not a GGUF wire ID.
         case GGML_TYPE_F8_E4M3: return GGML_TYPE_COUNT;
-        default: return static_cast<ggml_type>(type);
+        default: return type >= 0 && type < GGML_TYPE_COUNT ? static_cast<ggml_type>(type) : GGML_TYPE_COUNT;
     }
 }
 
@@ -345,24 +345,6 @@ struct gguf_reader {
         return true;
     }
 
-    bool read(enum ggml_type & dst) const {
-        int32_t tmp = -1;
-        if (!read(tmp)) {
-            return false;
-        }
-        dst = ggml_type(tmp);
-        return true;
-    }
-
-    bool read(enum gguf_type & dst) const {
-        int32_t tmp = -1;
-        if (!read(tmp)) {
-            return false;
-        }
-        dst = gguf_type(tmp);
-        return true;
-    }
-
     bool read(std::string & dst) const {
         uint64_t size = 0;
         if (!read(size)) {
@@ -578,7 +560,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
         for (int64_t i = 0; ok && i < n_kv; ++i) {
             std::string key;
-            gguf_type   type     = gguf_type(-1);
+            int32_t     type     = -1;
             bool        is_array = false;
             uint64_t    n        = 1;
 
@@ -749,12 +731,15 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         {
             int32_t wire_type = -1;
             ok = ok && gr.read(wire_type);
+            if (!ok) {
+                break;
+            }
             info.t.type = gguf_type_from_wire(wire_type);
 
             // check that tensor type is within defined range
             if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
-                    __func__, info.t.name, info.t.type, GGML_TYPE_COUNT);
+                    __func__, info.t.name, wire_type, GGML_TYPE_COUNT);
                 ok = false;
                 break;
             }

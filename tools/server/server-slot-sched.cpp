@@ -383,15 +383,15 @@ bool server_prompt_restore_transaction(
             restore_target, restore_draft, restore_speculative).success;
 }
 
-bool server_prompt_cache::load(
-        server_prompt & prompt,
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(
+        const server_prompt & prompt,
         const server_tokens & tokens_new,
         size_t live_native_restorable_tokens,
         int32_t reuse_alignment,
-        const server_prompt_cache_state_io & io,
         const server_prompt_cache_state * excluded,
         uint32_t native_rollback_limit,
-        const std::vector<common_adapter_lora_info> * lora_new) {
+        const std::vector<common_adapter_lora_info> * lora_new,
+        size_t & lexical_tokens) const {
     const auto live_plan = server_prompt_plan_reuse(
             prompt, tokens_new, reuse_alignment, live_native_restorable_tokens, false);
 
@@ -404,7 +404,8 @@ bool server_prompt_cache::load(
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
-    auto it_best = states.end();
+    lexical_tokens = 0;
+    auto it_best = states.cend();
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -442,16 +443,47 @@ bool server_prompt_cache::load(
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
 
+            lexical_tokens = lcp_cur;
             it_best = it;
         }
     }
 
-    if (it_best != states.end()) {
-        ++restore_attempts;
+    if (it_best != states.cend()) {
         SRV_TRC(" - found better restorable prompt with n = %zu, f_keep = %.3f, f_sim = %.3f\n",
                 restorable_best, f_keep_best, f_sim_best);
+    }
 
-        auto & data = it_best->data;
+    return it_best;
+}
+
+bool server_prompt_cache::has_better(
+        const server_prompt & prompt,
+        const server_tokens & tokens_new,
+        size_t live_native_restorable_tokens,
+        int32_t reuse_alignment,
+        uint32_t native_rollback_limit,
+        const std::vector<common_adapter_lora_info> & lora_new) const {
+    size_t lexical_tokens = 0;
+    return find_better(prompt, tokens_new, live_native_restorable_tokens, reuse_alignment,
+            nullptr, native_rollback_limit, &lora_new, lexical_tokens) != states.cend();
+}
+
+bool server_prompt_cache::load(
+        server_prompt & prompt,
+        const server_tokens & tokens_new,
+        size_t live_native_restorable_tokens,
+        int32_t reuse_alignment,
+        const server_prompt_cache_state_io & io,
+        const server_prompt_cache_state * excluded,
+        uint32_t native_rollback_limit,
+        const std::vector<common_adapter_lora_info> * lora_new) {
+    size_t lexical_tokens = 0;
+    const auto it_best = find_better(prompt, tokens_new, live_native_restorable_tokens, reuse_alignment,
+            excluded, native_rollback_limit, lora_new, lexical_tokens);
+    if (it_best != states.cend()) {
+        ++restore_attempts;
+
+        const auto & data = it_best->data;
         if (data.main.empty() ||
                 io.has_draft != !data.drft.empty() ||
                 (!io.has_speculative && !data.spec.empty()) ||
@@ -468,6 +500,10 @@ bool server_prompt_cache::load(
             return false;
         }
 
+        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
+        if (lexical_tokens == it_best->prompt.tokens.size()) {
+            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+        }
         prompt = it_best->prompt.clone();
         ++restore_successes;
     }
@@ -475,20 +511,12 @@ bool server_prompt_cache::load(
     return true;
 }
 
-bool server_prompt_cache::load(
-        server_prompt & prompt,
-        const server_tokens & tokens_new,
-        llama_context * ctx_tgt,
-        llama_context * ctx_dft,
-        common_speculative * spec,
-        int32_t id_slot,
-        size_t live_native_restorable_tokens,
-        int32_t reuse_alignment,
-        const server_prompt_cache_state * excluded,
-        server_prompt_restore_timings * timings,
-        uint32_t native_rollback_limit,
-        const std::vector<common_adapter_lora_info> * lora_new) {
+static uint32_t prompt_cache_native_rollback_limit(
+        llama_context * ctx_tgt, llama_context * ctx_dft, uint32_t native_rollback_limit) {
     const auto recurrent_rollback = [](llama_context * ctx) -> uint32_t {
+        if (!ctx) {
+            return UINT32_MAX;
+        }
         const auto * model = llama_get_model(ctx);
         if (!llama_model_is_recurrent(model) && !llama_model_is_hybrid(model)) {
             // Body-backed attention can plan a deep historical truncation even
@@ -505,7 +533,23 @@ bool server_prompt_cache::load(
     if (rollback != UINT32_MAX) {
         ++rollback;
     }
-    native_rollback_limit = std::min(native_rollback_limit, rollback);
+    return std::min(native_rollback_limit, rollback);
+}
+
+bool server_prompt_cache::load(
+        server_prompt & prompt,
+        const server_tokens & tokens_new,
+        llama_context * ctx_tgt,
+        llama_context * ctx_dft,
+        common_speculative * spec,
+        int32_t id_slot,
+        size_t live_native_restorable_tokens,
+        int32_t reuse_alignment,
+        const server_prompt_cache_state * excluded,
+        server_prompt_restore_timings * timings,
+        uint32_t native_rollback_limit,
+        const std::vector<common_adapter_lora_info> * lora_new) {
+    native_rollback_limit = prompt_cache_native_rollback_limit(ctx_tgt, ctx_dft, native_rollback_limit);
     constexpr llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_SELF_CONTAINED;
     server_prompt_cache_state_io io {
         /*.has_draft =*/ ctx_dft != nullptr,
@@ -623,7 +667,9 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
-server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora) const {
+server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task,
+        const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache,
+        uint32_t native_rollback_limit) const {
     const server_slot_info * ret = nullptr;
 
     bool update_cache = false;
@@ -701,7 +747,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
 
         if (ret != nullptr) {
-            const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size();
+            // empty slot: nothing to keep, avoid 0/0
+            const float f_keep = ret->prompt->tokens.size() > 0 ?
+                (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size() : 0.0f;
 
             if (task.id_slot == -1) {
                 SLT_INF(*ret, "selected slot by restorable prefix, n_restorable = %zu, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
@@ -732,8 +780,18 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         return {};
     }
 
-    // cache prompts only for the tasks that reuse them
-    update_cache = update_cache && !task.is_stateless() && task.params.cache_prompt;
+    if (!prompt_cache || task.is_stateless() || !task.params.cache_prompt) {
+        return { ret->id, false };
+    }
+
+    // Even a usable live prefix can be shorter than a restorable RAM snapshot.
+    if (!update_cache && !prompt_cache->states.empty()) {
+        const size_t live = server_prompt_live_native_restorable(
+                *ret->prompt, task.tokens, ret->ctx_tgt, ret->ctx_dft, ret->id);
+        const uint32_t rollback = prompt_cache_native_rollback_limit(
+                ret->ctx_tgt, ret->ctx_dft, native_rollback_limit);
+        update_cache = prompt_cache->has_better(*ret->prompt, task.tokens, live, ret->reuse_alignment, rollback, lora);
+    }
 
     return { ret->id, update_cache };
 }

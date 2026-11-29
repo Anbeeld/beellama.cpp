@@ -521,6 +521,10 @@ BeeLlama v0.3.x sessions and its v11 KVarN state are intentionally incompatible
 with the v0.4.0 cache type IDs and logical-record format. Restore fails closed;
 there is no compatibility reinterpretation or migration shim.
 
+Recurrent rollback contexts that use GDN replay require replay-format state.
+Restoring an older snapshot-format file into one of these contexts fails
+before changing the live cache. Reprocess the prompt to regenerate the state.
+
 Restore is transactional for both host and on-device readers. Tensor writes and
 KVarN metadata remain private until the complete frame, dimensions, layer set,
 and payload lengths validate; any error cancels staged work and leaves the live

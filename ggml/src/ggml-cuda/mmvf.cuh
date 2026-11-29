@@ -13,4 +13,4 @@ void ggml_cuda_op_mul_mat_vec_f(
 
 bool ggml_cuda_mmvf_rhs_compatible(const ggml_tensor * src1);
 
-bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, const ggml_tensor * src1, int64_t ne11);
+bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, const ggml_tensor * src1, int64_t ne11, bool mul_mat_id);

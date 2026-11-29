@@ -302,6 +302,14 @@ struct server_prompt_cache {
 
     bool erase(const server_prompt_cache_state * entry);
 
+    bool has_better(
+            const server_prompt & prompt,
+            const server_tokens & tokens_new,
+            size_t live_native_restorable_tokens,
+            int32_t reuse_alignment,
+            uint32_t native_rollback_limit,
+            const std::vector<common_adapter_lora_info> & lora_new) const;
+
     bool load(
             server_prompt & prompt,
             const server_tokens & tokens_new,
@@ -330,6 +338,16 @@ struct server_prompt_cache {
 
 private:
     server_prompt_cache_state * admit(server_prompt_cache_state && candidate);
+
+    std::list<server_prompt_cache_state>::const_iterator find_better(
+            const server_prompt & prompt,
+            const server_tokens & tokens_new,
+            size_t live_native_restorable_tokens,
+            int32_t reuse_alignment,
+            const server_prompt_cache_state * excluded,
+            uint32_t native_rollback_limit,
+            const std::vector<common_adapter_lora_info> * lora_new,
+            size_t & lexical_tokens) const;
 };
 
 
@@ -370,5 +388,8 @@ struct server_slot_sched {
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 
     // lora: the lora config of the task
-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora) const;
+    // prompt_cache: nullptr if disabled
+    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task,
+            const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache,
+            uint32_t native_rollback_limit) const;
 };

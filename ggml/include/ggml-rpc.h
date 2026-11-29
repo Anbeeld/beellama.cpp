@@ -7,12 +7,12 @@ extern "C" {
 #endif
 
 // Bee operation IDs differ from upstream. Reject incompatible peers at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    11
+#define RPC_PROTO_MAJOR_VERSION    12
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT has changed - update RPC protocol version");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16
