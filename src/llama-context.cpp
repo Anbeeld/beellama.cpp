@@ -1691,7 +1691,7 @@ float * llama_context::get_logits_ith(int32_t i) {
 }
 
 llama_token llama_context::get_compact_greedy_ith(int32_t i) const {
-    if (!greedy_device_logits || i < 0 || i >= n_outputs) {
+    if (!greedy_device_logits || i < 0 || (uint32_t) i >= n_outputs) {
         return LLAMA_TOKEN_NULL;
     }
     static_assert(sizeof(llama_token) == sizeof(float));
