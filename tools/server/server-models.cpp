@@ -2232,7 +2232,10 @@ void server_models_routes::init_routes() {
     };
 
     this->get_router_models = [this](const server_http_req & req) {
-        GGML_UNUSED(req);
+        bool reload = !req.get_param("reload", "").empty();
+        if (reload) {
+            models.load_models();
+        }
         auto res = std::make_unique<server_http_res>();
         json models_json = json::array();
         auto all_models = models.get_all_meta();
@@ -2355,13 +2358,6 @@ void server_models_routes::init_routes() {
             {"data", models_json},
             {"object", "list"},
         });
-        return res;
-    };
-
-    this->post_router_models_reload = [this](const server_http_req &) {
-        auto res = std::make_unique<server_http_res>();
-        models.load_models();
-        res_ok(res, {{"success", true}});
         return res;
     };
 

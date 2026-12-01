@@ -4,6 +4,7 @@
 
 - Updated the llama.cpp base to `918fe468d` and ggml to 1.1.1. Upstream changes include Inkling 2 draft support, indexed FlashAttention bias, target-size quantization, and server prompt-cache fixes.
 - The RPC wire protocol is now 12.0.0. Use matching BeeLlama builds on the RPC client and server.
+- Router preset reload now uses upstream's `GET /models?reload=1` and returns the refreshed model list. The Bee-specific `POST /models/reload` route was removed.
 
 ## v0.5.0
 

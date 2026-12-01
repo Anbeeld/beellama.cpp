@@ -552,7 +552,6 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     ctx_http.post("/models",               ex_wrapper(models_routes->post_router_models));
     ctx_http.post("/models/load",          ex_wrapper(models_routes->post_router_models_load));
     ctx_http.post("/models/unload",        ex_wrapper(models_routes->post_router_models_unload));
-    ctx_http.post("/models/reload",        ex_wrapper(models_routes->post_router_models_reload));
     ctx_http.get ("/models/sse",           ex_wrapper(models_routes->get_router_models_sse));
     ctx_http.del ("/models",               ex_wrapper(models_routes->del_router_models));
 

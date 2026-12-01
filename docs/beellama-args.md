@@ -302,11 +302,10 @@ N-gram-only modes do not create a draft context.
 capabilities. Matching upstream, each entry's `status` exposes the child argv
 (`status.args`) and, for preset-backed models, the resolved INI preset
 (`status.preset`) with sensitive options stripped; these may contain local
-paths for custom-path preset models. It ignores former reload query parameters.
-Refresh model sources
-with `POST /models/reload`; when `--api-key` is configured this mutation
-requires the same `Authorization: Bearer ...` or `X-Api-Key` authentication as
-other non-public routes. `--hf-token` is a sensitive option: router children
+paths for custom-path preset models. Use `GET /models?reload=1` to refresh model
+sources and return the updated list. When `--api-key` is configured, model
+listing and reload requests require `Authorization: Bearer ...` or `X-Api-Key`.
+`--hf-token` is a sensitive option: router children
 receive it through `HF_TOKEN`, never through argv or serialized presets.
 
 See [INI presets](preset.md) for syntax, inheritance, remote presets, and a Bee

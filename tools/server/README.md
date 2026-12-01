@@ -2288,8 +2288,7 @@ Listing all models in cache. The model metadata will also include a field to ind
 }
 ```
 
-`GET /models` is read-only. Query parameters cannot refresh, load, unload, or
-autoload models. Matching upstream, each entry's `status` exposes the child
+`GET /models` without a reload query only lists models. Each entry's `status` exposes the child
 argv (`status.args`) and, for preset-backed models, the resolved INI preset
 (`status.preset`); sensitive options such as `--hf-token` and `--api-key` are
 stripped from both. Note that `status.args`/`status.preset` may contain local
@@ -2297,10 +2296,10 @@ filesystem paths for preset models defined with custom paths. When a model is
 loaded, non-conflicting public metadata from the child `/v1/models` response
 may be included.
 
-To rescan model sources, use `POST /models/reload`. This may unload a running
-model whose source was updated or removed and add or update unloaded models.
-The route goes through normal API-key authentication; configure `--api-key` for
-a protected router and send `Authorization: Bearer TOKEN` (or `X-Api-Key`).
+Use `GET /models?reload=1` to rescan model sources and return the updated list.
+This may unload a running model whose source was updated or removed and add or
+update unloaded models. When `--api-key` is configured, requests to `/models`
+and `/v1/models` require `Authorization: Bearer TOKEN` or `X-Api-Key`.
 
 Each object in `data` has the same `architecture` object as [`GET /v1/models`](#get-v1models-openai-compatible-model-info-api) of a direct server. The server computes both arrays offline. It does not load the model, download files, or run inference. `output_modalities` comes from the GGUF metadata, plus `audio` when the projector file can generate speech. `input_modalities` comes from the projector file. A native decision model shows `decisions` before its first load, after unload, and while it sleeps:
 

@@ -456,7 +456,7 @@ def test_router_api_key_required():
 
 
 def test_router_reload_models():
-    """GET is read-only and authenticated POST reloads the preset exactly once."""
+    """An explicit reload returns the updated preset in the model list."""
     global server
 
     preset_path = os.path.join(TMP_DIR, "test_reload.ini")
@@ -477,7 +477,7 @@ def test_router_reload_models():
 
     auth_headers = {"Authorization": f"Bearer {server.api_key}"}
 
-    ids = _get_model_ids()
+    ids = _get_model_ids(headers=auth_headers)
     assert "model-reload-a" in ids
     assert "model-reload-b" in ids
 
@@ -492,24 +492,7 @@ def test_router_reload_models():
         )
 
     try:
-        get_res = server.make_request("GET", "/models?reload=1")
-        assert get_res.status_code == 200
-        ids = {item["id"] for item in get_res.body.get("data", [])}
-        assert "model-reload-a" in ids, "GET must not mutate the model registry"
-        assert "model-reload-c" not in ids, "GET must not reload the preset"
-
-        unauth = server.make_request("POST", "/models/reload", data={})
-        assert unauth.status_code == 401
-        wrong = server.make_request(
-            "POST", "/models/reload", data={}, headers={"Authorization": "Bearer wrong"}
-        )
-        assert wrong.status_code == 401
-
-        reload_res = server.make_request("POST", "/models/reload", data={}, headers=auth_headers)
-        assert reload_res.status_code == 200
-        assert reload_res.body.get("success") is True
-
-        ids = _get_model_ids()
+        ids = _get_model_ids(is_reload=True, headers=auth_headers)
         assert "model-reload-a" not in ids, "removed model should no longer appear"
         assert "model-reload-b" in ids, "unchanged model should still appear"
         assert "model-reload-c" in ids, "newly added model should appear"
