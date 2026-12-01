@@ -1098,7 +1098,7 @@ int main() {
         sweep.adaptive_n_max = 0;
         sweep.observe_profit_timing(0, 0, 0, 0.0f, 30.0f, 0.0f, 30.0f);
 
-        const int expected_order[] = {4, 8, 12, 15, 2, 3, 1, 5, 7, 9, 11, 13, 14, 6, 10};
+        const int expected_order[] = {3, 2, 4, 1, 8, 12, 15, 5, 7, 9, 11, 13, 14, 6, 10};
         for (int i = 0; i < 14; ++i) {
             const int depth = expected_order[i];
             assert(sweep.profit_next_off_probe_depth(15, 3) == depth);
@@ -1159,6 +1159,77 @@ int main() {
         assert(failed.profit_off_probe_failures == 0);
         assert(failed.profit_next_off_probe_depth(8, 2) == 8);
         assert(failed.profit_off_probe_interval() == 4);
+    }
+
+    // Probe depths are held through graph warmup, then measured before changing depth.
+    {
+        server_adaptive_dm_state scheduled;
+        scheduled.apply_profit_recommendation(0);
+        for (int i = 0; i < 5; ++i) {
+            assert(scheduled.schedule_profit_depth(15, 15) == 0);
+            const int next = scheduled.complete_profit_cycle(15, 0, 0, 0, 0, 0.0f, 0.0f, 10.0f);
+            assert(scheduled.profit_baseline.samples == std::max(0, i - 1));
+            assert(next == (i == 4 ? 3 : -1));
+        }
+        scheduled.apply_profit_recommendation(3);
+        for (int i = 0; i < scheduled.profit_active_min_samples(15) + 2; ++i) {
+            assert(scheduled.schedule_profit_depth(15, 15) == 3);
+            scheduled.complete_profit_cycle(15, 3, 3, 3, 4, 1.0f, 1.0f, 10.0f);
+        }
+        for (int i = 0; i < scheduled.profit_candidate_min_samples(15) + 2; ++i) {
+            assert(scheduled.schedule_profit_depth(15, 15) == 6);
+            const int next = scheduled.complete_profit_cycle(15, 6, 6, 4, 5, 1.0f, 1.0f, 5.0f);
+            assert(scheduled.profit_depth[6].samples == std::max(0, i - 1));
+            assert(i >= scheduled.profit_candidate_min_samples(15) + 1 || next == -1);
+        }
+        assert(scheduled.schedule_profit_depth(15, 15) == 3);
+    }
+
+    {
+        server_adaptive_dm_state scheduled;
+        scheduled.dm_profit_baseline_interval = 1;
+        scheduled.apply_profit_recommendation(15);
+        for (int i = 0; i < scheduled.dm_profit_min_samples; ++i) {
+            scheduled.observe_profit_timing(0, 0, 0, 0.0f, 10.0f, 0.0f, 10.0f);
+        }
+        observe_profit_cycle(scheduled, 15, 15, 0, 20.0f);
+        assert(scheduled.schedule_profit_depth(15, 15) == 0);
+        for (int i = 0; i < 5; ++i) {
+            assert(scheduled.schedule_profit_depth(15, 15) == 0);
+            scheduled.complete_profit_cycle(15, 0, 0, 0, 1, 0.0f, 0.0f, 10.0f);
+        }
+        assert(scheduled.profit_baseline.samples == 6);
+        assert(scheduled.schedule_profit_depth(15, 15) == 15);
+
+        scheduled.apply_profit_recommendation(0);
+        for (int i = 0; i < scheduled.dm_probe_interval; ++i) {
+            assert(scheduled.schedule_profit_depth(15, 15) == 0);
+            assert(scheduled.complete_profit_cycle(15, 0, 0, 0, 1, 0.0f, 0.0f, 10.0f) < 0);
+        }
+        for (int i = 0; i < scheduled.profit_candidate_min_samples(15) + 2; ++i) {
+            assert(scheduled.schedule_profit_depth(15, 15) == 3);
+            const int next = scheduled.complete_profit_cycle(15, 3, 3, 2, 3, 1.0f, 1.0f, 15.0f);
+            assert(next == (i == scheduled.profit_candidate_min_samples(15) + 1 ? 3 : -1));
+            if (next > 0) {
+                scheduled.profit_consecutive_below_profit = scheduled.dm_off_dwell;
+                scheduled.apply_profit_recommendation(next);
+                assert(scheduled.profit_active_episode_ready(next, 15));
+                assert(scheduled.profit_consecutive_below_profit == 0);
+            }
+        }
+    }
+
+    {
+        server_adaptive_dm_state scheduled;
+        assert(scheduled.profit_off_probe_ceiling(15) == 15);
+        for (int i = 0; i < scheduled.dm_profit_min_samples; ++i) {
+            scheduled.observe_profit_acceptance(4, 0);
+        }
+        assert(scheduled.profit_off_probe_ceiling(15) == 4);
+        for (int i = 0; i < 20; ++i) {
+            scheduled.observe_profit_acceptance(4, 4);
+        }
+        assert(scheduled.profit_off_probe_ceiling(15) == 15);
     }
 
     return 0;

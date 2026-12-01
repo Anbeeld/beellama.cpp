@@ -769,6 +769,11 @@ endif()
 llama_build(test-backend-ops.cpp LINK llama-common Threads::Threads)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+
+if (GGML_CUDA)
+    llama_build_and_test(test-dflash-compact-greedy.cpp LINK ggml)
+    set_tests_properties(test-dflash-compact-greedy PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

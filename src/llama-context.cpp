@@ -1634,6 +1634,7 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
+    materialize_greedy_logits();
     output_reorder();
 
     return logits.data;
@@ -1669,6 +1670,7 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+    materialize_greedy_logits();
     output_reorder();
 
     try {
@@ -1686,6 +1688,27 @@ float * llama_context::get_logits_ith(int32_t i) {
         return nullptr;
 #endif
     }
+}
+
+llama_token llama_context::get_compact_greedy_ith(int32_t i) const {
+    if (!greedy_device_logits || i < 0 || i >= n_outputs) {
+        return LLAMA_TOKEN_NULL;
+    }
+    static_assert(sizeof(llama_token) == sizeof(float));
+    llama_token id;
+    memcpy(&id, logits.data + i, sizeof(id));
+    return id;
+}
+
+void llama_context::materialize_greedy_logits() {
+    if (!greedy_device_logits) {
+        return;
+    }
+    // No other target decode has run and the ubatch's outputs were in input order.
+    ggml_backend_tensor_get_async(greedy_logits_backend, greedy_device_logits, logits.data, 0,
+            n_outputs * model.vocab.n_tokens() * sizeof(float));
+    ggml_backend_synchronize(greedy_logits_backend);
+    greedy_device_logits = nullptr;
 }
 
 float * llama_context::get_embeddings() {
@@ -1998,6 +2021,23 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     cparams.embeddings_layer_inp_dev = value;
 
     layer_inp_dev_alloc();
+}
+
+bool llama_context::copy_layer_input_row(int32_t src_row, int32_t dst_row) {
+    if (!layer_inp_dev || !layer_inp_backend || !ev_layer_inp_written || !ev_layer_inp_read ||
+            src_row < 0 || dst_row < 0 || src_row == dst_row ||
+            src_row >= layer_inp_dev->ne[1] || dst_row >= layer_inp_dev->ne[1]) {
+        return false;
+    }
+
+    ggml_tensor src = *layer_inp_dev;
+    src.ne[1] = 1;
+    src.data = static_cast<char *>(layer_inp_dev->data) + src_row * layer_inp_dev->nb[1];
+    ggml_tensor dst = src;
+    dst.data = static_cast<char *>(layer_inp_dev->data) + dst_row * layer_inp_dev->nb[1];
+    ggml_backend_tensor_copy_async(layer_inp_backend, layer_inp_backend, &src, &dst);
+    ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+    return true;
 }
 
 bool llama_context::supports_embd_row() const {
@@ -2436,6 +2476,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    greedy_device_logits = nullptr;
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2687,7 +2728,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
+int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy) {
+    greedy_device_logits = nullptr;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2980,7 +3022,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (compact_greedy && n_outputs == n_tokens_all && ubatch.n_tokens == n_tokens_all &&
+                        n_outputs_prev == 0 && std::is_sorted(balloc->get_out_ids().begin(), balloc->get_out_ids().end()) &&
+                        !has_samplers) {
+                    const auto dev = ggml_backend_get_device(backend_res);
+                    const auto reg = ggml_backend_dev_backend_reg(dev);
+                    using greedy_ids_async = bool (*)(ggml_backend_t, const ggml_tensor *, void *);
+                    const auto compact = reinterpret_cast<greedy_ids_async>(
+                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_greedy_ids_async"));
+                    if (compact && compact(backend_res, t_logits, logits_out)) {
+                        greedy_device_logits = t_logits;
+                        greedy_logits_backend = backend_res;
+                    }
+                }
+                if (!greedy_device_logits) {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -5644,6 +5701,19 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
 
 bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
+}
+
+bool llama_copy_layer_input_row(llama_context * ctx, int32_t src_row, int32_t dst_row) {
+    return ctx->copy_layer_input_row(src_row, dst_row);
+}
+
+int32_t llama_decode_compact_greedy(llama_context * ctx, const llama_batch_ext * batch) {
+    return ctx->decode(*batch, true);
+}
+
+llama_token llama_get_compact_greedy_ith(llama_context * ctx, int32_t i) {
+    // The verifier already synchronizes the target after decoding.
+    return ctx->get_compact_greedy_ith(i);
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

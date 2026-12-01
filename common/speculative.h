@@ -93,6 +93,9 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // Physical DFlash1 draft depth selected by the adaptive controller.
+    int32_t dflash1_n_max = -1;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -102,6 +105,12 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// Single-slot DFlash1 device-feature optimization. All row indices refer to
+// the target's layer input buffer and positions must belong to the same sequence.
+bool common_speculative_dflash_can_defer(common_speculative * spec);
+bool common_speculative_dflash_inject_rows(common_speculative * spec, llama_seq_id seq_id,
+        int32_t first_row, llama_pos first_pos, int32_t count);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);

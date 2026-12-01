@@ -608,6 +608,10 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) 
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
+    if (n_outputs < n_tokens) {
+        cur = ggml_get_rows(ctx0, cur, build_inp_out_ids());
+        res->t_embd = cur;
+    }
     build_logits(cur);
 }
 

@@ -5202,6 +5202,17 @@ static bool ggml_backend_cuda_kv_tail_segmented_attention_supported(
 #endif
 }
 
+static bool ggml_backend_cuda_greedy_ids_async(ggml_backend_t backend, const ggml_tensor * logits, void * out) {
+    if (logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) ||
+            ggml_backend_buffer_get_type(logits->buffer) != ggml_backend_get_default_buffer_type(backend)) {
+        return false;
+    }
+    auto & ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx.device);
+    ggml_cuda_greedy_ids(ctx, logits, out);
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -5273,6 +5284,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_memory_checkpoint") == 0) {
         return (void *)ggml_backend_cuda_memory_checkpoint;
+    }
+    if (strcmp(name, "ggml_backend_cuda_greedy_ids_async") == 0) {
+        return (void *)ggml_backend_cuda_greedy_ids_async;
     }
     return nullptr;
 }

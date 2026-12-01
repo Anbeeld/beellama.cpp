@@ -326,6 +326,15 @@ struct server_adaptive_dm_state {
     int32_t profit_baseline_probe_resume_n = -1;
     int32_t profit_off_probe_failures = 0;
     int32_t profit_off_probe_next_n = -1;
+    int32_t profit_cycle_depth = -1;
+    int32_t profit_cycle_warmup = 0;
+    int32_t profit_cycles_since_probe = 0;
+    int32_t profit_active_probe_failures = 0;
+    int32_t profit_scheduled_probe_depth = -1;
+    int32_t profit_probe_samples_remaining = 0;
+    int32_t profit_probe_start_samples = 0;
+    double  profit_probe_start_output_tokens = 0.0;
+    double  profit_probe_start_cycle_ms = 0.0;
     int32_t profit_active_episode_n = -1;
     int32_t profit_active_episode_start_samples = 0;
     double  profit_active_episode_start_output_tokens = 0.0;
@@ -380,16 +389,35 @@ struct server_adaptive_dm_state {
             resume_n_max > 0 &&
             profit_has_key &&
             (profit_key.base_n_max <= 0 || resume_n_max <= profit_key.base_n_max);
+        const bool can_resume_off = preserve_active_recommendation && previous_recommended_n == 0 &&
+            profit_has_key && profit_baseline_ready();
 
         adaptive_n_max = -1;
+        const int32_t cycles_since_baseline = profit_baseline_ready() ? profit_cycles_since_baseline : 0;
+        const int32_t active_probe_failures = profit_active_probe_failures;
+        const int32_t cycles_since_probe = profit_cycles_since_probe;
+        const int32_t off_probe_failures = profit_off_probe_failures;
+        const int32_t off_probe_next_n = profit_off_probe_next_n;
         reset_request_profit_state(false);
+        profit_cycles_since_baseline = cycles_since_baseline;
         profit_mark_request_measurement_boundary(!can_resume);
         if (can_resume) {
+            profit_active_probe_failures = active_probe_failures;
             profit_request_requires_fresh_switch_sample = true;
             adaptive_n_max = resume_n_max;
             profit_last_recommended_n = resume_n_max;
             profit_current_score = profit_score_for_depth(resume_n_max);
             profit_begin_active_episode(resume_n_max);
+        } else if (can_resume_off) {
+            adaptive_n_max = 0;
+            profit_last_recommended_n = 0;
+            profit_active_probe_failures = active_probe_failures;
+            profit_off_probe_failures = off_probe_failures;
+            profit_off_probe_next_n = off_probe_next_n;
+            // The new prompt tail can change acceptance even for a continuation.
+            // Keep the sweep position and leave a few cycles to refresh baseline timing.
+            const int32_t wake_interval = std::max(profit_off_probe_interval(), profit_probe_interval());
+            profit_cycles_since_probe = std::max(cycles_since_probe, wake_interval - dm_probe_interval / 2);
         }
     }
 
@@ -408,6 +436,12 @@ struct server_adaptive_dm_state {
         profit_baseline_probe_resume_n = -1;
         profit_off_probe_failures = 0;
         profit_off_probe_next_n = -1;
+        profit_cycle_depth = -1;
+        profit_cycle_warmup = 0;
+        profit_cycles_since_probe = 0;
+        profit_active_probe_failures = 0;
+        profit_scheduled_probe_depth = -1;
+        profit_probe_samples_remaining = 0;
         profit_active_episode_n = -1;
         profit_active_episode_start_samples = 0;
         profit_active_episode_start_output_tokens = 0.0;
@@ -679,6 +713,17 @@ struct server_adaptive_dm_state {
                 !profit_ladder_probe_depth_ready(depth);
         };
 
+        if (current_n == profit_active_episode_n && current_n < PROFIT_DEPTHS &&
+                profit_depth[current_n].samples > profit_active_episode_start_samples) {
+            // A losing depth can spend most of its work beyond the useful horizon.
+            const auto & active = profit_depth[current_n];
+            const int cycles = active.samples - profit_active_episode_start_samples;
+            const double output = active.total_output_tokens - profit_active_episode_start_output_tokens;
+            const int shallow = std::min(current_n - 1, std::max(1, (int) std::ceil(output / cycles)));
+            if (shallow > 1 && usable_unready(shallow)) {
+                return shallow;
+            }
+        }
         const int rescue_ladder[] = {12, 10, 8, 4};
         for (const int depth : rescue_ladder) {
             if (usable_unready(depth)) {
@@ -742,13 +787,15 @@ struct server_adaptive_dm_state {
             const int mid_high = std::min(12, base_n_max);
             const int anchors[] = {shallow, mid_low, mid_high, base_n_max};
 
+            // Test the useful part of a low-acceptance block before paying to
+            // revisit the full-depth rungs that may have caused it to turn off.
+            add_unique(raw_probe);
+            add_unique(raw_probe - 1);
             add_unique(shallow);
+            add_unique(1);
             add_unique(mid_low);
             add_unique(mid_high);
             add_unique(base_n_max);
-            add_unique(raw_probe - 1);
-            add_unique(raw_probe);
-            add_unique(1);
 
             for (int radius = 1; radius <= base_n_max && n < out_cap; ++radius) {
                 for (const int anchor : anchors) {
@@ -1150,8 +1197,19 @@ struct server_adaptive_dm_state {
         const int previous_n = adaptive_n_max;
         profit_last_recommended_n = recommended_n;
         adaptive_n_max = recommended_n;
+        if (recommended_n != previous_n) {
+            profit_consecutive_below_profit = 0;
+            profit_cycles_since_probe = 0;
+            profit_active_probe_failures = 0;
+        }
         if (recommended_n > 0 && recommended_n != previous_n) {
             profit_begin_active_episode(recommended_n);
+            if (recommended_n == profit_cycle_depth) {
+                // A winning probe has already executed warm cycles at this depth.
+                profit_active_episode_start_samples = profit_probe_start_samples;
+                profit_active_episode_start_output_tokens = profit_probe_start_output_tokens;
+                profit_active_episode_start_cycle_ms = profit_probe_start_cycle_ms;
+            }
         } else if (recommended_n <= 0) {
             profit_begin_active_episode(-1);
         }
@@ -1228,6 +1286,143 @@ struct server_adaptive_dm_state {
         observe_profit_timing(n_draft, n_draft, 0, draft_ms, verify_ms, accept_ms, cycle_ms);
     }
 
+    int starting_profit_depth(int base_n_max) const {
+        return profit_baseline_ready() ? server_adaptive_dm_probe_n_max(base_n_max, dm_probe_fraction) : 0;
+    }
+
+    int profit_probe_interval() const {
+        return (int) std::min<int64_t>(INT_MAX, (int64_t) dm_probe_interval * (1 << profit_active_probe_failures));
+    }
+
+    int profit_off_probe_ceiling(int base_n_max) const {
+        const int shallow = std::min(base_n_max, std::max(4, starting_profit_depth(base_n_max)));
+        float expected_accept = 0.0f;
+        if (profit_survival_expected_accept(shallow, &expected_accept) &&
+                expected_accept < shallow * dm_profit_high_acceptance_threshold) {
+            return shallow;
+        }
+        return base_n_max;
+    }
+
+    int schedule_profit_depth(int base_n_max, int capacity) {
+        if (base_n_max <= 0) {
+            return 0;
+        }
+        const int held = std::clamp<int>(adaptive_n_max, 0, base_n_max);
+        if (capacity < held || (profit_scheduled_probe_depth >= 0 && capacity < profit_scheduled_probe_depth)) {
+            return std::min(held, std::max(0, capacity));
+        }
+        if (profit_scheduled_probe_depth >= 0) {
+            return profit_scheduled_probe_depth;
+        }
+        if (!profit_baseline_ready()) {
+            return held;
+        }
+
+        const int probe_interval = profit_probe_interval();
+        int probe = -1;
+        if (profit_baseline_probe_pending || profit_should_probe_baseline()) {
+            probe = 0;
+        } else if (held == 0 && profit_cycles_since_probe >= std::max(profit_off_probe_interval(), probe_interval)) {
+            const int ceiling = profit_off_probe_ceiling(base_n_max);
+            probe = profit_next_off_probe_depth(ceiling, 0);
+        } else if (held > 0 && profit_active_episode_ready(held, base_n_max) &&
+                !profit_should_skip_active_explore(held, base_n_max)) {
+            const int expanded = held + std::min(held, base_n_max - held);
+            if (profit_cycles_since_probe >= profit_active_min_samples(base_n_max) &&
+                    profit_active_explore_prefers_higher(held, base_n_max) &&
+                    !profit_depth_ready(expanded)) {
+                probe = expanded;
+            } else if (profit_cycles_since_probe >= probe_interval) {
+                probe = profit_next_unready_explore_depth(held, base_n_max, 1);
+                if (probe == 0) {
+                    return held;
+                }
+            }
+        }
+
+        if (probe < 0 || probe >= PROFIT_DEPTHS || (probe == held && !profit_baseline_probe_pending) || probe > capacity) {
+            return held;
+        }
+        profit_scheduled_probe_depth = probe;
+        profit_probe_samples_remaining = probe == 0 ? dm_profit_min_samples : profit_candidate_min_samples(base_n_max);
+        if (probe > 0) {
+            profit_probe_start_samples = profit_depth[probe].samples;
+            profit_probe_start_output_tokens = profit_depth[probe].total_output_tokens;
+            profit_probe_start_cycle_ms = profit_depth[probe].total_cycle_ms;
+        }
+        return probe;
+    }
+
+    // A negative result keeps the recommendation while the current depth is being measured.
+    int complete_profit_cycle(
+            int base_n_max, int requested, int drafted, int accepted, int output_tokens,
+            float draft_ms, float verify_ms, float cycle_ms) {
+        if (base_n_max <= 0) {
+            return -1;
+        }
+        if (requested != profit_cycle_depth) {
+            profit_cycle_depth = requested;
+            // CUDA graphs need two calls at the new depth to warm up and capture.
+            profit_cycle_warmup = 2;
+        }
+        if (profit_cycle_warmup > 0) {
+            --profit_cycle_warmup;
+            return -1;
+        }
+
+        const bool baseline_was_ready = profit_baseline_ready();
+        observe_profit_acceptance(drafted, accepted);
+        observe_profit_timing(requested, drafted, output_tokens - 1, draft_ms, verify_ms, 0.0f, cycle_ms);
+
+        if (profit_scheduled_probe_depth < 0) {
+            if (profit_cycles_since_probe < INT_MAX) {
+                ++profit_cycles_since_probe;
+            }
+            if (requested == 0) {
+                if (baseline_was_ready || !profit_baseline_ready()) {
+                    return -1;
+                }
+                profit_current_score = profit_score_for_depth(0);
+                return starting_profit_depth(base_n_max);
+            }
+            // A profitable held depth only switches on a measured challenger.
+            if (requested == adaptive_n_max && requested > 0 &&
+                    profit_active_episode_ready(requested, base_n_max) &&
+                    profit_active_episode_score(requested) >= profit_score_for_depth(0) * (1.0f + dm_profit_min)) {
+                profit_consecutive_below_profit = 0;
+                return -1;
+            }
+            return decide_profit_n_max(base_n_max);
+        }
+        if (--profit_probe_samples_remaining > 0) {
+            return -1;
+        }
+        profit_scheduled_probe_depth = -1;
+        profit_cycles_since_probe = 0;
+
+        if (requested > 0) {
+            const auto & depth = profit_depth[requested];
+            const float score = server_adaptive_dm_score(
+                    (float) (depth.total_output_tokens - profit_probe_start_output_tokens),
+                    (float) (depth.total_cycle_ms - profit_probe_start_cycle_ms));
+            const float baseline_score = profit_score_for_depth(0);
+            const float held_score = profit_active_episode_score(adaptive_n_max);
+            const float margin = requested > adaptive_n_max ? dm_profit_raise_margin : dm_profit_lower_margin;
+            const bool profitable = score >= baseline_score * (1.0f + dm_profit_min) &&
+                score >= held_score * (1.0f + margin);
+            if (adaptive_n_max == 0) {
+                profit_note_off_probe_result(requested, profit_off_probe_ceiling(base_n_max), profitable);
+            }
+            if (!profitable && profit_active_probe_failures < 3) {
+                ++profit_active_probe_failures;
+            }
+            profit_current_score = profitable ? score : std::max(baseline_score, held_score);
+            return profitable ? requested : -1;
+        }
+        return decide_profit_n_max(base_n_max);
+    }
+
     int decide_profit_n_max(int base_n_max) {
         if (base_n_max <= 0) {
             profit_last_recommended_n = 0;
@@ -1252,8 +1447,7 @@ struct server_adaptive_dm_state {
             !profit_request_requires_fresh_switch_sample &&
             !profit_initial_probe_set_ready(base_n_max);
         // Cold-start bootstrap: once the no-spec baseline exists, run production at
-        // the maximum draft depth and let the scheduler characterize the lower probe
-        // spread through transient exploration excursions (see get_dflash_n_draft_max).
+        // the maximum draft depth and let the scheduler measure lower depths.
         // Holding max keeps short requests fast instead of stranding them at a low
         // probe depth, and the argmax candidate scorer below demotes only when a
         // measured lower depth is genuinely faster. If the held positive depth is

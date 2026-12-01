@@ -149,6 +149,13 @@ LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch
 // 0 (default) is the state, k > 0 the k-th question; full attention layers hide other questions from a question
 LLAMA_API bool llama_batch_ext_set_decision_group(struct llama_batch_ext * batch, int32_t idx, int32_t group);
 
+// Copy a layer-input feature row within the existing device buffer. The caller
+// owns the destination row until its next use by a target decode.
+LLAMA_API bool llama_copy_layer_input_row(struct llama_context * ctx, int32_t src_row, int32_t dst_row);
+LLAMA_API int32_t llama_decode_compact_greedy(struct llama_context * ctx, const struct llama_batch_ext * batch);
+LLAMA_API llama_token llama_get_compact_greedy_ith(struct llama_context * ctx, int32_t i);
+LLAMA_API bool llama_dflash_supports_sparse_output(const struct llama_model * model);
+
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 

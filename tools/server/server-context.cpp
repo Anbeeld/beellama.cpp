@@ -19,6 +19,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "../../src/llama-ext.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -29,6 +30,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -429,6 +431,7 @@ struct server_slot {
     server_prompt prompt;
 
     void prompt_reset_after_memory_clear() {
+        dflash_deferred_rows = 0;
         prompt.clear();
         n_prompt_tokens_cache = 0;
         n_prompt_tokens_lcp = 0;
@@ -561,11 +564,30 @@ struct server_slot {
     int64_t adaptive_cycle_start_us = 0;
     float adaptive_draft_ms = 0.0f;
     int32_t adaptive_requested_n_max = 0;
+    int32_t adaptive_drafted_n = 0;
+    static constexpr int32_t dflash_deferred_rows_max = 32;
+    int32_t dflash_deferred_rows = 0;
+    llama_pos dflash_deferred_first_pos = -1;
+
+    bool flush_dflash_features() {
+        const int32_t count = std::exchange(dflash_deferred_rows, 0);
+        if (count == 0) {
+            return true;
+        }
+        const int32_t first_row = (int32_t) llama_n_batch(ctx_tgt) - dflash_deferred_rows_max;
+        if (!common_speculative_dflash_inject_rows(spec, id, first_row, dflash_deferred_first_pos, count)) {
+            prompt_clear();
+            return false;
+        }
+        SLT_DBG(*this, "DFlash flushed %d deferred target rows\n", count);
+        return true;
+    }
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        adaptive_cycle_start_us = 0;
 
         n_prompt_tokens_cache = 0;
         n_prompt_tokens_lcp = 0;
@@ -757,13 +779,13 @@ struct server_slot {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
-        if (uses_adaptive_dflash() && adaptive_dm.dm_adaptive && adaptive_dm.adaptive_n_max >= 0) {
-            n_draft_max = std::min(n_draft_max, adaptive_dm.adaptive_n_max);
-        }
-
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
+    }
+
+    int get_adaptive_base_n_max() const {
+        return std::min(common_speculative_n_max(&task->params.speculative), common_speculative_n_max(spec));
     }
 
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
@@ -843,6 +865,9 @@ struct server_slot {
                 prompt_clear();
             }
 
+            if (!flush_dflash_features()) {
+                SLT_ERR(*this, "%s", "failed to flush deferred draft features; clearing prompt cache\n");
+            }
             callback_on_reset(*this);
 
             reset();
@@ -2303,13 +2328,22 @@ private:
         if (slot.can_speculate() && task_uses_dflash) {
             if (common_speculative_adaptive_dm_supported(slot.spec)) {
                 slot.adaptive_dm.configure(task.params.speculative);
-                const int base_n_max = common_speculative_n_max(&task.params.speculative);
+                const int base_n_max = std::min(
+                        common_speculative_n_max(&task.params.speculative), common_speculative_n_max(slot.spec));
                 slot.adaptive_dm.reset_profit_if_config_changed(
                         task.params.speculative, base_n_max, slot.prompt.n_tokens(), &task.params.sampling);
-                slot.adaptive_dm.reset_request_state();
+                const int previous_tokens = slot.task_prev ? slot.task_prev->n_tokens() : 0;
+                const int current_tokens = task.n_tokens();
+                const int common_tokens = previous_tokens > 0 && current_tokens > 0
+                    ? slot.task_prev->tokens.get_common_prefix(task.tokens) : 0;
+                const bool continuation = common_tokens > 0 && server_adaptive_dm_should_preserve_for_continuation(
+                        (float) common_tokens / current_tokens, (float) common_tokens / previous_tokens);
+                slot.adaptive_dm.reset_request_state(continuation);
                 if (slot.adaptive_dm.dm_adaptive) {
-                    slot.adaptive_dm.apply_profit_recommendation(
-                            slot.adaptive_dm.decide_profit_n_max(base_n_max));
+                    if (slot.adaptive_dm.adaptive_n_max < 0) {
+                        slot.adaptive_dm.apply_profit_recommendation(
+                                slot.adaptive_dm.starting_profit_depth(base_n_max));
+                    }
                 } else {
                     slot.adaptive_dm.adaptive_n_max = -1;
                 }
@@ -2450,14 +2484,20 @@ private:
         };
     }
 
-    void apply_adaptive_profit_decision(server_slot & slot) {
-        if (!slot.uses_adaptive_dflash() || !slot.adaptive_dm.dm_adaptive) {
+    void observe_adaptive_profit_cycle(server_slot & slot, int accepted, int output_tokens, float verify_ms, int64_t now) {
+        if (slot.adaptive_cycle_start_us == 0) {
             return;
         }
 
-        const int base_n_max = common_speculative_n_max(&slot.task->params.speculative);
+        const float cycle_ms = std::max(0.001f, (float) (now - slot.adaptive_cycle_start_us) / 1000.0f);
+        slot.adaptive_cycle_start_us = 0;
         const int previous_n_max = slot.adaptive_dm.adaptive_n_max;
-        const int recommended_n_max = slot.adaptive_dm.decide_profit_n_max(base_n_max);
+        const int recommended_n_max = slot.adaptive_dm.complete_profit_cycle(
+                slot.get_adaptive_base_n_max(), slot.adaptive_requested_n_max, slot.adaptive_drafted_n, accepted,
+                output_tokens, slot.adaptive_draft_ms, verify_ms, cycle_ms);
+        if (recommended_n_max < 0) {
+            return;
+        }
         slot.adaptive_dm.apply_profit_recommendation(recommended_n_max);
 
         if (slot.adaptive_dm.adaptive_n_max != previous_n_max) {
@@ -4080,12 +4120,13 @@ private:
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            bool inject_after_accept = false;
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off);
+                bool ok = decode(n_batch, off, inject_after_accept);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -4108,7 +4149,7 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
-                post_decode(n_tokens, off);
+                post_decode(n_tokens, off, inject_after_accept);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
@@ -4237,6 +4278,9 @@ private:
                 }
 
                 // Shift context
+                if (!slot.flush_dflash_features()) {
+                    throw std::runtime_error("failed to flush DFlash features before context shift");
+                }
                 int n_keep = slot.task->params.n_keep < 0 ? slot.task->n_tokens() : slot.task->params.n_keep;
 
                 if (add_bos_token) {
@@ -4304,23 +4348,34 @@ private:
 
             generating.push_back(&slot);
 
-            if (slot.uses_adaptive_dflash() && slot.adaptive_dm.dm_adaptive) {
-                slot.adaptive_cycle_start_us = ggml_time_us();
-                slot.adaptive_draft_ms = 0.0f;
-                slot.adaptive_requested_n_max = 0;
-            }
-
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+                int adaptive_dflash_depth = -1;
+                if (slot.uses_adaptive_dflash() && slot.adaptive_dm.dm_adaptive && !slot.spec_is_replay) {
+                    const int base_n_max = slot.get_adaptive_base_n_max();
+                    const int old_probe = slot.adaptive_dm.profit_scheduled_probe_depth;
+                    n_draft_max = slot.adaptive_dm.schedule_profit_depth(base_n_max, n_draft_max);
+                    const int probe = slot.adaptive_dm.profit_scheduled_probe_depth;
+                    if (probe != old_probe) {
+                        SLT_INF(slot, "adaptive draft-max profit probe: %d (held=%d)\n", probe, slot.adaptive_dm.adaptive_n_max);
+                    }
+                    const int planned = probe >= 0 ? probe : slot.adaptive_dm.adaptive_n_max;
+                    adaptive_dflash_depth = planned;
+                    // Avoid charging shortened context and request tails to the scheduled depth.
+                    slot.adaptive_cycle_start_us = n_draft_max == planned ? ggml_time_us() : 0;
+                    slot.adaptive_draft_ms = 0.0f;
+                    slot.adaptive_requested_n_max = n_draft_max;
+                    slot.adaptive_drafted_n = 0;
+                }
 
                 if (n_draft_max > 0) {
-                    if (slot.uses_adaptive_dflash() && slot.adaptive_dm.dm_adaptive) {
-                        slot.adaptive_requested_n_max = n_draft_max;
+                    if (!slot.flush_dflash_features()) {
+                        throw std::runtime_error("failed to catch up DFlash draft cache");
                     }
                     GGML_ASSERT(slot.can_speculate());
 
@@ -4367,6 +4422,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .dflash1_n_max = */ adaptive_dflash_depth,
                         };
 
                         drafting.push_back(&slot);
@@ -4387,7 +4443,8 @@ private:
                 drafted_tokens_total += slot->spec_draft.size();
             }
             for (auto * slot : drafting) {
-                if (slot->uses_adaptive_dflash() && slot->adaptive_dm.dm_adaptive) {
+                if (slot->adaptive_cycle_start_us > 0) {
+                    slot->adaptive_drafted_n = (int) slot->spec_draft.size();
                     // Upstream drafts the cohort in one batched call. Attribute that
                     // shared wall time by actual drafted-token work so a shallow
                     // adaptive DFlash slot is not charged the same as a deep one.
@@ -5344,7 +5401,7 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off) {
+    bool decode(int32_t & n_batch, int32_t off, bool & inject_after_accept) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -5375,13 +5432,44 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Reserve the last feature-buffer rows only while this one text slot
+        // decodes one token per batch. Every other batch flushes before it can
+        // overwrite those rows. Device row indices are local to the last decode.
+        server_slot * deferred = slots.size() == 1 ? &slots.front() : nullptr;
+        const bool can_defer = deferred && !mctx && off == 0 && batch.size() == batch.view.size() &&
+            batch.view.has_token() && !batch.view.has_embd() &&
+            deferred->state == SLOT_STATE_GENERATING && deferred->adaptive_dm.dm_adaptive &&
+            deferred->uses_adaptive_dflash() && common_speculative_dflash_can_defer(spec.get());
+        const bool defer_off = can_defer && batch.view.size() == 1 && deferred->spec_draft.empty() &&
+            deferred->adaptive_requested_n_max == 0 && llama_n_batch(ctx_tgt) > server_slot::dflash_deferred_rows_max &&
+            llama_n_ubatch(ctx_dft) >= server_slot::dflash_deferred_rows_max;
+        static const bool use_compact_greedy = std::getenv("LLAMA_DFLASH_GREEDY_CPU") == nullptr;
+        const bool compact_greedy = use_compact_greedy && can_defer && !deferred->spec_is_replay &&
+            !deferred->spec_draft.empty() && (size_t) batch.view.size() == deferred->spec_draft.size() + 1 &&
+            common_speculative_get_synth_probs(spec.get()).empty() &&
+            common_sampler_can_verify_greedily(*deferred->smpl);
+        const llama_pos deferred_pos = defer_off ? batch.view.tokens.front().pos[0] : -1;
+        if (deferred && (!defer_off || (deferred->dflash_deferred_rows > 0 &&
+                deferred_pos != deferred->dflash_deferred_first_pos + deferred->dflash_deferred_rows)) &&
+                !deferred->flush_dflash_features()) {
+            throw std::runtime_error("failed to flush DFlash features before target decode");
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        bool processed_spec = false;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = compact_greedy ?
+                llama_decode_compact_greedy(ctx_tgt, batch.view.get()) :
+                llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             // State and speculative scheduling inspect memory after prompt-only sub-batches too.
             if (ret == 0) {
+                if (defer_off) {
+                    const int32_t row = (int32_t) llama_n_batch(ctx_tgt) - server_slot::dflash_deferred_rows_max +
+                        deferred->dflash_deferred_rows;
+                    processed_spec = llama_copy_layer_input_row(ctx_tgt, 0, row);
+                }
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -5459,6 +5547,9 @@ private:
 
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
 
+            for (auto & slot : slots) {
+                slot.adaptive_cycle_start_us = 0;
+            }
             return false; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
@@ -5468,7 +5559,23 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (defer_off) {
+            if (processed_spec) {
+                if (deferred->dflash_deferred_rows++ == 0) {
+                    deferred->dflash_deferred_first_pos = deferred_pos;
+                }
+                if (deferred->dflash_deferred_rows == server_slot::dflash_deferred_rows_max &&
+                        !deferred->flush_dflash_features()) {
+                    throw std::runtime_error("failed to flush full DFlash feature buffer");
+                }
+            } else if (!deferred->flush_dflash_features()) {
+                throw std::runtime_error("failed to flush DFlash features before eager injection");
+            }
+        }
+        inject_after_accept = can_defer && !deferred->spec_draft.empty() &&
+            batch.view.size() == (int32_t) deferred->spec_draft.size() + 1 &&
+            batch.view.size() <= (int32_t) std::min(llama_n_ubatch(ctx_tgt), llama_n_ubatch(ctx_dft));
+        if (spec && !processed_spec && !inject_after_accept) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
@@ -5510,7 +5617,7 @@ private:
         return true;
     }
 
-    void post_decode(int32_t n_batch_tokens, int32_t off) {
+    void post_decode(int32_t n_batch_tokens, int32_t off, bool inject_after_accept) {
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -5571,6 +5678,7 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+                slot.adaptive_cycle_start_us = 0;
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
@@ -5600,13 +5708,9 @@ private:
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
 
-            if (slot.uses_adaptive_dflash() && slot.adaptive_dm.dm_adaptive &&
-                    slot.adaptive_requested_n_max == 0 && slot.adaptive_cycle_start_us > 0) {
-                const float cycle_ms = std::max(0.001f,
-                        (float) (t_now - slot.adaptive_cycle_start_us) / 1000.0f);
-                slot.adaptive_dm.observe_profit_timing(0, 0, 0, 0.0f, cycle_ms, 0.0f, cycle_ms);
-                apply_adaptive_profit_decision(slot);
-            }
+            // An empty or discarded draft still costs time, but none of its proposals were verified.
+            slot.adaptive_drafted_n = 0;
+            observe_adaptive_profit_cycle(slot, 0, 1, 0.0f, t_now);
 
             slot.stats.n_gen += 1;
 
@@ -5629,6 +5733,10 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
+                if (!slot.flush_dflash_features()) {
+                    throw std::runtime_error("failed to flush DFlash features at request finish");
+                }
+                slot.stats.update_gen_last();
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
@@ -5657,12 +5765,15 @@ private:
             // verify and try to accept the draft
             const int64_t t_verify_start = ggml_time_us();
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                const uint32_t target_rollback_limit = common_context_seq_rm_max_rollback(ctx_tgt);
+                const bool may_restore_target = server_speculative_rollback_requires_checkpoint(
+                        ctx_tgt_seq_rm_type, target_rollback_limit, n_draft);
+                common_sampler_ptr smpl_save(may_restore_target ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 // The loop guard observes sampler acceptance. A checkpoint restore discards
                 // every speculative acceptance from this pass, so its token tail, telemetry,
                 // and any force-close/stop action must be restored with the sampler.
-                const server_loop_guard loop_guard_save = slot.loop_guard;
+                const server_loop_guard loop_guard_save = may_restore_target ? slot.loop_guard : server_loop_guard{};
                 const int32_t loop_guard_interventions_save = slot.loop_guard_interventions;
                 const server_loop_guard_telemetry loop_guard_event_save = slot.loop_guard_event;
                 const int32_t reasoning_output_tokens_save = slot.reasoning_output_tokens;
@@ -5690,7 +5801,9 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, on_accept);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, on_accept);
+                    accepted = common_sampler_sample_and_accept_n(
+                            slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, on_accept,
+                            slot.uses_adaptive_dflash() && slot.adaptive_dm.dm_adaptive);
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
@@ -5698,7 +5811,7 @@ private:
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
                 const bool use_ckpt_tgt = server_speculative_rollback_requires_checkpoint(
-                        ctx_tgt_seq_rm_type, common_context_seq_rm_max_rollback(ctx_tgt), n_rollback);
+                        ctx_tgt_seq_rm_type, target_rollback_limit, n_rollback);
                 const bool use_ckpt_dft = slot.draft_owns_state && server_speculative_rollback_requires_checkpoint(
                         ctx_dft_seq_rm_type, common_context_seq_rm_max_rollback(ctx_dft), n_rollback);
 
@@ -5751,9 +5864,17 @@ private:
                 slot.spec_draft = std::move(accepted);
             }
 
+            const auto ids = std::move(slot.spec_draft);
+            if (inject_after_accept) {
+                if (!common_speculative_dflash_inject_rows(
+                        spec.get(), slot.id, 0, batch.view.tokens.front().pos[0], (int32_t) ids.size())) {
+                    slot.prompt_clear();
+                    throw std::runtime_error("failed to inject accepted DFlash target features");
+                }
+                SLT_DBG(slot, "DFlash injected %zu of %zu verified target rows\n", ids.size(), n_draft + 1);
+            }
             const int64_t t_now = ggml_time_us();
             const float verify_ms = (float) (t_now - t_verify_start) / 1000.0f;
-            const auto ids = std::move(slot.spec_draft);
 
             size_t n_accepted = ids.size() - 1;
             if (slot.spec_is_replay && n_accepted > 0) {
@@ -5767,23 +5888,7 @@ private:
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
 
-            if (slot.uses_adaptive_dflash() && slot.adaptive_dm.dm_adaptive && slot.adaptive_cycle_start_us > 0) {
-                const int n_accepted_adaptive = std::max(0, (int) ids.size() - 1);
-                const float cycle_ms = std::max(0.001f,
-                        (float) (t_now - slot.adaptive_cycle_start_us) / 1000.0f);
-                slot.adaptive_dm.observe_profit_acceptance((int) n_draft, n_accepted_adaptive);
-                slot.adaptive_dm.observe_profit_timing(
-                        slot.adaptive_requested_n_max > 0
-                            ? slot.adaptive_requested_n_max
-                            : (int) n_draft,
-                        (int) n_draft,
-                        n_accepted_adaptive,
-                        slot.adaptive_draft_ms,
-                        verify_ms,
-                        0.0f,
-                        cycle_ms);
-                apply_adaptive_profit_decision(slot);
-            }
+            observe_adaptive_profit_cycle(slot, (int) n_accepted, (int) ids.size(), verify_ms, t_now);
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {

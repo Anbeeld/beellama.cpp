@@ -85,6 +85,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    llama_token get_compact_greedy_ith(int32_t i) const;
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -126,6 +127,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
+    bool copy_layer_input_row(int32_t src_row, int32_t dst_row);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -163,7 +165,7 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, bool compact_greedy = false);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -258,6 +260,7 @@ private:
     uint32_t output_reserve(int32_t n_outputs);
 
     void output_reorder();
+    void materialize_greedy_logits();
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
@@ -356,6 +359,10 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+    // The logits buffer holds compact IDs until a caller needs the raw rows.
+    // Device logits belong to the one unsliced decode that produced the IDs.
+    const ggml_tensor * greedy_device_logits = nullptr;
+    ggml_backend_t greedy_logits_backend = nullptr;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

@@ -4131,6 +4131,12 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     return LLAMA_DFLASH_VARIANT_NONE;
 }
 
+bool llama_dflash_supports_sparse_output(const llama_model * model) {
+    const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
+    return dflash && dflash->variant == llama_model_dflash::VARIANT_DFLASH &&
+        dflash->backbone == llama_model_dflash::BACKBONE_BASE;
+}
+
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }

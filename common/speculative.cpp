@@ -1040,6 +1040,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
+    bool sparse_output = false;
 
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
@@ -1074,6 +1075,7 @@ protected:
         const llama_model * model_dft = llama_get_model(ctx_dft);
         const llama_model * model_tgt = llama_get_model(ctx_tgt);
 
+        sparse_output = llama_dflash_supports_sparse_output(model_dft);
         target_layer_ids   = llama_model_target_layer_ids  (model_dft);
         target_layer_ids_n = llama_model_target_layer_ids_n(model_dft);
         GGML_ASSERT(target_layer_ids_n > 0 && "DFlash model has no target_layer_ids");
@@ -1332,6 +1334,23 @@ public:
         return true;
     }
 
+    bool can_defer_features() const {
+        return use_dev_features && type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH && n_seq == 1;
+    }
+
+    bool inject_rows(llama_seq_id seq_id, int32_t first_row, llama_pos first_pos, int32_t count) {
+        if (count <= 0 || count > (int32_t) llama_n_ubatch(params.ctx_dft)) {
+            return false;
+        }
+        batch_inject.clear();
+        for (int32_t i = 0; i < count; ++i) {
+            const llama_pos p = first_pos + i;
+            const llama_pos pos_arr[4] = { p, p, p, 0 };
+            batch_inject.add_embd_row(first_row + i, pos_arr, seq_id, false);
+        }
+        return llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get()) == 0;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -1352,12 +1371,15 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = dp.dflash1_n_max > 0
+                ? std::min(params.n_max, std::max(dp.dflash1_n_max, params.n_min))
+                : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                // Only the mask positions are sampled.
+                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, i > 0 || !sparse_output || dp.dflash1_n_max < 0);
             }
         }
 
@@ -3962,6 +3984,21 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+bool common_speculative_dflash_can_defer(common_speculative * spec) {
+    if (spec == nullptr || spec->impls.size() != 1 ||
+            spec->impls.front()->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+        return false;
+    }
+    return static_cast<common_speculative_impl_draft_dflash *>(spec->impls.front().get())->can_defer_features();
+}
+
+bool common_speculative_dflash_inject_rows(common_speculative * spec, llama_seq_id seq_id,
+        int32_t first_row, llama_pos first_pos, int32_t count) {
+    GGML_ASSERT(common_speculative_dflash_can_defer(spec));
+    return static_cast<common_speculative_impl_draft_dflash *>(spec->impls.front().get())->inject_rows(
+            seq_id, first_row, first_pos, count);
 }
 
 void common_speculative_draft(common_speculative * spec) {

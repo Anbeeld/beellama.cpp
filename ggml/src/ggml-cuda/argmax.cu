@@ -89,3 +89,84 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00);
 }
+
+namespace {
+
+struct greedy_max {
+    float value;
+    int32_t token;
+    bool tie;
+    bool has_nan;
+};
+
+__device__ greedy_max merge_greedy_max(greedy_max a, greedy_max b) {
+    const bool has_nan = a.has_nan || b.has_nan;
+    if (b.value > a.value) {
+        a = b;
+    } else if (a.value == b.value) {
+        a.tie = true;
+    }
+    a.has_nan = has_nan;
+    return a;
+}
+
+constexpr int greedy_block_size = 256;
+constexpr int greedy_tile_size = 4096;
+
+__device__ greedy_max reduce_greedy_block(greedy_max result) {
+    __shared__ greedy_max tile[greedy_block_size];
+    tile[threadIdx.x] = result;
+    __syncthreads();
+    for (int stride = greedy_block_size / 2; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride) {
+            tile[threadIdx.x] = merge_greedy_max(tile[threadIdx.x], tile[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    return tile[0];
+}
+
+__global__ void greedy_logits_tiles(const float * logits, int ncols, greedy_max * tiles) {
+    const int first = blockIdx.x * greedy_tile_size;
+    const float * row = logits + (size_t) blockIdx.y * ncols;
+    greedy_max result = { -INFINITY, -1, false, false };
+    for (int i = first + threadIdx.x; i < min(first + greedy_tile_size, ncols); i += blockDim.x) {
+        const float value = row[i];
+        result = merge_greedy_max(result, { value, i, false, isnan(value) });
+    }
+
+    result = reduce_greedy_block(result);
+    if (threadIdx.x == 0) {
+        tiles[blockIdx.y * gridDim.x + blockIdx.x] = result;
+    }
+}
+
+__global__ void greedy_logits_ids(const greedy_max * tiles, int n_tiles, int32_t * ids) {
+    greedy_max result = { -INFINITY, -1, false, false };
+    for (int i = threadIdx.x; i < n_tiles; i += blockDim.x) {
+        result = merge_greedy_max(result, tiles[blockIdx.x * n_tiles + i]);
+    }
+
+    result = reduce_greedy_block(result);
+    if (threadIdx.x == 0) {
+        // Ties, NaNs and non-finite winners defer to the original sampler.
+        ids[blockIdx.x] = result.tie || result.has_nan || !isfinite(result.value) ? -1 : result.token;
+    }
+}
+
+} // namespace
+
+void ggml_cuda_greedy_ids(ggml_backend_cuda_context & ctx, const ggml_tensor * logits, void * out) {
+    const int ncols = logits->ne[0];
+    const int nrows = ggml_nrows(logits);
+    const int n_tiles = (ncols + greedy_tile_size - 1) / greedy_tile_size;
+    const auto stream = ctx.stream();
+    ggml_cuda_pool_alloc<greedy_max> tiles(ctx.pool(), n_tiles * nrows);
+    ggml_cuda_pool_alloc<int32_t> ids(ctx.pool(), nrows);
+
+    greedy_logits_tiles<<<dim3(n_tiles, nrows), greedy_block_size, 0, stream>>>(
+        static_cast<const float *>(logits->data), ncols, tiles.get());
+    greedy_logits_ids<<<nrows, greedy_block_size, 0, stream>>>(tiles.get(), n_tiles, ids.get());
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(out, ids.get(), nrows * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+}
