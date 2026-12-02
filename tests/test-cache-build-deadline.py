@@ -38,6 +38,26 @@ class CompilationSliceTests(unittest.TestCase):
         spec.loader.exec_module(module)
         self.assertEqual(module.CHECKPOINT_SECONDS, 110 * 60)
 
+    def test_macos_checkpoint_ignores_eperm_only_without_live_group_members(self):
+        spec = importlib.util.spec_from_file_location("cache_build_deadline", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for members, has_live_member in (("", False), (" 42 Z+\n", False), (" 42 S\n", True)):
+            with self.subTest(members=members):
+                process = mock.Mock(pid=42)
+                posix_os = mock.Mock()
+                posix_os.name = "posix"
+                posix_os.killpg.side_effect = [None, PermissionError(1, "Operation not permitted")]
+                with mock.patch.object(module, "os", posix_os), \
+                     mock.patch.object(module.signal, "SIGKILL", 9, create=True), \
+                     mock.patch.object(module.sys, "platform", "darwin"), \
+                     mock.patch.object(module.subprocess, "check_output", return_value=" 99 S\n" + members):
+                    if has_live_member:
+                        with self.assertRaises(PermissionError):
+                            module.stop_tree(process)
+                    else:
+                        module.stop_tree(process)
+
     def test_success_is_complete(self):
         result, outputs = self.run_slice("print('compiled')")
         self.assertEqual(result.returncode, 0, result.stderr)
