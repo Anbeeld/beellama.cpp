@@ -42,21 +42,49 @@ class CompilationSliceTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("cache_build_deadline", SCRIPT)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        for members, has_live_member in (("", False), (" 42 Z+\n", False), (" 42 S\n", True)):
+        for members, has_live_member in (("", False), (" 42 101 Z+\n", False), (" 42 101 S\n", True)):
             with self.subTest(members=members):
                 process = mock.Mock(pid=42)
                 posix_os = mock.Mock()
                 posix_os.name = "posix"
-                posix_os.killpg.side_effect = [None, PermissionError(1, "Operation not permitted")]
+                permission_denied = PermissionError(1, "Operation not permitted")
+                posix_os.killpg.side_effect = [None, permission_denied] if has_live_member else [permission_denied]
                 with mock.patch.object(module, "os", posix_os), \
                      mock.patch.object(module.signal, "SIGKILL", 9, create=True), \
                      mock.patch.object(module.sys, "platform", "darwin"), \
-                     mock.patch.object(module.subprocess, "check_output", return_value=" 99 S\n" + members):
+                     mock.patch.object(module.subprocess, "check_output", return_value=" 99 100 S\n" + members), \
+                     mock.patch.object(time, "monotonic", side_effect=range(0, 1000, 60)):
                     if has_live_member:
-                        with self.assertRaises(PermissionError):
+                        with self.assertRaisesRegex(RuntimeError, "42.*101/S") as failure:
                             module.stop_tree(process)
+                        self.assertIs(failure.exception.__cause__, permission_denied)
+                        process.wait.assert_not_called()
                     else:
                         module.stop_tree(process)
+                        posix_os.killpg.assert_called_once_with(42, module.signal.SIGTERM)
+
+    def test_macos_checkpoint_waits_for_group_to_drain_after_sigkill(self):
+        spec = importlib.util.spec_from_file_location("cache_build_deadline", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for kill_error in (None, PermissionError(1, "Operation not permitted")):
+            with self.subTest(kill_error=kill_error):
+                process = mock.Mock(pid=42)
+                posix_os = mock.Mock(name="posix_os")
+                posix_os.name = "posix"
+                posix_os.killpg.side_effect = [None, kill_error]
+                with mock.patch.object(module, "os", posix_os), \
+                     mock.patch.object(module.signal, "SIGKILL", 9, create=True), \
+                     mock.patch.object(module.sys, "platform", "darwin"), \
+                     mock.patch.object(time, "monotonic", side_effect=[0, 2, 2, 2.1]), \
+                     mock.patch.object(time, "sleep") as sleep, \
+                     mock.patch.object(module.subprocess, "check_output", side_effect=[
+                         " 42 101 S\n", " 42 101 UE\n", " 42 101 Z\n 99 100 S\n",
+                     ]) as ps:
+                    module.stop_tree(process)
+                self.assertEqual(posix_os.killpg.call_args_list, [mock.call(42, module.signal.SIGTERM), mock.call(42, 9)])
+                self.assertEqual(ps.call_count, 3)
+                self.assertEqual(sleep.call_count, 1)
 
     def test_success_is_complete(self):
         result, outputs = self.run_slice("print('compiled')")
