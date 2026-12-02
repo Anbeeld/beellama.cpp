@@ -1,6 +1,11 @@
 'use strict';
 
+const { setTimeout: sleep } = require('node:timers/promises');
+
 const compilerName = /^(?:macOS arm64 Metal|Ubuntu (?:x64|arm64) CPU|Ubuntu x64 (?:Vulkan|ROCm|SYCL|CUDA [0-9]+(?:\.[0-9]+)*)|Windows x64 (?:CPU|SYCL|Vulkan|HIP\/Radeon|CUDA [0-9]+(?:\.[0-9]+)*))$/;
+const queueFailure = 'The job was not acquired by Runner of type hosted even after multiple attempts';
+const queueRetryMarker = 'BEELLAMA_RELEASE_QUEUE_RETRY:';
+const maxRunAttempts = 10;
 const incompletePrefixes = [
     'BEELLAMA_BUILD_INCOMPLETE:',
     'The hosted runner lost communication with the server.',
@@ -44,9 +49,59 @@ async function pages(method, args, collection) {
     }
 }
 
+async function retryState(github, repoArgs, run, inputs, { publish, attempt, root }) {
+    if (!run.created_at || !Number.isFinite(Date.parse(run.created_at))) {
+        throw new Error('Current run has no valid creation time for the retry search.');
+    }
+    // Include finished children to cover manual reruns of an earlier run in the chain.
+    const runs = await pages(github.rest.actions.listWorkflowRuns, {
+        ...repoArgs, workflow_id: 'release.yml', event: 'workflow_dispatch', branch: 'main',
+        created: `>=${run.created_at}`,
+    }, 'workflow_runs');
+    const mainDispatches = runs.filter(run => run.head_branch === 'main' && run.event === 'workflow_dispatch');
+    const baseTitle = `Build ${inputs.source_ref} Preview`;
+    const superseded = !publish && mainDispatches.some(other => Number(other.id) > Number(run.id) &&
+        (other.display_title === baseTitle || other.display_title?.startsWith(`${baseTitle} [chain `)));
+    const hasChild = mainDispatches.some(other => {
+        const suffix = / \[chain ([1-9][0-9]*) attempt ([012])\]$/.exec(other.display_title ?? '');
+        return suffix && suffix[1] === root && Number(suffix[2]) > attempt;
+    });
+    return { superseded, hasChild };
+}
+
+async function sourceCurrent(github, repoArgs, inputs, publish) {
+    if (publish) return true;
+    const { data } = await github.rest.repos.getBranch({ ...repoArgs, branch: inputs.source_ref });
+    return data.commit.sha === inputs.source_sha;
+}
+
+async function stableSourceCurrent(github, repoArgs, inputs) {
+    const { data } = await github.rest.git.getRef({ ...repoArgs, ref: `tags/${inputs.tag_name}` });
+    let tag = data.object;
+    while (tag.type === 'tag') {
+        const { data } = await github.rest.git.getTag({ ...repoArgs, tag_sha: tag.sha });
+        tag = data.object;
+    }
+    if (tag.type !== 'commit' || tag.sha !== inputs.source_sha) return false;
+    const { data: branch } = await github.rest.repos.getBranch({ ...repoArgs, branch: inputs.source_ref });
+    for (const basehead of [`${tag.sha}...main`, `${branch.commit.sha}...${tag.sha}`]) {
+        const { data } = await github.rest.repos.compareCommitsWithBasehead({ ...repoArgs, basehead });
+        if (data.status !== 'ahead' && data.status !== 'identical') return false;
+    }
+    return true;
+}
+
+async function jobAnnotations(github, repoArgs, job) {
+    if (!job.check_run_url) return [];
+    const id = /\/check-runs\/([0-9]+)$/.exec(job.check_run_url);
+    if (!id) throw new Error('Job has an invalid check-run URL.');
+    return pages(github.rest.checks.listAnnotations, { ...repoArgs, check_run_id: Number(id[1]) });
+}
+
 module.exports = async function retryRelease({ github, context, core, inputs, results }) {
     core.setOutput('proceed', 'false');
-    const { publish, attempt, root } = validate(inputs, context.runId);
+    const release = validate(inputs, context.runId);
+    const { publish, attempt, root } = release;
     if (!results || typeof results !== 'object' || Array.isArray(results) || Object.keys(results).length === 0 ||
         Object.values(results).some(value => !value || typeof value.result !== 'string')) {
         throw new Error('Dependency results must be a nonempty needs mapping.');
@@ -58,58 +113,43 @@ module.exports = async function retryRelease({ github, context, core, inputs, re
     const cancelled = run => run.conclusion === 'cancelled' || run.status === 'cancelled';
     const current = await getCurrent();
     if (cancelled(current)) return;
-    if (!current.created_at || !Number.isFinite(Date.parse(current.created_at))) {
-        throw new Error('Current run has no valid creation time for the retry search.');
-    }
-    // A child can have finished before a manual rerun. Do not filter by active status.
-    const runs = await pages(github.rest.actions.listWorkflowRuns, {
-        ...repoArgs, workflow_id: 'release.yml', event: 'workflow_dispatch', branch: 'main',
-        created: `>=${current.created_at}`,
-    }, 'workflow_runs');
-    const mainDispatches = runs.filter(run => run.head_branch === 'main' && run.event === 'workflow_dispatch');
-    const baseTitle = `Build ${inputs.source_ref} Preview`;
-    const superseded = !publish && mainDispatches.some(run => Number(run.id) > Number(context.runId) &&
-        (run.display_title === baseTitle || run.display_title?.startsWith(`${baseTitle} [chain `)));
-    if (superseded) return;
-
-    const sourceCurrent = async () => {
-        if (publish) return true;
-        const { data } = await github.rest.repos.getBranch({ ...repoArgs, branch: inputs.source_ref });
-        return data.commit.sha === inputs.source_sha;
-    };
-    if (!await sourceCurrent()) return;
+    const { superseded, hasChild } = await retryState(github, repoArgs, current, inputs, release);
+    if (superseded || !await sourceCurrent(github, repoArgs, inputs, publish)) return;
     if (Object.values(results).every(value => value.result === 'success')) {
+        // Native reruns reuse the earlier successful publication metadata job.
+        if (publish && current.run_attempt > 1 && !await stableSourceCurrent(github, repoArgs, inputs)) {
+            throw new Error('Stable release source no longer meets the publication ref checks.');
+        }
         if (!cancelled(await getCurrent())) core.setOutput('proceed', 'true');
         return;
     }
-    if (attempt >= 2) return;
-    const hasChild = mainDispatches.some(run => {
-        const suffix = / \[chain ([1-9][0-9]*) attempt ([012])\]$/.exec(run.display_title ?? '');
-        return suffix && suffix[1] === root && Number(suffix[2]) > attempt;
-    });
     if (hasChild) return;
 
     const jobs = await pages(github.rest.actions.listJobsForWorkflowRun, { ...runArgs, filter: 'latest' }, 'jobs');
+    const failedBuilds = jobs.filter(job => compilerName.test(job.name) && job.conclusion !== 'success');
+    let queueFailures = 0;
     let incomplete = false;
-    for (const job of jobs.filter(job => compilerName.test(job.name))) {
-        if (job.conclusion === 'timed_out') {
-            incomplete = true;
-            break;
-        }
+    for (const job of failedBuilds) {
+        if (job.conclusion === 'timed_out') incomplete = true;
         // Positive worker evidence is useful even when the job itself was cancelled.
-        if (!job.check_run_url) continue;
-        const id = /\/check-runs\/([0-9]+)$/.exec(job.check_run_url);
-        if (!id) throw new Error('Compiler job has an invalid check-run URL.');
-        const annotations = await pages(github.rest.checks.listAnnotations, {
-            ...repoArgs, check_run_id: Number(id[1]),
-        });
-        if (annotations.some(annotation => typeof annotation.message === 'string' &&
+        const annotations = await jobAnnotations(github, repoArgs, job);
+        if (job.conclusion === 'cancelled' && job.steps?.length === 0 &&
+            annotations.some(annotation => annotation.message?.startsWith(queueFailure))) {
+            queueFailures++;
+        } else if (annotations.some(annotation => typeof annotation.message === 'string' &&
             incompletePrefixes.some(prefix => annotation.message.startsWith(prefix)))) {
             incomplete = true;
-            break;
         }
     }
-    if (!incomplete || cancelled(await getCurrent()) || !await sourceCurrent()) return;
+    if (!incomplete && queueFailures === 0) return;
+    if (cancelled(await getCurrent()) || !await sourceCurrent(github, repoArgs, inputs, publish)) return;
+    if (queueFailures > 0 && queueFailures === failedBuilds.length && results['release-meta']?.result === 'success' &&
+        current.run_attempt < maxRunAttempts) {
+        // The watcher consumes only this workflow-owned notice after the run completes.
+        core.notice(queueRetryMarker + JSON.stringify(inputs));
+        return;
+    }
+    if (attempt >= 2) return;
     await github.rest.actions.createWorkflowDispatch({
         ...repoArgs, workflow_id: 'release.yml', ref: 'main',
         inputs: {
@@ -121,4 +161,40 @@ module.exports = async function retryRelease({ github, context, core, inputs, re
             retry_root: root,
         },
     });
+};
+
+module.exports.retryQueue = async function retryQueue({ github, context, core, wait = () => sleep(30_000) }) {
+    const { workflow_run: trigger, repository } = context.payload;
+    if (trigger.path !== '.github/workflows/release.yml' || trigger.head_branch !== 'main' ||
+        trigger.event !== 'workflow_dispatch' || trigger.head_repository?.id !== repository.id) return;
+
+    const repoArgs = context.repo;
+    const runArgs = { ...repoArgs, run_id: trigger.id };
+    const getRun = async () => (await github.rest.actions.getWorkflowRun(runArgs)).data;
+    let run = await getRun();
+    let runAttempt = trigger.run_attempt;
+    while (run.run_attempt === runAttempt && runAttempt < maxRunAttempts &&
+        run.status === 'completed' && run.conclusion === 'failure') {
+        const jobs = await pages(github.rest.actions.listJobsForWorkflowRunAttempt,
+            { ...runArgs, attempt_number: runAttempt }, 'jobs');
+        const gate = jobs.find(job => job.name === 'Check incomplete builds' && job.conclusion === 'success');
+        if (!gate) return;
+        const notice = (await jobAnnotations(github, repoArgs, gate)).find(annotation =>
+            annotation.message?.startsWith(queueRetryMarker));
+        if (!notice) return;
+        const inputs = JSON.parse(notice.message.slice(queueRetryMarker.length));
+        const release = validate(inputs, trigger.id);
+        const { superseded, hasChild } = await retryState(github, repoArgs, run, inputs, release);
+        if (superseded || hasChild || !await sourceCurrent(github, repoArgs, inputs, release.publish)) return;
+        const latest = await getRun();
+        if (latest.run_attempt !== runAttempt || latest.status !== 'completed' || latest.conclusion !== 'failure') return;
+
+        core.info(`Rerunning failed jobs in release run ${trigger.id} for attempt ${runAttempt + 1}/${maxRunAttempts}.`);
+        await github.rest.actions.reRunWorkflowFailedJobs(runArgs);
+        runAttempt++;
+        do {
+            await wait();
+            run = await getRun();
+        } while (run.run_attempt < runAttempt || (run.run_attempt === runAttempt && run.status !== 'completed'));
+    }
 };
