@@ -17,6 +17,7 @@ def main() -> None:
     expected = {
         "release-dispatch.yml",
         "release-preview-dispatch.yml",
+        "release-queue-retry.yml",
         "release.yml",
     }
     actual = {path.name for path in WORKFLOWS.glob("*.y*ml")}
@@ -57,6 +58,7 @@ def main() -> None:
     release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
     preview_dispatch = (WORKFLOWS / "release-preview-dispatch.yml").read_text(encoding="utf-8")
     stable_dispatch = (WORKFLOWS / "release-dispatch.yml").read_text(encoding="utf-8")
+    queue_retry = (WORKFLOWS / "release-queue-retry.yml").read_text(encoding="utf-8")
     setup_ccache = (ACTIONS / "setup-ccache/action.yml").read_text(encoding="utf-8")
 
     require(
@@ -307,6 +309,15 @@ def main() -> None:
                 f"{downstream} must wait for the successful-build decision")
     require('options: ["0", "1", "2"]' in release and "inputs.retry_root || github.run_id" in release,
             "automatic retries must have a bounded attempt and stable chain identity")
+    require('workflows: ["Build / Release"]' in queue_retry
+            and "types: [completed]" in queue_retry and "branches: [main]" in queue_retry,
+            "native queue retries must wait for the main-owned release workflow to complete")
+    require("github.event.workflow_run.id" in queue_retry and "cancel-in-progress: false" in queue_retry,
+            "native queue retry controllers must serialize by target run")
+    require("actions: write" in queue_retry and "checks: read" in queue_retry
+            and "contents: write" not in queue_retry and "persist-credentials: false" in queue_retry
+            and "ref: ${{ github.workflow_sha }}" in queue_retry,
+            "native queue retry code and permissions must belong to the controller workflow")
     require(
         "needs.release-meta.outputs.cache_channel" in release,
         "release cache keys must use the branch cache channel",
