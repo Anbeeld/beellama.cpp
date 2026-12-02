@@ -8,8 +8,9 @@ for exact names, environment variables, defaults, and validation ranges.
 
 SINQ preconditions Qwen3.5 weights before standard IQ/Q quantization, using
 fixed settings or an offline per-tensor optimizer. **Conditioned GGUFs require
-BeeLlama.** See the [SINQ feature guide](sinq.md) for the mechanism, supported
-codecs, arguments, configuration schemas, activation export and execution limits.
+BeeLlama.** Inference runs on CPU, CUDA, HIP/ROCm, Vulkan and macOS Metal. See
+the [SINQ feature guide](sinq.md) for supported codecs, placement, configuration,
+activation export and optimizer options.
 
 ## KVarN target KV cache
 

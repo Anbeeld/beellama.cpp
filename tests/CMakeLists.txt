@@ -984,6 +984,23 @@ if (GGML_CUDA)
     # CUDA0 is logical: inherit the caller's physical-device visibility mask.
 endif()
 
+function(add_qk_sinq_gpu_tests backend registry)
+    add_test(NAME test-qk-sinq-${backend} COMMAND test-qk-sinq-backend ${registry})
+    add_test(NAME test-qk-sinq-model-${backend} COMMAND test-qk-sinq-model --offload
+        ${CMAKE_CURRENT_BINARY_DIR}/qk-sinq-model-${backend}-fixtures ${registry})
+    set_tests_properties(test-qk-sinq-${backend} test-qk-sinq-model-${backend}
+        PROPERTIES SKIP_RETURN_CODE 77 LABELS ${backend})
+endfunction()
+if (GGML_HIP)
+    add_qk_sinq_gpu_tests(hip ROCm)
+endif()
+if (GGML_VULKAN)
+    add_qk_sinq_gpu_tests(vulkan Vulkan)
+endif()
+if (GGML_METAL)
+    add_qk_sinq_gpu_tests(metal MTL)
+endif()
+
 if (Python3_Interpreter_FOUND)
     add_test(NAME test-sinq-reference-identity COMMAND ${Python3_EXECUTABLE}
         ${PROJECT_SOURCE_DIR}/tests/test-sinq-reference-identity.py)

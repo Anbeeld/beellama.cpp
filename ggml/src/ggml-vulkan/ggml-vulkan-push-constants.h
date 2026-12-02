@@ -956,6 +956,7 @@ template <> inline void init_pushconst_fastdiv(vk_op_sum_rows_push_constants &p)
 struct vk_quantize_q8_1_push_constants {
     uint32_t ne;
     uint32_t num_blocks;
+    uint32_t row_vec4s;
 };
 
 struct vk_op_flash_attn_split_k_reduce_push_constants {

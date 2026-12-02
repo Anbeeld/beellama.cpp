@@ -1110,13 +1110,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
         case GGML_OP_MUL:
             {
                 ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], w->ne[1], w->ne[2], w->ne[3]);
-                ggml_tensor * b = w;
-                const std::string name = ggml_get_name(w);
-                const std::string suffix = ".sinq_scale2";
-                if (name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                    b = ggml_cast(ctx, w, GGML_TYPE_F32);
-                }
-                op_tensor = ggml_mul(ctx, a, b);
+                op_tensor = ggml_mul(ctx, a, w);
             } break;
         case GGML_OP_DIV:
             {
@@ -1211,6 +1205,76 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
     }
 
     return nullptr;
+}
+
+// A GPU's staging buffer can hold CPU weights. Metal shared and mapped buffers
+// report device ownership and remain on the GPU side of this distinction.
+static ggml_backend_dev_t sinq_placement_device(ggml_backend_buffer_type_t buft, const buft_list_t & cpu_bufts) {
+    auto * dev = ggml_backend_buft_get_device(buft);
+    // All-CPU Meta buffers are host buffers too, but still own distinct shards.
+    if (ggml_backend_dev_is_meta(dev)) {
+        return dev;
+    }
+    if (ggml_backend_buft_is_host(buft)) {
+        return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    if (dev) {
+        return dev;
+    }
+    for (const auto & [candidate, type] : cpu_bufts) {
+        if (type == buft && ggml_backend_dev_type(candidate) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return candidate;
+        }
+    }
+    return nullptr;
+}
+
+static bool sinq_device_supported(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return false;
+    }
+    if (ggml_backend_dev_is_meta(dev)) {
+        const size_t count = ggml_backend_meta_device_count(dev);
+        for (size_t i = 0; i < count; ++i) {
+            if (!sinq_device_supported(ggml_backend_meta_device_get(dev, i))) {
+                return false;
+            }
+        }
+        return count > 0;
+    }
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return true;
+    }
+    const auto reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg) {
+        return false;
+    }
+    const char * name = ggml_backend_reg_name(reg);
+    return strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0 ||
+           strcmp(name, "Vulkan") == 0 || strcmp(name, "MTL") == 0;
+}
+
+static bool sinq_scale_buft_supported(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft, int64_t n_channels) {
+    if (!ggml_backend_dev_supports_buft(dev, buft)) {
+        return false;
+    }
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 5, nullptr, true}));
+    if (!ctx) {
+        throw std::runtime_error("failed to create SINQ placement probe context");
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(buft, 0));
+    if (!buffer) {
+        return false;
+    }
+    auto * scale = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_channels);
+    scale->buffer = buffer.get();
+    for (const int n_tokens : {1, 512}) {
+        auto * activations = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_channels, n_tokens);
+        if (!ggml_backend_dev_supports_op(dev, ggml_mul(ctx.get(), activations, scale))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
@@ -1348,9 +1412,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // embedded-adapter ".lora_a"/".lora_b" tensors are always used with GGML_OP_MUL_MAT_ID
         ggml_op op;
         const bool sinq_scale = tn.suffix != nullptr && strcmp(tn.suffix, "weight.sinq_scale2") == 0;
-        if (sinq_scale) {
-            op = GGML_OP_MUL;
-        } else if (tn.suffix != nullptr && strcmp(tn.suffix, "bias") == 0) {
+        if (tn.suffix != nullptr && strcmp(tn.suffix, "bias") == 0) {
             op = info.op == GGML_OP_MUL_MAT_ID ? GGML_OP_ADD_ID : GGML_OP_ADD;
         } else if (is_matmul_scale) {
             // scale without a weight
@@ -1427,81 +1489,84 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
 
-        // check overrides
-        if (tensor_buft_overrides) {
-            std::string tensor_name = tn.str();
-            for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
-                std::regex pattern(overrides->pattern);
-                if (std::regex_search(tensor_name, pattern)) {
-                    if (overrides->buft == ggml_backend_cpu_buffer_type()) {
-                        // when overriding to a CPU buffer, consider the extra buffer types
-                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
-                        if (use_mmap) {
-                            static std::once_flag once;
-                            std::call_once(once, [] {
-                                LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
-                            });
-                        }
-                    } else {
-                        buft = overrides->buft;
-                    }
-
-                    LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) buffer type overridden to %s\n",
-                            tensor_name.c_str(),
-                            ggml_nbytes(t_meta) / 1024 / 1024, ggml_type_name(t_meta->type),
-                            ggml_backend_buft_name(buft));
-                    break;
+        auto find_override = [&](const std::string & name) -> ggml_backend_buffer_type_t {
+            for (const auto * override = tensor_buft_overrides; override && override->pattern; ++override) {
+                if (std::regex_search(name, std::regex(override->pattern))) {
+                    return override->buft;
                 }
+            }
+            return nullptr;
+        };
+        const auto override_buft = tensor_buft_overrides ? find_override(tn.str()) : nullptr;
+
+        if (sinq_scale) {
+            const std::string base_name = LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid).str();
+            const auto it = matmul_weight_bufts.find(base_name);
+            if (it == matmul_weight_bufts.end()) {
+                throw std::runtime_error(format("QK SINQ cannot resolve the base placement for '%s'", t_meta->name));
+            }
+            const auto base_buft = it->second;
+            const auto base_dev = sinq_placement_device(base_buft, *buft_list_cpu);
+            if (!sinq_device_supported(base_dev)) {
+                throw std::runtime_error(format("QK SINQ base weight '%s' has unsupported placement '%s'",
+                    base_name.c_str(), ggml_backend_buft_name(base_buft)));
+            }
+
+            // In automatic placement, follow any fallback selected for the
+            // base matmul. Explicit placement changes must agree on the device.
+            auto * requested_scale_buft = override_buft;
+            if (find_override(base_name)) {
+                auto base_meta = *require_tensor_meta(base_name);
+                const auto base_scale_name = LLM_TN_IMPL(tn.arch, tn.tensor, "scale", tn.bid, tn.xid).str();
+                const auto * base_scale_meta = get_tensor_meta(base_scale_name.c_str());
+                if (!ggml_backend_dev_supports_buft(base_dev, base_buft) ||
+                        !weight_buft_supported(hparams, &base_meta, base_scale_meta, GGML_OP_MUL_MAT, base_buft, base_dev)) {
+                    throw std::runtime_error(format("QK SINQ base weight '%s' cannot use matmul on buffer '%s'",
+                        base_name.c_str(), ggml_backend_buft_name(base_buft)));
+                }
+                if (!requested_scale_buft) {
+                    requested_scale_buft = select_weight_buft(hparams, &base_meta, base_scale_meta, GGML_OP_MUL_MAT, buft_list);
+                }
+            }
+            if (requested_scale_buft && sinq_placement_device(requested_scale_buft, *buft_list_cpu) != base_dev) {
+                throw std::runtime_error(format("QK SINQ scale placement must match base weight '%s'; use matching tensor placement overrides",
+                    base_name.c_str()));
+            }
+
+            // CPU repack and host staging buffers are for the matrix data.
+            // The companion and its F32 cache use ordinary storage on its device.
+            buft = ggml_backend_dev_buffer_type(base_dev);
+            if (override_buft && ggml_backend_dev_type(base_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                buft = override_buft;
+            }
+            if (!sinq_scale_buft_supported(base_dev, buft, t_meta->ne[0])) {
+                throw std::runtime_error(format("QK SINQ companion '%s' cannot use F32 broadcast multiply on buffer '%s'",
+                    t_meta->name, ggml_backend_buft_name(buft)));
+            }
+        } else if (override_buft) {
+            if (override_buft == ggml_backend_cpu_buffer_type()) {
+                // when overriding to a CPU buffer, consider the extra buffer types
+                buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
+                if (use_mmap) {
+                    static std::once_flag once;
+                    std::call_once(once, [] {
+                        LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
+                    });
+                }
+            } else {
+                buft = override_buft;
             }
         }
 
-        auto sinq_device_supported = [](ggml_backend_dev_t dev) {
-            if (!dev) { return false; }
-            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) { return true; }
-            const auto reg = ggml_backend_dev_backend_reg(dev);
-            return reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
-        };
-        auto check_sinq_device = [&](ggml_backend_dev_t dev) {
-            bool supported = sinq_device_supported(dev);
-            if (dev && ggml_backend_dev_is_meta(dev)) {
-                const size_t count = ggml_backend_meta_device_count(dev);
-                supported = count > 0;
-                for (size_t i = 0; i < count; ++i) {
-                    supported = supported && sinq_device_supported(ggml_backend_meta_device_get(dev,i));
-                }
-            }
-            if (!supported) {
-                throw std::runtime_error(format(
-                    "SINQ tensor '%s' requires CPU or CUDA placement (including CPU/CUDA tensor parallel devices); backend '%s' is unsupported",
-                    tn.str().c_str(), dev ? ggml_backend_dev_name(dev) : "unknown"));
-            }
-        };
+        if (override_buft) {
+            LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) buffer type overridden to %s\n",
+                    t_meta->name, ggml_nbytes(t_meta) / 1024 / 1024, ggml_type_name(t_meta->type),
+                    buft ? ggml_backend_buft_name(buft) : "unavailable");
+        }
         if (!buft) {
-            if (sinq_scale) {
-                check_sinq_device(buft_list->front().first);
-            }
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
-            }
-        }
-
-        // Auxiliary vectors must not enter CPU weight-repack buffers.
-        if (sinq_scale) {
-            auto * dev = ggml_backend_buft_get_device(buft);
-            // The built-in CPU buffer and some CPU extra buffers deliberately
-            // have a null device. Resolve only buffers registered in the CPU list.
-            if (!dev) {
-                for (const auto & candidate : *buft_list_cpu) {
-                    if (candidate.second == buft && ggml_backend_dev_type(candidate.first) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                        dev = candidate.first;
-                        break;
-                    }
-                }
-            }
-            check_sinq_device(dev);
-            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                buft = ggml_backend_dev_buffer_type(dev);
             }
         }
 

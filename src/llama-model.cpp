@@ -2178,12 +2178,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         can_prefetch.insert(per_layer_tok_embd);
     }
 
-    // populate tensors_by_name and preserve placement before mmap tensors get buffers.
+    // Populate tensors_by_name and retain the loader's buffer choices for SINQ.
     std::unordered_map<const ggml_tensor *,ggml_backend_buffer_type_t> tensor_bufts;
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
-            tensor_bufts.emplace(cur,ctx_key.buft);
+            if (n_sinq_weights && cur->type == GGML_TYPE_F16 && ggml_is_vector(cur)) {
+                tensor_bufts.emplace(cur, ctx_key.buft);
+            }
         }
     }
 
@@ -2323,27 +2325,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     };
     std::map<ggml_backend_buffer_type_t,sinq_cache_group> sinq_cache;
     size_t sinq_identity_count = 0;
-    auto sinq_placement = [&](ggml_backend_buffer_type_t buft) -> std::string {
-        // Pinned host buffers can belong to a CUDA device while their weights
-        // still reside on the host. Do not accept a device-only companion for
-        // such a base tensor merely because the owning device names match.
-        if (ggml_backend_buft_is_host(buft)) {
-            return "CPU";
-        }
-        auto * device = ggml_backend_buft_get_device(buft);
-        if (!device) {
-            for (const auto & candidate : pimpl->cpu_buft_list) {
-                if (candidate.second == buft) { device = candidate.first; break; }
-            }
-        }
-        if (!device) { throw std::runtime_error("QK SINQ cannot resolve a tensor buffer placement"); }
-        return ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU ? "CPU" : ggml_backend_dev_name(device);
-    };
     for (auto it = sinq_scales.begin(); it != sinq_scales.end();) {
         ggml_tensor * scale = it->second;
-        if (sinq_placement(tensor_bufts.at(it->first)) != sinq_placement(tensor_bufts.at(scale))) {
-            throw std::runtime_error(format("QK SINQ scale placement must match base weight '%s'; use matching tensor placement overrides",it->first->name));
-        }
         const auto & serialized = ml.weights_map.at(scale->name);
         std::vector<ggml_fp16_t> values(ggml_nelements(scale));
         // File-backed association/shard bounds were validated above. This read

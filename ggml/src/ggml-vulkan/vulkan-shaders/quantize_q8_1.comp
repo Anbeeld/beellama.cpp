@@ -16,6 +16,7 @@ layout (push_constant) uniform parameter
 {
     uint ne;
     uint num_blocks;
+    uint row_vec4s;
 } p;
 
 #include "types.glsl"
@@ -28,6 +29,10 @@ layout (binding = 0) readonly buffer A {vec4 data_a[];};
 layout (binding = 1) writeonly buffer D {block_q8_1_packed32 data_b[];};
 #else
 layout (binding = 1) writeonly buffer D {block_q8_1_x4 data_b[];};
+#endif
+
+#ifdef INPUT_SCALE
+layout (binding = 2) readonly buffer S {vec4 data_scale[];};
 #endif
 
 #ifndef USE_SUBGROUPS
@@ -58,6 +63,11 @@ void quantize(const uint wgid) {
     const uint a_idx = ib * 8 + iqs;
 
     vec4 vals = a_idx < p.ne / 4 ? data_a[a_idx] : vec4(0.0f);
+#ifdef INPUT_SCALE
+    if (a_idx < p.ne / 4) {
+        vals *= data_scale[a_idx % p.row_vec4s];
+    }
+#endif
     const vec4 abs_vals = abs(vals);
 
     // Find absolute max for each block
