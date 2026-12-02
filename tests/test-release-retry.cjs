@@ -89,7 +89,8 @@ test('all queue-cancelled build lanes can share one native rerun', async () => {
     const f = fixture({ jobs: [mac, { ...mac, name: 'Windows x64 CPU' }], annotations: [queue] });
     await f.run();
     assert.equal(f.calls.notices.length, 1);
-    assert.equal(f.calls.dispatches.length, 0);
+    assert.deepEqual(f.calls.dispatches, [{ owner: 'owner', repo: 'repo',
+        workflow_id: 'release-queue-retry.yml', ref: 'main', inputs: { run_id: '100', run_attempt: '1' } }]);
 });
 
 test('successful stable reruns revalidate the live tag and release ancestry before proceeding', async () => {
@@ -139,6 +140,7 @@ function queueWatcher(options = {}) {
         ] : [] });
     actions.reRunWorkflowFailedJobs = async ({ run_id }) => {
         assert.equal(run_id, run.id);
+        assert.equal(run.status, 'completed');
         attempts.push(run.run_attempt);
         pending = true;
     };
@@ -151,12 +153,12 @@ function queueWatcher(options = {}) {
             run.status = 'completed';
         }
     };
-    f.args.context.payload = { repository: { id: 12 }, workflow_run: { ...run } };
+    f.args.context.payload = { repository: { id: 12 }, inputs: { run_id: '100', run_attempt: '1' } };
     return { attempts, run, start: () => retry.retryQueue({ ...f.args, wait }) };
 }
 
 test('one watcher retries failed jobs on the same run up to ten total tries', async () => {
-    const f = queueWatcher();
+    const f = queueWatcher({ run: { status: 'in_progress' } });
     await f.start();
     assert.deepEqual(f.attempts, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert.equal(f.run.run_attempt, 10);

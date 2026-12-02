@@ -145,7 +145,13 @@ module.exports = async function retryRelease({ github, context, core, inputs, re
     if (cancelled(await getCurrent()) || !await sourceCurrent(github, repoArgs, inputs, publish)) return;
     if (queueFailures > 0 && queueFailures === failedBuilds.length && results['release-meta']?.result === 'success' &&
         current.run_attempt < maxRunAttempts) {
-        // The watcher consumes only this workflow-owned notice after the run completes.
+        // A release dispatched by GITHUB_TOKEN does not trigger a workflow_run watcher.
+        if (current.run_attempt === 1) {
+            await github.rest.actions.createWorkflowDispatch({
+                ...repoArgs, workflow_id: 'release-queue-retry.yml', ref: 'main',
+                inputs: { run_id: String(context.runId), run_attempt: String(current.run_attempt) },
+            });
+        }
         core.notice(queueRetryMarker + JSON.stringify(inputs));
         return;
     }
@@ -164,15 +170,22 @@ module.exports = async function retryRelease({ github, context, core, inputs, re
 };
 
 module.exports.retryQueue = async function retryQueue({ github, context, core, wait = () => sleep(30_000) }) {
-    const { workflow_run: trigger, repository } = context.payload;
-    if (trigger.path !== '.github/workflows/release.yml' || trigger.head_branch !== 'main' ||
-        trigger.event !== 'workflow_dispatch' || trigger.head_repository?.id !== repository.id) return;
-
+    const { inputs: dispatch, repository } = context.payload;
+    if (!/^[1-9][0-9]*$/.test(dispatch.run_id) || !Number.isSafeInteger(Number(dispatch.run_id)) ||
+        !/^[1-9]$/.test(dispatch.run_attempt)) throw new Error('Invalid release run ID or attempt.');
     const repoArgs = context.repo;
-    const runArgs = { ...repoArgs, run_id: trigger.id };
+    const runId = Number(dispatch.run_id);
+    const runArgs = { ...repoArgs, run_id: runId };
     const getRun = async () => (await github.rest.actions.getWorkflowRun(runArgs)).data;
     let run = await getRun();
-    let runAttempt = trigger.run_attempt;
+    if (run.path !== '.github/workflows/release.yml' || run.head_branch !== 'main' ||
+        run.event !== 'workflow_dispatch' || run.head_repository?.id !== repository.id) return;
+    let runAttempt = Number(dispatch.run_attempt);
+    // The dispatching release gate is still running when it starts this workflow.
+    while (run.run_attempt === runAttempt && run.status !== 'completed') {
+        await wait();
+        run = await getRun();
+    }
     while (run.run_attempt === runAttempt && runAttempt < maxRunAttempts &&
         run.status === 'completed' && run.conclusion === 'failure') {
         const jobs = await pages(github.rest.actions.listJobsForWorkflowRunAttempt,
@@ -183,13 +196,13 @@ module.exports.retryQueue = async function retryQueue({ github, context, core, w
             annotation.message?.startsWith(queueRetryMarker));
         if (!notice) return;
         const inputs = JSON.parse(notice.message.slice(queueRetryMarker.length));
-        const release = validate(inputs, trigger.id);
+        const release = validate(inputs, runId);
         const { superseded, hasChild } = await retryState(github, repoArgs, run, inputs, release);
         if (superseded || hasChild || !await sourceCurrent(github, repoArgs, inputs, release.publish)) return;
         const latest = await getRun();
         if (latest.run_attempt !== runAttempt || latest.status !== 'completed' || latest.conclusion !== 'failure') return;
 
-        core.info(`Rerunning failed jobs in release run ${trigger.id} for attempt ${runAttempt + 1}/${maxRunAttempts}.`);
+        core.info(`Rerunning failed jobs in release run ${runId} for attempt ${runAttempt + 1}/${maxRunAttempts}.`);
         await github.rest.actions.reRunWorkflowFailedJobs(runArgs);
         runAttempt++;
         do {

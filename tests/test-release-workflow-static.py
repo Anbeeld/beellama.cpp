@@ -307,10 +307,10 @@ def main() -> None:
                 f"{downstream} must wait for the successful-build decision")
     require('options: ["0", "1", "2"]' in release and "inputs.retry_root || github.run_id" in release,
             "automatic retries must have a bounded attempt and stable chain identity")
-    require('workflows: ["Build / Release"]' in queue_retry
-            and "types: [completed]" in queue_retry and "branches: [main]" in queue_retry,
-            "native queue retries must wait for the main-owned release workflow to complete")
-    require("github.event.workflow_run.id" in queue_retry and "cancel-in-progress: false" in queue_retry,
+    require("\n  workflow_dispatch:\n" in queue_retry and "\n  workflow_run:\n" not in queue_retry
+            and "github.ref == 'refs/heads/main'" in queue_retry,
+            "bot-dispatched releases must explicitly dispatch the main-owned retry workflow")
+    require("inputs.run_id" in queue_retry and "cancel-in-progress: false" in queue_retry,
             "native queue retry controllers must serialize by target run")
     require("actions: write" in queue_retry and "checks: read" in queue_retry
             and "contents: write" not in queue_retry and "persist-credentials: false" in queue_retry
