@@ -18,24 +18,34 @@ def set_checkpoint(value: bool) -> None:
         output.write(f"checkpoint={'true' if value else 'false'}\n")
 
 
+def signal_process_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+        # macOS can return EPERM when only zombies remain in the group.
+        processes = subprocess.check_output(["/bin/ps", "-ax", "-o", "pgid=", "-o", "state="], text=True, timeout=5)
+        for row in processes.splitlines():
+            group, state = row.split(maxsplit=1)
+            if int(group) == pgid and not state.startswith("Z"):
+                raise
+
+
 def stop_tree(process) -> None:
     if os.name == "nt":
         process.stop_tree()
     else:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        signal_process_group(process.pid, signal.SIGTERM)
         try:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:
             pass
         # The leader may exit before compiler children, including children that
         # ignore SIGTERM. Always terminate the remaining process group as well.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        signal_process_group(process.pid, signal.SIGKILL)
     process.wait()
 
 
