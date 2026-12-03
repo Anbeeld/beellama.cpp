@@ -2,7 +2,9 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "mmvq-ptq1_0.cuh"
+#endif
 
 #include <cstdint>
 #include <type_traits>
@@ -1798,6 +1800,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // PTQ1_0, plain 2D, 1-8 columns: planar-transposed activations + dedicated kernel (mmvq-ptq1_0.cuh).
     // GGML_CUDA_PTQ1_PT=0 keeps the generic kernel (A/B switch). Anything else falls through unchanged.
     if (src0->type == GGML_TYPE_PTQ1_0 && !ids && src1->type == GGML_TYPE_F32 && !input_scale &&
@@ -1815,6 +1818,7 @@ void ggml_cuda_mul_mat_vec_q(
             return;
         }
     }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const bool paired_input = fusion && fusion->gate_input_scale;

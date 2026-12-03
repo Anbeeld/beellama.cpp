@@ -54,7 +54,9 @@ static __device__ __forceinline__ int ggml_cuda_dp4a_us(const unsigned int a, co
 // dedicated 2D kernel geometry, see mul_mat_vec_ptq1_0_pt below
 #define PTQ1_0_PT_THREADS      128
 #define PTQ1_0_PT_MAX_ROWS     16
-#define PTQ1_0_PT_MAX_COLS     8    // equals MMVQ_MAX_BATCH_SIZE, checked in mmvq.cu
+#define PTQ1_0_PT_MAX_COLS     8    // must equal MMVQ_MAX_BATCH_SIZE (static_assert below)
+// mmvq.cuh is included by mmvq.cu before this header
+static_assert(PTQ1_0_PT_MAX_COLS == MMVQ_MAX_BATCH_SIZE, "PT kernel handles the same column range as MMVQ");
 #define PTQ1_0_PT_SMEM_FLOATS  4096 // 16 KiB target when choosing rows per CTA; the launch may request more for one item
 
 // the PT path is CUDA only; HIP keeps the block_q8_1 layout and the old vec_dot
