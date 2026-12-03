@@ -3,6 +3,7 @@
 ## v0.5.1
 
 - Updated the llama.cpp base to `918fe468d` and ggml to 1.1.1. Inherited changes include Inkling 2 and Inkling 2 Mini support with speculative drafting, indexed FlashAttention bias, `llama-quantize --target-size` and `--target-bpw`, and server prompt-cache fixes. `llama-perplexity` now honors `--chunks` with `--kl-divergence`.
+- Added SINQ inference support on AMD ROCm (HIP), Vulkan, and macOS Metal for SINQ-conditioned Qwen3.5 GGUFs, including mixed CPU/GPU layer offload. See the [SINQ guide](docs/sinq.md#support-and-compatibility).
 - The RPC wire protocol is now 12.0.0. Use matching BeeLlama builds on the RPC client and server.
 - Recurrent rollback now uses replay for supported models such as Qwen3.5. Regenerate saved sequence states and slot caches for replay-enabled contexts after upgrading.
 - Fixed layer offload for looped models such as Inkling 2 so each loop's KV cache stays on the same device as its shared weights.
