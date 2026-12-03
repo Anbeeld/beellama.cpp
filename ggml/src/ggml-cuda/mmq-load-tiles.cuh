@@ -355,21 +355,21 @@ static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_ptq1_0(const cha
 #    endif
 
         // Branch-free unpack: all 8 lanes run the same 5-iteration trit loop on their own 32-bit word. Only smem store offsets differ, so the warp does not diverge.
-        const uint32_t packed = get_int_b4(bxi->qs, lane < 7 ? lane : 6);
-        uint32_t       v_lo   = __byte_perm(packed, 0, 0x4140);   // bytes 0,1 as 16-bit lanes
-        uint32_t       v_hi   = __byte_perm(packed, 0, 0x4342);   // bytes 2,3
+        const uint32_t packed    = get_int_b4(bxi->qs, lane < 7 ? lane : 6);
+        uint32_t       v_lo      = __byte_perm(packed, 0, 0x4140);  // bytes 0,1 as 16-bit lanes
+        uint32_t       v_hi      = __byte_perm(packed, 0, 0x4342);  // bytes 2,3
         const bool     full_lane = lane < 6;
-        v_hi = full_lane ? v_hi : v_lo;                           // lane 6: both halves walk qh0/qh1
-        const int  dst_base   = lane < 4 ? lane : 16 + lane;      // lanes 4,5 -> 20,21
-        const int  dst_stride = lane < 4 ? 4 : 2;
-        int q[5];
+        v_hi                     = full_lane ? v_hi : v_lo;         // lane 6: both halves walk qh0/qh1
+        const int dst_base       = lane < 4 ? lane : 16 + lane;     // lanes 4,5 -> 20,21
+        const int dst_stride     = lane < 4 ? 4 : 2;
+        int       q[5];
 #    pragma unroll
         for (int t = 0; t < 5; ++t) {
             const uint32_t w_lo = v_lo * 3;
             const uint32_t w_hi = v_hi * 3;
-            v_lo = w_lo & 0x00FF00FF;
-            v_hi = w_hi & 0x00FF00FF;
-            q[t] = __vsub4(__byte_perm(w_lo, w_hi, 0x7531), 0x01010101);
+            v_lo                = w_lo & 0x00FF00FF;
+            v_hi                = w_hi & 0x00FF00FF;
+            q[t]                = __vsub4(__byte_perm(w_lo, w_hi, 0x7531), 0x01010101);
             if (full_lane) {
                 row[dst_base + t * dst_stride] = q[t];
             }
