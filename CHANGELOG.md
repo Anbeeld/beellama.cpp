@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.5.1
+
+- Updated the llama.cpp base to `918fe468d` and ggml to 1.1.1. Inherited changes include Inkling 2 and Inkling 2 Mini support with speculative drafting, indexed FlashAttention bias, `llama-quantize --target-size` and `--target-bpw`, and server prompt-cache fixes. `llama-perplexity` now honors `--chunks` with `--kl-divergence`.
+- Added SINQ inference support on AMD ROCm (HIP), Vulkan, and macOS Metal for SINQ-conditioned Qwen3.5 GGUFs, including mixed CPU/GPU layer offload. See the [SINQ guide](docs/sinq.md#support-and-compatibility).
+- The RPC wire protocol is now 12.0.0. Use matching BeeLlama builds on the RPC client and server.
+- Recurrent rollback now uses replay for supported models such as Qwen3.5. Regenerate saved sequence states and slot caches for replay-enabled contexts after upgrading.
+- Fixed layer offload for looped models such as Inkling 2 so each loop's KV cache stays on the same device as its shared weights.
+- Fixed KVarN cache initialization for hybrid sliding-window attention models such as LFM3, including prefill and sliding-window rollover. Also fixed HIP/ROCm compilation of KVarN attention kernels on toolchains without CUDA-style warp synchronization.
+- Fixed DFlash1 adaptive draft-max probing and timing so the controller periodically measures draft depths and the no-draft baseline. Eligible single-slot runs batch draft-cache updates and can verify greedy drafts without transferring full logits to the CPU.
+- Reduced reasoning loop guard false positives by requiring three non-overlapping n-gram matches before counting repetition coverage. Force-closing a loop omits the budget-exhaustion message, and reasoning-token usage remains available with the guard off. OpenAI-compatible chat responses report interventions in `loop_guard`, including in the final chunk that carries the finish reason.
+- Fixed Windows server stalls when sending large tool requests to MCP subprocesses over stdio.
+- Router preset reload now uses upstream's `GET /models?reload=1` and returns the refreshed model list. The Bee-specific `POST /models/reload` route was removed.
+
 ## v0.5.0
 
 - Updated the llama.cpp base from `d327bf1f0` to `3c809f443` and ggml to 0.28.0. Inherited changes include DeepSeek V4.1, LiquidAI LFM3/d1 multimodal models, Limite 1B, Mistral Large 4 and MiniCPM-OCR-Jev; FP8 weights, batched tensor transfers, no-allocation memory measurement, realtime conversations/tool calls, deferred tools, router memory scheduling, conversation compaction and search. Also includes CUDA fusion, CDNA sparse attention, SYCL quantized-cache FlashAttention, OpenCL quant/indexer support, Metal/Hexagon updates, parser/DRY limits, and conversion/server/Web UI fixes.

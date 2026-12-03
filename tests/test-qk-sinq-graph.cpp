@@ -1,5 +1,7 @@
 #include "llama-adapter.h"
+#include "llama-cpp.h"
 #include "llama-graph.h"
+#include "llama-model.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -17,13 +19,16 @@ int main() {
                              GGML_TYPE_Q5_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1 }) {
       for (const int k : { 256, 512 }) {
         llm_graph_result result(128);
+        llama_model_ptr model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        require(model != nullptr, "could not create metadata-only model");
+        model->hparams.n_layer_all = 1;
+        model->hparams.n_embd = k;
+        model->hparams.n_head_arr[0] = 1;
+        model->hparams.n_head_kv_arr[0] = 1;
+        model->hparams.n_embd_head_k_full = k;
+        model->hparams.n_embd_head_v_full = k;
         llm_graph_params params = {};
-        params.hparams.n_layer_all = 1;
-        params.hparams.n_embd = k;
-        params.hparams.n_head_arr[0] = 1;
-        params.hparams.n_head_kv_arr[0] = 1;
-        params.hparams.n_embd_head_k_full = k;
-        params.hparams.n_embd_head_v_full = k;
+        params.model = model.get();
         params.res = &result;
 
         auto * ctx = result.get_ctx();

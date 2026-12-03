@@ -1,4 +1,4 @@
-# BeeLlama v0.5.0 argument reference
+# BeeLlama v0.5.1 argument reference
 
 This page covers Bee-owned arguments and the upstream arguments whose behavior
 BeeLlama extends. Run `llama-server --help` or `llama-cli --help` for the full
@@ -302,11 +302,10 @@ N-gram-only modes do not create a draft context.
 capabilities. Matching upstream, each entry's `status` exposes the child argv
 (`status.args`) and, for preset-backed models, the resolved INI preset
 (`status.preset`) with sensitive options stripped; these may contain local
-paths for custom-path preset models. It ignores former reload query parameters.
-Refresh model sources
-with `POST /models/reload`; when `--api-key` is configured this mutation
-requires the same `Authorization: Bearer ...` or `X-Api-Key` authentication as
-other non-public routes. `--hf-token` is a sensitive option: router children
+paths for custom-path preset models. Use `GET /models?reload=1` to refresh model
+sources and return the updated list. When `--api-key` is configured, model
+listing and reload requests require `Authorization: Bearer ...` or `X-Api-Key`.
+`--hf-token` is a sensitive option: router children
 receive it through `HF_TOKEN`, never through argv or serialized presets.
 
 See [INI presets](preset.md) for syntax, inheritance, remote presets, and a Bee
@@ -335,7 +334,7 @@ runtime settings, so keep tokenizer/model settings matched as well.
 
 | Argument | Env var | Default | Behavior |
 |---|---|---|---|
-| `-DGGML_CUDA_FA_ALL_QUANTS=ON` | — | Off | Expands the CUDA vector matrix from 50 to all 169 standard cache pairs and, when `GGML_CUDA_KVARN=ON`, KVarN fast-decode instances from 15 balanced pairs to all 36 ordered bit pairs. Valid KVarN pairs outside the fast matrix use descriptor-native MMA. |
+| `-DGGML_CUDA_FA_ALL_QUANTS=ON` | — | Off | Expands the CUDA vector matrix from 51 to all 196 standard cache pairs and, when `GGML_CUDA_KVARN=ON`, KVarN fast-decode instances from 15 balanced pairs to all 36 ordered bit pairs. Valid KVarN pairs outside the fast matrix use descriptor-native MMA. |
 | `-DGGML_CUDA_KVARN=ON/OFF` | — | On | Compiles or omits the shared CUDA/HIP KVarN kernels and CUDA native-attention template instances. When enabled, `GGML_CUDA_FA_ALL_QUANTS` selects 15 default or all 36 CUDA fast-decode pairs. CUDA devices without the specialized Turing MMA contract use the portable direct-record route when their warp, thread-block, shared-memory, head-dimension, and tail-type capabilities pass. |
 
 Release packages are built with CUDA 12.4 and 13.3. CUDA 12.4 can emit the

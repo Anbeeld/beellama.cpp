@@ -18,8 +18,7 @@ static void check(bool ok, const char * message) {
 
 static void run_case(ggml_backend_t backend, const char * name, ggml_type type,
                      int k, int width, int tokens, int batches, bool four_dimensional,
-                     bool with_bias, bool identity, bool materialize_product = true) {
-    const int n = 19;
+                     bool with_bias, bool identity, bool materialize_product = true, bool cached_scale = false, int n = 19) {
     std::vector<float> source(n*k), divided(n*k), input(k*tokens*batches), product(input.size());
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < k; ++j) {
@@ -58,19 +57,20 @@ static void run_case(ggml_backend_t backend, const char * name, ggml_type type,
     auto * ctx = ggml_init({64*ggml_tensor_overhead()+2*ggml_graph_overhead(), nullptr, true});
     check(ctx != nullptr, "context allocation");
     auto * w = ggml_new_tensor_2d(ctx, type, k, n);
-    auto * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, k);
+    auto * t = ggml_new_tensor_1d(ctx, cached_scale ? GGML_TYPE_F32 : GGML_TYPE_F16, k);
     // Both a 1D companion and a 2D weight broadcast across these batch axes.
     const int dim2 = four_dimensional ? std::min(2, batches) : batches;
     const int dim3 = batches/dim2;
     auto * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k, tokens, dim2, dim3);
     auto * precomputed = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k, tokens, dim2, dim3);
-    auto * scaled = ggml_mul(ctx, x, ggml_cast(ctx, t, GGML_TYPE_F32));
+    auto * scaled = ggml_mul(ctx, x, cached_scale ? t : ggml_cast(ctx, t, GGML_TYPE_F32));
     // Observable intermediates must not be elided by backend fusion.
     if (materialize_product) { ggml_set_output(scaled); }
     auto * actual = ggml_mul_mat(ctx, w, scaled);
     // Independent control: no graph cast, multiply, or scale-graph helper.
     // The very same ordinary QK tensor and backend kernel consume host t*x.
     auto * expected = ggml_mul_mat(ctx, w, precomputed);
+    check(ggml_backend_supports_op(backend, scaled), "backend rejects SINQ input scaling");
     check(ggml_backend_supports_op(backend, actual) && ggml_backend_supports_op(backend, expected),
           "backend rejects ordinary QK matmul");
     std::vector<float> bias_values(n);
@@ -94,7 +94,13 @@ static void run_case(ggml_backend_t backend, const char * name, ggml_type type,
     auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     check(buffer != nullptr, "backend buffer allocation");
     ggml_backend_tensor_set(w, packed.data(), 0, packed.size());
-    ggml_backend_tensor_set(t, scales.data(), 0, scales.size()*sizeof(ggml_fp16_t));
+    if (cached_scale) {
+        std::vector<float> cached_scales(scales.size());
+        ggml_fp16_to_fp32_row(scales.data(), cached_scales.data(), scales.size());
+        ggml_backend_tensor_set(t, cached_scales.data(), 0, cached_scales.size()*sizeof(float));
+    } else {
+        ggml_backend_tensor_set(t, scales.data(), 0, scales.size()*sizeof(ggml_fp16_t));
+    }
     if (bias) { ggml_backend_tensor_set(bias, bias_values.data(), 0, bias_values.size()*sizeof(float)); }
     std::vector<float> observed(n*tokens*batches), reference(observed.size()), backend_product(product.size());
     std::vector<uint8_t> readback(packed.size());
@@ -136,8 +142,9 @@ static void run_case(ggml_backend_t backend, const char * name, ggml_type type,
             // eight F32 epsilons, not error against an unquantized scalar dot.
             const float tolerance = 8*std::numeric_limits<float>::epsilon()*std::max(1.f, std::abs(reference[i]));
             if (!std::isfinite(observed[i]) || !std::isfinite(reference[i]) || error > tolerance) {
-                std::fprintf(stderr, "index=%zu actual=%.9g expected=%.9g tolerance=%g\n",
-                             i, observed[i], reference[i], tolerance);
+                std::fprintf(stderr, "%s %s K=%d tokens=%d batches=%d observable=%d cached=%d index=%zu actual=%.9g expected=%.9g tolerance=%g\n",
+                             name, ggml_type_name(type), k, tokens, batches, materialize_product, cached_scale, i,
+                             observed[i], reference[i], tolerance);
                 check(false, "same-stock-QK backend numeric mismatch");
             }
         }
@@ -300,16 +307,27 @@ static void run_scale_layout(ggml_backend_t backend, bool column_scale, bool off
 }
 
 int main(int argc, char ** argv) try {
-    check(argc <= 2, "usage: test-qk-sinq-backend [CPU|CUDA0]");
-    const char * name = argc > 1 ? argv[1] : "CPU";
-    check(std::strcmp(name, "CPU") == 0 || std::strcmp(name, "CUDA0") == 0, "expected CPU or CUDA0");
+    check(argc <= 2, "usage: test-qk-sinq-backend [REGISTRY|DEVICE]");
+    const char * selector = argc > 1 ? argv[1] : "CPU";
     // Initialize CPU FP16 conversion tables before running the optimizer.
     auto * init = ggml_init({1024, nullptr, true});
     check(init != nullptr, "conversion table initialization");
     ggml_free(init);
     ggml_backend_load_all();
-    auto * dev = ggml_backend_dev_by_name(name);
+    auto * dev = ggml_backend_dev_by_name(selector);
+    if (!dev) {
+        const auto reg = ggml_backend_reg_by_name(selector);
+        if (reg && ggml_backend_reg_dev_count(reg) > 0) {
+            dev = ggml_backend_reg_dev_get(reg, 0);
+        }
+    }
+    const bool required_device = std::strcmp(selector, "CPU") == 0 || std::strcmp(selector, "CUDA0") == 0;
+    if (!dev && !required_device) {
+        std::fprintf(stderr, "SINQ device or registry %s unavailable\n", selector);
+        return 77;
+    }
     check(dev != nullptr, "requested backend unavailable");
+    const char * name = ggml_backend_dev_name(dev);
     auto * backend = ggml_backend_dev_init(dev, nullptr);
     check(backend != nullptr, "backend initialization");
     for (auto type : { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K }) {
@@ -340,8 +358,7 @@ int main(int argc, char ** argv) try {
             for (int tokens : {1,4,128}) { run_case(backend,name,type,256,64,tokens,2,false,true,identity); }
         }
     }
-    // Characterize fused input scaling against independently precomputed F32
-    // activations, including tail padding, batched shapes and CUDA graph replay.
+    // Characterize fused input scaling with explicit F16-to-F32 promotion.
     for (auto type : {GGML_TYPE_Q2_K,GGML_TYPE_Q5_K,GGML_TYPE_Q4_0,GGML_TYPE_Q4_1,
                       GGML_TYPE_Q3_K,GGML_TYPE_Q4_K,GGML_TYPE_Q6_K,GGML_TYPE_Q8_0,
                       GGML_TYPE_IQ1_S,GGML_TYPE_IQ2_XXS,GGML_TYPE_IQ4_XS}) {
@@ -350,6 +367,23 @@ int main(int argc, char ** argv) try {
                 run_case(backend,name,type,256,64,tokens,batches,true,false,false,false);
             }
         }
+    }
+    // Exercise the cached F32 input diagonal for every native SINQ codec with
+    // graph fusion eligible, including decode, prefill, tail padding and replay.
+    for (auto type : {GGML_TYPE_Q2_K,GGML_TYPE_Q3_K,GGML_TYPE_Q4_K,GGML_TYPE_Q5_K,
+                      GGML_TYPE_Q4_0,GGML_TYPE_Q4_1,GGML_TYPE_Q5_0,GGML_TYPE_Q5_1,GGML_TYPE_Q6_K,GGML_TYPE_Q8_0,
+                      GGML_TYPE_IQ1_S,GGML_TYPE_IQ1_M,GGML_TYPE_IQ2_XXS,GGML_TYPE_IQ2_XS,GGML_TYPE_IQ2_S,
+                      GGML_TYPE_IQ3_XXS,GGML_TYPE_IQ3_S,GGML_TYPE_IQ4_NL,GGML_TYPE_IQ4_XS}) {
+        for (int tokens : {1,4,17,128}) {
+            for (int batches : {1,4}) {
+                run_case(backend,name,type,256,64,tokens,batches,true,false,false,false,true);
+            }
+        }
+    }
+    // A production-sized projection selects native Q8_1 staging on Vulkan
+    // devices with integer dot products and on the CUDA/HIP fast paths.
+    for (int tokens : {1, 128}) {
+        run_case(backend, name, GGML_TYPE_Q4_K, 5120, 64, tokens, 1, false, false, false, false, true, 256);
     }
     for (auto type : {GGML_TYPE_Q2_K,GGML_TYPE_Q5_K,GGML_TYPE_Q4_0,GGML_TYPE_Q4_1,
                       GGML_TYPE_Q3_K,GGML_TYPE_Q4_K,GGML_TYPE_Q6_K,GGML_TYPE_IQ1_S,GGML_TYPE_IQ2_XXS,GGML_TYPE_IQ4_XS}) {

@@ -1,6 +1,6 @@
-# BeeLlama v0.5.0 features
+# BeeLlama v0.5.1 features
 
-BeeLlama v0.5.0 keeps a small fork surface on top of upstream llama.cpp. Use
+BeeLlama v0.5.1 keeps a small fork surface on top of upstream llama.cpp. Use
 this page to choose a feature; use the [argument reference](beellama-args.md)
 for exact names, environment variables, defaults, and validation ranges.
 
@@ -8,8 +8,9 @@ for exact names, environment variables, defaults, and validation ranges.
 
 SINQ preconditions Qwen3.5 weights before standard IQ/Q quantization, using
 fixed settings or an offline per-tensor optimizer. **Conditioned GGUFs require
-BeeLlama.** See the [SINQ feature guide](sinq.md) for the mechanism, supported
-codecs, arguments, configuration schemas, activation export and execution limits.
+BeeLlama.** Inference runs on CPU, CUDA, HIP/ROCm, Vulkan and macOS Metal. See
+the [SINQ feature guide](sinq.md) for supported codecs, placement, configuration,
+activation export and optimizer options.
 
 ## KVarN target KV cache
 
@@ -521,6 +522,10 @@ BeeLlama v0.3.x sessions and its v11 KVarN state are intentionally incompatible
 with the v0.4.0 cache type IDs and logical-record format. Restore fails closed;
 there is no compatibility reinterpretation or migration shim.
 
+Recurrent rollback contexts that use GDN replay require replay-format state.
+Restoring an older snapshot-format file into one of these contexts fails
+before changing the live cache. Reprocess the prompt to regenerate the state.
+
 Restore is transactional for both host and on-device readers. Tensor writes and
 KVarN metadata remain private until the complete frame, dimensions, layer set,
 and payload lengths validate; any error cancels staged work and leaves the live
@@ -659,6 +664,16 @@ The loop guard detects periodic repetition in hidden reasoning. Its default
 `force-close` mode asks the reasoning sampler to end the hidden section; `stop`
 ends generation. Separately, an opted-in streaming chat completion can receive
 a `reasoning_end` action through `/v1/chat/completions/control`.
+
+N-gram dominance requires at least three non-overlapping occurrences of a
+matching n-gram before counting its coverage. A guard force-close emits the
+reasoning end tag without the budget-exhaustion message. Reasoning-token usage
+remains available with the guard set to `off`.
+
+When the guard intervenes, native completions and OpenAI-compatible chat
+completions include a `loop_guard` event with the detector, coverage, action,
+and intervention count. Streaming chat responses attach it to the final
+finish-reason chunk, independently of `stream_options.include_usage`.
 
 ### When to use them
 

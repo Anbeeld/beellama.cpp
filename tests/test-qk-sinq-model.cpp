@@ -1,4 +1,5 @@
 #include "llama.h"
+#include "test-model-load-mode.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-backend.h"
@@ -8,12 +9,14 @@
 
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,6 +35,8 @@ static std::string write_config(const std::filesystem::path & dir, double streng
 }
 static std::string logs;
 static void logger(ggml_log_level, const char * text, void *) { logs += text; }
+static constexpr std::array<const char *, 2> offload_weights = { "blk.0.ffn_down.weight", "blk.1.ffn_down.weight" };
+
 static void make_model(const std::string & path, const std::string & mode, bool incompatible_shape = false, int strip_width = 64, bool anisotropic = false, bool hybrid = false) {
     ggml_context * ctx = ggml_init({64*ggml_tensor_overhead(),nullptr,true});
     gguf_context * file = gguf_init_empty();
@@ -64,23 +69,26 @@ static void make_model(const std::string & path, const std::string & mode, bool 
     gguf_set_val_u32(file,"tokenizer.ggml.unknown_token_id",0);
     gguf_set_val_u32(file,"tokenizer.ggml.bos_token_id",1);
     gguf_set_val_u32(file,"tokenizer.ggml.eos_token_id",2);
-    const bool sinq = mode != "source" && mode != "metadata_only" && mode != "orphan";
+    const bool offload = mode == "offload_sinq" || mode == "offload_stock";
+    const bool sinq = mode != "source" && mode != "metadata_only" && mode != "orphan" && mode != "offload_stock";
     const char * selected_tensor = mode == "unsupported" ? "output.weight" :
         strip_width == 512 ? "blk.0.ffn_down.weight" : "blk.0.ffn_up.weight";
     if ((sinq || mode == "orphan") && mode != "missing_version") {
         if (mode == "version_dtype") { gguf_set_val_str(file,"beellama.qk_sinq.version","1"); }
         else { gguf_set_val_u32(file,"beellama.qk_sinq.version",mode == "version_value" ? 1 : 2); }
     }
-    if (mode != "source" && mode != "metadata_only") {
+    if (mode != "source" && mode != "metadata_only" && mode != "offload_stock") {
         gguf_set_val_str(file,"beellama.qk_sinq.transform","f16_input_diagonal");
         gguf_set_val_str(file,"beellama.qk_sinq.producer","native-test");
         nlohmann::json recipe={{"generator","sinq"},{"strip_width",mode == "bad_width" ? 2 : mode == "strip_misaligned" ? 512 : strip_width},
                                {"iterations",mode == "bad_iterations" ? 3 : 16},{"strength",1.0}};
         const auto text=recipe.dump(); const char * records[]={text.c_str(),text.c_str()};
-        gguf_set_arr_str(file,"beellama.qk_sinq.recipes",records,mode == "duplicate_manifest" ? 2 : 1);
-        const char * targets[] = {selected_tensor,selected_tensor};
+        const size_t selected_count = offload || mode == "duplicate_manifest" ? 2 : 1;
+        gguf_set_arr_str(file,"beellama.qk_sinq.recipes",records,selected_count);
+        const char * targets[] = {offload ? offload_weights[0] : selected_tensor,
+                                  offload ? offload_weights[1] : selected_tensor};
         if (mode != "missing_manifest") {
-            gguf_set_arr_str(file,"beellama.qk_sinq.tensors",targets,mode == "duplicate_manifest" ? 2 : 1);
+            gguf_set_arr_str(file,"beellama.qk_sinq.tensors",targets,selected_count);
         }
     }
     if (mode == "legacy_enabled" || mode == "legacy_disabled") {
@@ -92,8 +100,10 @@ static void make_model(const std::string & path, const std::string & mode, bool 
     if (mode == "hadamard") { gguf_set_val_bool(file,"prism.hadamard.test",true); }
     std::vector<std::vector<uint8_t>> payloads;
     auto add = [&](const char * name, int k, int n, bool norm = false) {
-        const bool selected = std::strcmp(name,selected_tensor) == 0;
-        const ggml_type type = sinq && selected ? GGML_TYPE_Q3_K : GGML_TYPE_F32;
+        const bool first_offload_weight = std::strcmp(name, offload_weights[0]) == 0;
+        const bool selected = offload ? first_offload_weight || std::strcmp(name, offload_weights[1]) == 0
+                                      : std::strcmp(name, selected_tensor) == 0;
+        const ggml_type type = !selected ? GGML_TYPE_F32 : offload ? GGML_TYPE_Q4_K : sinq ? GGML_TYPE_Q3_K : GGML_TYPE_F32;
         ggml_tensor * w = n == 1 ? ggml_new_tensor_1d(ctx,type,k) : ggml_new_tensor_2d(ctx,type,k,n);
         ggml_set_name(w,name);
         payloads.emplace_back(ggml_nbytes(w)); auto & data = payloads.back();
@@ -106,8 +116,19 @@ static void make_model(const std::string & path, const std::string & mode, bool 
         }
         std::vector<ggml_fp16_t> scales(k,ggml_fp32_to_fp16(1.f));
         if (mode == "valid" && selected) { scales[0]=ggml_fp32_to_fp16(2.f); }
+        if (offload && sinq && selected) {
+            // Use a power of two per Q4_K superblock. Encoding W/u and W
+            // then gives equivalent projections up to ordinary codec rounding.
+            for (int col = 0; col < k; ++col) {
+                const float factor = (col < k/2) == first_offload_weight ? 0.5f : 2.0f;
+                scales[col] = ggml_fp32_to_fp16(factor);
+                for (int row = 0; row < n; ++row) {
+                    f[row*k+col] /= factor;
+                }
+            }
+        }
         if (type == GGML_TYPE_F32) { std::memcpy(data.data(),f.data(),data.size()); }
-        else { check(ggml_quantize_chunk(type,f.data(),data.data(),0,n,k,nullptr)==data.size(),"ordinary Q3_K fixture encode"); }
+        else { check(ggml_quantize_chunk(type,f.data(),data.data(),0,n,k,nullptr)==data.size(),"ordinary QK fixture encode"); }
         w->data = data.data(); gguf_add_tensor(file,w);
         if (selected && (sinq || mode == "orphan") && mode != "missing_scale") {
             const int size = mode == "scale_shape" ? k-1 : k;
@@ -145,10 +166,192 @@ static void make_model(const std::string & path, const std::string & mode, bool 
     check(gguf_write_to_file(file,path.c_str(),false),"fixture write");
     gguf_free(file); ggml_free(ctx);
 }
-static llama_model * load(const std::string & path, llama_split_mode split = LLAMA_SPLIT_MODE_NONE, bool check_tensors = true) {
-    auto p = llama_model_default_params(); p.n_gpu_layers = 0; p.split_mode = split; p.check_tensors = check_tensors;
-    logs.clear(); return llama_model_load_from_file(path.c_str(),p);
+static llama_model_params cpu_model_params() {
+    auto p = llama_model_default_params();
+    static ggml_backend_dev_t devices[] = { nullptr };
+    p.devices = devices;
+    p.n_gpu_layers = 0;
+    return p;
 }
+
+static llama_model * load(const std::string & path, llama_split_mode split = LLAMA_SPLIT_MODE_NONE, bool check_tensors = true) {
+    auto p = cpu_model_params(); p.split_mode = split; p.check_tensors = check_tensors;
+    logs.clear(); return llama_model_load_from_file(path.c_str(),test_model_load_params(p));
+}
+
+struct offload_trace {
+    std::array<ggml_backend_dev_t, offload_weights.size()> expected;
+    std::array<bool, offload_weights.size()> seen = {};
+    bool correct = true;
+};
+
+static ggml_backend_dev_t tensor_device(const ggml_tensor * t) {
+    if (!t->buffer) {
+        return nullptr;
+    }
+    const auto buft = ggml_backend_buffer_get_type(t->buffer);
+    return ggml_backend_buft_is_host(buft) ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) :
+                                            ggml_backend_buft_get_device(buft);
+}
+
+static bool trace_sinq_projection(ggml_tensor * node, bool ask, void * user_data) {
+    if (!ask || node->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    auto & trace = *static_cast<offload_trace *>(user_data);
+    const auto * weight = node->src[0];
+    for (size_t i = 0; i < offload_weights.size(); ++i) {
+        if (std::strcmp(weight->name, offload_weights[i]) != 0) {
+            continue;
+        }
+        trace.seen[i] = true;
+        const auto * scaled = node->src[1];
+        const auto * scale = scaled->op == GGML_OP_MUL ? scaled->src[1] : nullptr;
+        const auto expected = trace.expected[i];
+        if (weight->type != GGML_TYPE_Q4_K || !scale || scale->type != GGML_TYPE_F32 ||
+            scale->ne[0] != weight->ne[0] || !ggml_is_vector(scale) ||
+            tensor_device(scale) != expected || tensor_device(scaled) != expected ||
+            tensor_device(weight) != expected || tensor_device(node) != expected) {
+            std::fprintf(stderr, "SINQ projection %s must consume its F32 input diagonal on %s\n",
+                         weight->name, ggml_backend_dev_name(expected));
+            trace.correct = false;
+        }
+    }
+    // Inspect the allocated graph without observing any intermediates or
+    // introducing synchronization and additional graph boundaries.
+    return false;
+}
+
+static llama_model_params offload_model_params(ggml_backend_dev_t * devices, int gpu_layers,
+                                               const llama_model_tensor_buft_override * overrides) {
+    auto mp = llama_model_default_params();
+    mp.devices = devices;
+    mp.n_gpu_layers = gpu_layers;
+    // The count includes the output layer. Two leaves the first block on CPU.
+    mp.split_mode = gpu_layers == 2 ? LLAMA_SPLIT_MODE_LAYER : LLAMA_SPLIT_MODE_NONE;
+    mp.use_extra_bufts = false;
+    mp.tensor_buft_overrides = overrides;
+    return test_model_load_params(mp);
+}
+
+static std::array<std::vector<float>, 3> forward_offload(const std::string & path, ggml_backend_dev_t gpu,
+        int gpu_layers, const std::array<ggml_backend_dev_t, offload_weights.size()> & expected,
+        const llama_model_tensor_buft_override * overrides) {
+    ggml_backend_dev_t devices[] = { gpu_layers ? gpu : nullptr, nullptr };
+    const auto mp = offload_model_params(devices, gpu_layers, overrides);
+    const std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(path.c_str(), mp), llama_model_free);
+    check(model != nullptr, "SINQ offload model load failed");
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    cp.n_batch = cp.n_ubatch = 8;
+    cp.n_threads = cp.n_threads_batch = 2;
+    const bool verify_sinq = expected[0] != nullptr;
+    offload_trace trace { expected };
+    if (verify_sinq) {
+        cp.cb_eval = trace_sinq_projection;
+        cp.cb_eval_user_data = &trace;
+    }
+    const std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), cp), llama_free);
+    check(ctx != nullptr, "SINQ offload context creation failed");
+
+    const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    llama_token tokens[] = { 3, 4, 5, 6, 7, 8 };
+    std::array<std::vector<float>, 3> result;
+    for (size_t step = 0; step < result.size(); ++step) {
+        trace.seen.fill(false);
+        const auto batch = step == 0 ? llama_batch_get_one(tokens, 4) : llama_batch_get_one(tokens + step + 3, 1);
+        check(llama_decode(ctx.get(), batch) == 0, "SINQ offload decode failed");
+        const auto * logits = llama_get_logits_ith(ctx.get(), -1);
+        check(logits != nullptr, "SINQ offload logits missing");
+        if (verify_sinq) {
+            check(trace.correct && std::all_of(trace.seen.begin(), trace.seen.end(), [](bool seen) { return seen; }),
+                  "SINQ projection placement not observed on the expected backend");
+        }
+        result[step].assign(logits, logits + vocab);
+        check(std::all_of(result[step].begin(), result[step].end(), [](float value) { return std::isfinite(value); }),
+              "SINQ offload produced nonfinite logits");
+    }
+    return result;
+}
+
+static double offload_nmse(const std::vector<float> & actual, const std::vector<float> & reference) {
+    check(actual.size() == reference.size(), "SINQ offload logits count differs from the stock control");
+    double error = 0.0;
+    double norm = 0.0;
+    for (size_t i = 0; i < reference.size(); ++i) {
+        const double diff = double(actual[i]) - reference[i];
+        error += diff * diff;
+        norm += double(reference[i]) * reference[i];
+    }
+    check(norm > 0.0, "SINQ offload reference logits are degenerate");
+    return error / norm;
+}
+
+static int test_offload(const std::filesystem::path & dir, const char * device_name) {
+    ggml_backend_load_all();
+    auto * gpu = ggml_backend_dev_by_name(device_name);
+    if (!gpu) {
+        const auto reg = ggml_backend_reg_by_name(device_name);
+        if (reg && ggml_backend_reg_dev_count(reg) > 0) {
+            gpu = ggml_backend_reg_dev_get(reg, 0);
+        }
+    }
+    if (!gpu) {
+        std::fprintf(stderr, "SINQ offload device or registry %s unavailable\n", device_name);
+        return 77;
+    }
+    llama_backend_init();
+    const auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    check(cpu != nullptr, "offload reference requires CPU");
+    std::filesystem::create_directories(dir);
+    const auto path = (dir / "conditioned.gguf").string();
+    const auto stock_path = (dir / "stock.gguf").string();
+    make_model(path, "offload_sinq", false, 64, false, true);
+    make_model(stock_path, "offload_stock", false, 64, false, true);
+
+    const auto cpu_buft = ggml_backend_dev_buffer_type(cpu);
+    const llama_model_tensor_buft_override matched[] = {
+        { "^blk\\.0\\.ffn_down\\.weight(\\.sinq_scale2)?$", cpu_buft }, { nullptr, nullptr },
+    };
+    const struct {
+        const char * name;
+        int gpu_layers;
+        std::array<ggml_backend_dev_t, offload_weights.size()> expected;
+        const llama_model_tensor_buft_override * overrides;
+    } cases[] = {
+        { "cpu", 0, { cpu, cpu }, nullptr },
+        { "full", 99, { gpu, gpu }, nullptr },
+        { "mixed", 2, { cpu, gpu }, nullptr },
+        { "override", 99, { cpu, gpu }, matched },
+    };
+    for (const auto & test : cases) {
+        const auto actual = forward_offload(path, gpu, test.gpu_layers, test.expected, test.overrides);
+        const auto ref = forward_offload(stock_path, gpu, test.gpu_layers, {}, test.overrides);
+        for (size_t step = 0; step < ref.size(); ++step) {
+            const double error = offload_nmse(actual[step], ref[step]);
+            std::printf("%s SINQ model %s step=%zu logits NMSE=%g\n",
+                        ggml_backend_dev_name(gpu), test.name, step, error);
+            check(error <= 1e-4, "SINQ offload logits differ from the equivalent stock control");
+        }
+    }
+
+    const llama_model_tensor_buft_override mismatched[] = {
+        { "^blk\\.0\\.ffn_down\\.weight$", cpu_buft }, { nullptr, nullptr },
+    };
+    ggml_backend_dev_t devices[] = { gpu, nullptr };
+    logs.clear();
+    llama_log_set(logger, nullptr);
+    const std::unique_ptr<llama_model, decltype(&llama_model_free)> conflict(
+        llama_model_load_from_file(path.c_str(), offload_model_params(devices, 99, mismatched)), llama_model_free);
+    llama_log_set(nullptr, nullptr);
+    check(!conflict && logs.find("scale placement must match") != std::string::npos,
+          "SINQ offload accepted a conflicting weight-only CPU override");
+    llama_backend_free();
+    return 0;
+}
+
 // Exercise real loading, runtime F32 caches and model graphs, not just a
 // synthetic scale split. CPU Meta ranks make this regression GPU-independent.
 static std::vector<float> forward_split(const std::string & path, ggml_backend_dev_t first,
@@ -165,7 +368,7 @@ static std::vector<float> forward_split(const std::string & path, ggml_backend_d
     p.tensor_split = proportions.data();
     std::fprintf(stderr,"SINQ forward: %s ranks=%d ratio=%g,%g\n",path.c_str(),second ? 2 : 1,a,b);
     logs.clear();
-    auto * model = llama_model_load_from_file(path.c_str(),p);
+    auto * model = llama_model_load_from_file(path.c_str(),test_model_load_params(p));
     if (!model) { std::fprintf(stderr,"%s",logs.c_str()); }
     check(model != nullptr,"tensor split fixture load");
     auto cp = llama_context_default_params();
@@ -723,6 +926,9 @@ static void width_roundtrips(const std::string & source, const std::filesystem::
 }
 
 int main(int argc, char ** argv) try {
+    if (argc == 4 && std::strcmp(argv[1], "--offload") == 0) {
+        return test_offload(argv[2], argv[3]);
+    }
     if (argc == 3 && std::strcmp(argv[1],"--load-only") == 0) {
         llama_log_set(logger,nullptr); llama_backend_init();
         auto * model = load(argv[2]); if (!model) { std::fprintf(stderr,"%s",logs.c_str()); }
@@ -919,8 +1125,8 @@ int main(int argc, char ** argv) try {
     llama_model_kv_override obsolete_override[2] = {};
     std::strcpy(obsolete_override[0].key,"beellama.qk_sinq.kurtosis_gate");
     obsolete_override[0].tag=LLAMA_KV_OVERRIDE_TYPE_BOOL; obsolete_override[0].val_bool=false;
-    auto override_source=llama_model_default_params(); override_source.n_gpu_layers=0; override_source.kv_overrides=obsolete_override;
-    auto * overridden=llama_model_load_from_file(source.c_str(),override_source);
+    auto override_source=cpu_model_params(); override_source.kv_overrides=obsolete_override;
+    auto * overridden=llama_model_load_from_file(source.c_str(),test_model_load_params(override_source));
     if (overridden) { llama_model_free(overridden); }
     check(!overridden,"unsupported metadata override accepted by loader");
     reject_copy.kv_overrides=obsolete_override;
@@ -945,17 +1151,19 @@ int main(int argc, char ** argv) try {
         };
         override_params.tensor_buft_overrides = placements;
         logs.clear();
-        auto * conflict = llama_model_load_from_file(valid.c_str(),override_params);
+        auto * conflict = llama_model_load_from_file(valid.c_str(),test_model_load_params(override_params));
         if (conflict) { llama_model_free(conflict); }
+        if (conflict || logs.find("scale placement must match") == std::string::npos) {
+            std::fprintf(stderr,"unexpected placement result (loaded=%d):\n%s\n",conflict != nullptr,logs.c_str());
+        }
         check(!conflict && logs.find("scale placement must match") != std::string::npos,
               "companion/base placement mismatch was not rejected");
         std::puts("CUDA companion/base placement mismatch rejected");
     }
-    auto no_alloc_params = llama_model_default_params();
-    no_alloc_params.n_gpu_layers = 0;
+    auto no_alloc_params = cpu_model_params();
     no_alloc_params.no_alloc = true;
     no_alloc_params.load_mode = LLAMA_LOAD_MODE_NONE;
-    auto * probe = llama_model_load_from_file(valid.c_str(),no_alloc_params);
+    auto * probe = llama_model_load_from_file(valid.c_str(),test_model_load_params(no_alloc_params));
     check(probe != nullptr,"no-allocation fit probe with validated companions");
     llama_model_free(probe);
     llama_backend_free(); std::puts("SINQ model tests passed"); return 0;

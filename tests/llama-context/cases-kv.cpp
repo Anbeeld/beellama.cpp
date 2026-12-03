@@ -1,13 +1,14 @@
 // KV cache state cases
 //
 #include "test-case.h"
+#include "../test-model-load-mode.h"
 
 #include "test-log.h"
 #include "test-util.h"
 
 #include "common.h"
 
-#include "../../src/llama-ext.h" // llama_model_set_attn_rot
+#include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
 #include <algorithm>
 #include <cstdio>
@@ -474,6 +475,29 @@ struct case_state_restore_failure : ctx_test {
 
                 return nread == 0;
             }},
+            { "device", [&]() {
+                std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == state.size());
+                llama_memory_seq_rm(mem, 0, -1, -1);
+
+                // the state starts with the magic and the source seq_id; the seq_id selects the stored device data
+                const llama_seq_id seq_id_unknown = 3;
+
+                std::vector<std::vector<uint8_t>> inputs(5, state);
+                inputs[0][0] ^= 0xff;
+                inputs[1].resize(sizeof(uint32_t) / 2);
+                inputs[2].resize(sizeof(uint32_t) + sizeof(llama_seq_id) / 2);
+                memcpy(inputs[3].data() + sizeof(uint32_t), &seq_id_unknown, sizeof(seq_id_unknown));
+                inputs[4].resize(sizeof(uint32_t) + sizeof(llama_seq_id) + 1);
+
+                for (const auto & data : inputs) {
+                    if (llama_state_seq_set_data_ext(ctx.get(), data.data(), data.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }},
         };
 
         for (const auto & [name, restore_failed] : sub_cases) {
@@ -558,7 +582,8 @@ struct case_state_rotation : ctx_test {
             }
 
             llama_token token = 0;
-            if (llama_decode(src.get(), llama_batch_get_one(&token, 1))) {
+            common_batch batch = common_batch_get_one(src.get(), &token, 1);
+            if (llama_process(src.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
                 TLOG_ERR("%s: failed to decode a token\n", __func__);
                 success = false;
                 break;
@@ -736,7 +761,7 @@ struct case_noalloc : ctx_test {
         mparams.no_alloc  = true;
         mparams.load_mode = LLAMA_LOAD_MODE_NONE;
 
-        llama_model_ptr model(llama_model_load_from_file(path.c_str(), mparams));
+        llama_model_ptr model(llama_model_load_from_file(path.c_str(), test_model_load_params(mparams)));
         CTX_REQUIRE(model, "failed to load the model with no_alloc");
 
         auto ctx = init_ctx(model.get(), common_context_params_to_llama(mr.params), 0);
@@ -770,9 +795,10 @@ struct case_comp_padding : ctx_test {
     }
 
     std::string skip_reason(model_run & mr) const override {
-        char arch[64] = {};
-        llama_model_meta_val_str(mr.model, "general.architecture", arch, sizeof(arch));
-        return strcmp(arch, "deepseek4") == 0 || strcmp(arch, "deepseek41") == 0 ? "" : "requires DeepSeek V4 or V4.1";
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const llm_arch arch = llama_arch_from_string(arch_name);
+        return arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4 or V4.1";
     }
 
     case_result run(model_run & mr) const override {

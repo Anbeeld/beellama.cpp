@@ -287,10 +287,17 @@ def main() -> None:
         raise AssertionError("DFlash must rotate injected K for both base and ISWA quantized caches")
     if dflash.count("Vcur = llama_mul_mat_hadamard(ctx0, Vcur") != 2:
         raise AssertionError("DFlash must rotate injected V for both base and ISWA quantized caches")
-    injection = dflash.split("// KV cache injection", 1)[1].split("// tok_embd from the target model", 1)[0]
-    if injection.count("build_kv_store(") != 2:
+    store, injection = dflash.split("void llama_model_dflash::graph_base::store_inject_kv(", 1)[1].split(
+        "// KV cache injection", 1
+    )
+    injection = injection.split("ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens", 1)[0]
+    if store.count("build_kv_store(") != 2:
         raise AssertionError("DFlash base and iSWA injection must use the generic body+exact-tail KV store helper")
-    if "->cpy_k(" in injection or "->cpy_v(" in injection:
+    require(store, "inp_attn_iswa->get_tail_idxs(is_swa)", "DFlash iSWA injection must pass its subcache tail rows")
+    require(store, "self_tail_idxs", "DFlash base injection must pass its tail rows")
+    if injection.count("store_inject_kv(Kcur, Vcur, il)") != 2:
+        raise AssertionError("DFlash fused and layer-local injections must share the tail-aware store")
+    if any(call in store or call in injection for call in ("->cpy_k(", "->cpy_v(")):
         raise AssertionError("DFlash injection must not bypass exact-tail storage with direct body-only writes")
 
     server_context = (ROOT / "tools/server/server-context.cpp").read_text(encoding="utf-8")
@@ -313,7 +320,7 @@ def main() -> None:
     )
     require(
         draft_init,
-        "llama_model_load_from_file(model_path.c_str(), mparams)",
+        "common_model_load(params.speculative.draft.mparams.get_paths(), mparams)",
         "standalone draft loading must open the configured draft GGUF rather than the target GGUF",
     )
 
@@ -330,7 +337,9 @@ def main() -> None:
     require(release, "name: Build / Release", "the Bee release workflow was replaced by upstream's generic workflow")
     require(release, "beellama-${{", "Bee release assets must retain fork-specific names")
     windows_cuda = release.split("  windows-cuda:", 1)[1].split("  windows-hip:", 1)[0]
-    require(windows_cuda, 'cuda: "13.3"', "Bee's Windows release matrix must retain the CUDA 13.3 lane")
+    for cuda_version in ("12.8", "13.5"):
+        require(windows_cuda, f'cuda: "{cuda_version}"',
+                f"Bee's Windows release matrix must retain the CUDA {cuda_version} lane")
     if "TurboQuant" in release or "TCQ cache" in release:
         raise AssertionError("release metadata still advertises removed TurboQuant/TCQ support")
 
@@ -348,7 +357,7 @@ def main() -> None:
         require(container, "upstream DFlash and KVarN", f"{dockerfile} advertises a stale feature set")
 
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    require(agents, "50 standard vector pairs", "AGENTS.md does not describe the v0.4.0 CUDA policy")
+    require(agents, "51 standard vector pairs", "AGENTS.md does not describe the current CUDA policy")
     require(agents, "draft-dflash", "AGENTS.md does not describe upstream DFlash")
     if "GPU ring" in agents or "profit and fringe" in agents:
         raise AssertionError("AGENTS.md still describes removed speculative systems")

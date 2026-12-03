@@ -15,6 +15,7 @@ GENERATOR = (ROOT / "ggml/src/ggml-cuda/template-instances/generate_cu_files.py"
 DECODE_COMBINE_INSTANCE = (ROOT / "ggml/src/ggml-cuda/template-instances/fattn-mma-kvarn-decode-combine-instance.cu").read_text(encoding="utf-8")
 WINDOW_COMMON_INSTANCE = (ROOT / "ggml/src/ggml-cuda/template-instances/fattn-mma-kvarn-window-common-instance.cu").read_text(encoding="utf-8")
 GGML_CMAKE = (ROOT / "ggml/CMakeLists.txt").read_text(encoding="utf-8")
+CUDA_COMMON_CMAKE = (ROOT / "ggml/cmake/common.cmake").read_text(encoding="utf-8")
 BACKEND_CMAKE = {
     name: (ROOT / path).read_text(encoding="utf-8")
     for name, path in {
@@ -87,10 +88,14 @@ assert "SOURCE_FATTN_MMA_KVARN_DECODE_COMBINE" in GENERATOR and \
 assert 'list(FILTER _sources EXCLUDE REGEX "fattn-mma-kvarn")' in GGML_CMAKE and \
        'if (NOT SRC MATCHES "fattn-mma-kvarn-decode-instance-")' in GGML_CMAKE, \
     "KVarN source selection no longer excludes all KVarN-off instances or preserves common TUs"
+instance_selection = CUDA_COMMON_CMAKE.split("function(ggml_cuda_fattn_instances ", 1)[1].split("endfunction()", 1)[0]
+assert 'file(GLOB KVARN_SRCS "${DIR}/template-instances/fattn-mma-kvarn*.cu")' in instance_selection and \
+       'ggml_cuda_select_kvarn_fast_decode_sources(KVARN_SRCS "${DIR}/template-instances" ${KVARN_SRCS})' in instance_selection and \
+       "list(APPEND SRCS ${KVARN_SRCS})" in instance_selection, \
+    "shared CUDA instance selection must filter and include the generated KVarN sources"
 for backend, cmake in BACKEND_CMAKE.items():
-    assert 'file(GLOB   SRCS "' in cmake and 'template-instances/fattn-mma*.cu' in cmake and \
-           "ggml_cuda_select_kvarn_fast_decode_sources" in cmake, \
-        f"{backend} backend does not route generated MMA sources through KVarN selection"
+    assert re.search(r"ggml_cuda_fattn_instances\([^\n]+ SRCS\)", cmake), \
+        f"{backend} backend does not use the shared FlashAttention instance selection"
 assert re.findall(r"DECL_FATTN_KVARN_DECODE_COMBINE\((128|256|512)\);", DECODE_COMBINE_INSTANCE) == ["128", "256", "512"], \
     "decode combine common TU must instantiate exactly D128/D256/D512"
 assert re.findall(r"DECL_FATTN_KVARN_WINDOW_COMMON\((128|256|512)\);", WINDOW_COMMON_INSTANCE) == ["128", "256", "512"], \
