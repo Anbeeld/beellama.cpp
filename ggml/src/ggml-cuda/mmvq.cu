@@ -2,6 +2,7 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-ptq1_0.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -1794,6 +1795,24 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(ggml_is_contiguously_allocated(src0));
             GGML_ASSERT(!src0->view_src);
             CUDA_CHECK(cudaMemsetAsync((char *) src0->data + size_data, 0, size_alloc - size_data, stream));
+        }
+    }
+
+    // PTQ1_0, plain 2D, 1-8 columns: planar-transposed activations + dedicated kernel (mmvq-ptq1_0.cuh).
+    // GGML_CUDA_PTQ1_PT=0 keeps the generic kernel (A/B switch). Anything else falls through unchanged.
+    if (src0->type == GGML_TYPE_PTQ1_0 && !ids && src1->type == GGML_TYPE_F32 && !input_scale &&
+            !(fusion && (fusion->gate_input_scale || fusion->x_scale || fusion->gate_scale || fusion->shared_up)) &&
+            ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 && ne11 == ne1 && ne11 >= 1 && ne11 <= PTQ1_0_PT_MAX_COLS) {
+        static const bool pt_off = getenv("GGML_CUDA_PTQ1_PT") != nullptr && atoi(getenv("GGML_CUDA_PTQ1_PT")) == 0;
+        if (!pt_off && ptq1_0_pt_fits((int) ne00, (int) ne01, (int) ne11, fusion_local.gate != nullptr)) {
+            const int64_t ne10_pt = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+            ggml_cuda_pool_alloc<char> y_pt(ctx.pool(), ne11*ne10_pt*sizeof(block_q8_1)/QK8_1);
+            ptq1_0_pt_quantize_cuda((const float *) src1->data, y_pt.get(), ne10, src1->nb[1]/ts_src1, ne10_pt, ne11, stream);
+            const bool launched = mul_mat_vec_ptq1_0_pt_switch(
+                src0->data, y_pt.get(), fusion_local, dst_d, (int) ne00, (int) ne01, (int) ne11,
+                (int) (src0->nb[1]/ts_src0), (int) (ne10_pt/QK8_1), (int) (dst->nb[1]/ts_dst), 1, 1, stream);
+            GGML_ASSERT(launched);
+            return;
         }
     }
 
