@@ -69,14 +69,13 @@ def main() -> None:
         "cache_channel: ${{ steps.meta.outputs.cache_channel }}" in release,
         "release metadata must expose the v* cache channel",
     )
-    require(
-        "cache_parent_channel: ${{ steps.meta.outputs.cache_parent_channel }}" in release,
-        "release metadata must expose the nearest compatible predecessor cache channel",
-    )
     require("ccache_ref" not in release, "cache channel and cache owner ref must not be conflated")
+    metadata = release.split("\n  release-meta:\n", 1)[1].split("\n  macos-arm64:\n", 1)[0]
     require(
-        release.find("- name: Prune stale release caches") < release.find("- name: Clone"),
-        "stale release caches must be pruned before checkout and cache restoration",
+        "- name: Prune stale release caches" in metadata
+        and metadata.index("- name: Resolve release metadata") < metadata.index("- name: Prune stale release caches")
+        and "CACHE_CHANNEL: ${{ steps.meta.outputs.cache_channel }}" in metadata,
+        "release metadata must validate the cache channel before pruning and before build jobs restore ccache",
     )
     require(
         "github.rest.repos.listBranches" in release
@@ -87,10 +86,6 @@ def main() -> None:
     require(
         'git merge-base --is-ancestor "${branch_commit}" "${source_sha}"' in release,
         "stable releases must verify that the matching v* branch is an ancestor of the tag",
-    )
-    require(
-        "resolve-release-cache-parent.py" in release,
-        "release metadata must resolve the predecessor cache channel from live version branches",
     )
     require(
         "cuda-architecture-compile" not in release,
@@ -237,8 +232,8 @@ def main() -> None:
             "all 11 compilation job definitions must restore and checkpoint ccache")
     require(release.count("- name: Clone workflow-owned build helpers") == 11,
             "every build must load its CI helpers independently of the source revision")
-    require(release.count("restore-keys: release-${{ needs.release-meta.outputs.cache_parent_channel }}-") == setup_count,
-            "every backend/toolchain cache must retain the parent-channel fallback")
+    require("restore-keys: release-" not in release,
+            "builds must only restore ccache for the current release version")
     require("CACHE_SAVE_DEADLINE" not in release and "330 * 60" not in release,
             "the old job-start deadline must be removed")
     require(release.count("cache-build-deadline.py -- cmake --build") == build_count,
