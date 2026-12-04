@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.2
+
+- Updated the llama.cpp base to `a4e5552db` and ggml to 1.2.0. Inherited changes include Qwen4, MiniCPM5 MoE, and Apertus v1.5 model support, a fix for corrupted expert weights when converting GPT-OSS, and less repeated verification when the server replays a greedy checkpoint.
+- The RPC wire protocol is now 13.0.0. Use matching BeeLlama builds on the RPC client and server.
+
 ## v0.5.1
 
 - Updated the llama.cpp base to `918fe468d` and ggml to 1.1.1. Inherited changes include Inkling 2 and Inkling 2 Mini support with speculative drafting, indexed FlashAttention bias, `llama-quantize --target-size` and `--target-bpw`, and server prompt-cache fixes. `llama-perplexity` now honors `--chunks` with `--kl-divergence`.

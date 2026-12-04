@@ -1017,14 +1017,31 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
 
         if (tensor->op == GGML_OP_FLASH_ATTN_EXT) {
             const float * params = (const float *)tensor->op_params;
-            tensor_clone = ggml_flash_attn_ext(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3], params[0], params[1], params[2]);
-            if (src_clone[4]) {
-                ggml_flash_attn_ext_add_sinks(tensor_clone, src_clone[4]);
+            // I32 in source slot 5 is a row list. Exact tails use the same
+            // slot for their K tensor and repurpose both bias slots.
+            const bool has_tail = tensor->src[5] && tensor->src[5]->type != GGML_TYPE_I32;
+            ggml_tensor * rows = has_tail || !tensor->src[5] ? nullptr : src_clone[5];
+            tensor_clone = ggml_flash_attn_ext_rows(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3],
+                    rows, params[0], params[1], params[2]);
+            if (tensor->src[4]) {
+                ggml_flash_attn_ext_set_sinks(tensor_clone, src_clone[4]);
             }
+            if (has_tail) {
+                tensor_clone = tensor->src[10] ?
+                        ggml_kv_tail_attention_merge_segmented(ggml_ctx, tensor_clone,
+                                src_clone[5], src_clone[6], src_clone[10], src_clone[11], src_clone[7], src_clone[8], src_clone[9]) :
+                        ggml_kv_tail_attention_merge(ggml_ctx, tensor_clone,
+                                src_clone[5], src_clone[6], src_clone[7], src_clone[8], src_clone[9]);
+            } else if (ggml_flash_attn_ext_has_bias(tensor)) {
+                ggml_flash_attn_ext_set_bias(tensor_clone, src_clone[6], src_clone[7]);
+            }
+            memcpy(tensor_clone->op_params, tensor->op_params, sizeof(tensor_clone->op_params));
         } else if (tensor->op == GGML_OP_MUL_MAT) {
-            tensor_clone = ggml_mul_mat(ggml_ctx, src_clone[0], src_clone[1]);
+            tensor_clone = src_clone[2] ? ggml_mul_mat_ext(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], nullptr)
+                                        : ggml_mul_mat(ggml_ctx, src_clone[0], src_clone[1]);
         } else if (tensor->op == GGML_OP_MUL_MAT_ID) {
-            tensor_clone = ggml_mul_mat_id(ggml_ctx, src_clone[0], src_clone[1], src_clone[2]);
+            tensor_clone = src_clone[3] ? ggml_mul_mat_id_ext(ggml_ctx, src_clone[0], src_clone[1], src_clone[2], src_clone[3], nullptr)
+                                        : ggml_mul_mat_id(ggml_ctx, src_clone[0], src_clone[1], src_clone[2]);
         } else if (tensor->op == GGML_OP_SUB) {
             tensor_clone = ggml_sub(ggml_ctx, src_clone[0], src_clone[1]);
         } else if (tensor->op == GGML_OP_MUL) {

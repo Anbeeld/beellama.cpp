@@ -50,8 +50,12 @@ def main() -> None:
     require(verify_start >= 0 and verify_end >= 0, "speculative verification block not found")
     verify = source[verify_start:verify_end]
 
+    snapshot = verify.find(
+        "const server_loop_guard loop_guard_save = may_restore_target ? slot.loop_guard : server_loop_guard{};"
+    )
+    first_accept = verify.find("accepted = server_sample_and_accept_synth(")
     require(
-        "const server_loop_guard loop_guard_save = slot.loop_guard;" in verify,
+        0 <= snapshot < first_accept,
         "speculative verification must snapshot loop-guard state before sampler acceptance",
     )
     sampler_restore = verify.find("common_sampler_copy(smpl_save.get(), slot.smpl.get());")

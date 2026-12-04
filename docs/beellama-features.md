@@ -1,6 +1,6 @@
-# BeeLlama v0.5.1 features
+# BeeLlama v0.5.2 features
 
-BeeLlama v0.5.1 keeps a small fork surface on top of upstream llama.cpp. Use
+BeeLlama v0.5.2 keeps a small fork surface on top of upstream llama.cpp. Use
 this page to choose a feature; use the [argument reference](beellama-args.md)
 for exact names, environment variables, defaults, and validation ranges.
 
@@ -298,8 +298,8 @@ conventional quantized KV layout is easier to compare across backends.
 ### Measurement and validation
 
 Compare cache formats with identical model, context, corpus, `-b`, and `-ub`
-values. A build with the default CUDA policy contains 50 standard vector pairs;
-the ALL option contains 169.
+values. The default CUDA build contains 51 standard vector pairs, including
+`f8_e4m3:f8_e4m3`. `GGML_CUDA_FA_ALL_QUANTS=ON` expands the matrix to 196 pairs.
 
 ### Known limitations
 

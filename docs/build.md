@@ -20,6 +20,7 @@ The following sections describe how to build with different backends and options
 * [CUDA](#cuda)
 * [MUSA](#musa)
 * [HIP](#hip)
+* [HRX](#hrx)
 * [Vulkan](#vulkan)
 * [CANN](#cann)
 * [ZenDNN](#zendnn)
@@ -316,6 +317,8 @@ Currently supported values: `auto`, `q8`, `q4`.
 
 NVFP4 and MXFP4 layers marked as W4A16 request 8-bit activations, so on Blackwell those layers run through the W4A8 path instead of the native W4A4 path. Set `q4` to keep the native W4A4 path for faster prompt processing at the cost of accuracy, or `q8` to use the W4A8 path for every layer, `auto` uses per-tensor prec metadata (this is the same behavior as when the environment variable is not set).
 
+For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with compute capability 12.x (RTX 50xx, RTX PRO Blackwell, DGX Spark), the few-row MMQ path uses W4A8 at every batch size, so that the precision of a decode batch does not depend on how many sequences or draft tokens it holds. With `q4` it uses W4A4 from 6 tokens (DGX Spark: 8 tokens). MoE experts and the dense layers that the few-row MMQ path does not support keep MMVQ (W4A8) up to 8 tokens and MMQ above.
+
 ### Unified Memory
 
 The environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` can be used to enable unified memory in Linux. This allows swapping to system RAM instead of crashing when the GPU VRAM is exhausted. In Windows this setting is available in the NVIDIA control panel as `System Memory Fallback`.
@@ -334,11 +337,11 @@ The following compilation options are also available to tweak performance:
 |-------------------------------|------------------------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | GGML_CUDA_FORCE_MMQ           | Boolean                | false   | Force the use of custom matrix multiplication kernels for quantized models instead of FP16 cuBLAS even if there is no int8 tensor core implementation available (affects V100, CDNA and RDNA3+). MMQ kernels are enabled by default on GPUs with int8 tensor core support. With MMQ force enabled, speed for large batch sizes will be worse but VRAM consumption will be lower. |
 | GGML_CUDA_FORCE_CUBLAS        | Boolean                | false   | Force the use of FP16 cuBLAS instead of custom matrix multiplication kernels for quantized models. There may be issues with numerical overflows (except for V100, CDNA and RDNA4 which use FP32 compute type by default) and memory use will be higher. Prompt processing may become faster on recent datacenter GPUs (the custom kernels were tuned primarily for RTX 3000/4000).   |
-| GGML_CUDA_FA_ALL_QUANTS       | Boolean                | false   | Compile all 169 ordered CUDA FlashAttention vector pairs for the 13 retained standard cache types, plus all 36 KVarN fast-decode pairs when `GGML_CUDA_KVARN` is enabled. Use this for broad asymmetric-cache experiments. |
-| GGML_CUDA_FA_QUANTS            | `all` or `type_K-type_V` list | empty (Bee balanced matrix) | Compile selected CUDA FlashAttention vector pairs; `all` selects 169 ordered pairs. Empty uses the 50-pair balanced default; `GGML_CUDA_FA_ALL_QUANTS=ON` selects the full matrix. |
+| GGML_CUDA_FA_ALL_QUANTS       | Boolean                | false   | Compile all 196 ordered CUDA FlashAttention vector pairs for the 14 standard cache types, plus all 36 KVarN fast-decode pairs when `GGML_CUDA_KVARN` is enabled. Use this for broad asymmetric-cache experiments. |
+| GGML_CUDA_FA_QUANTS            | `all` or `type_K-type_V` list | empty (Bee balanced matrix) | Compile selected CUDA FlashAttention vector pairs. `all` selects 196 ordered pairs, and an empty list uses the 51-pair balanced default. `GGML_CUDA_FA_ALL_QUANTS=ON` selects the full matrix. |
 | GGML_CUDA_KVARN               | Boolean                | true    | Compile shared CUDA/HIP KVarN kernels and CUDA native-attention template instances. Disable to omit them from CUDA or HIP builds. |
 
-With no quant-matrix flag, CUDA FlashAttention compiles 50 vector pairs over `f16`, `bf16`, `q8_0`, `q6_1`, `q6_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `q3_1`, `q3_0`, `q2_1`, and the fork's internal q2 fallback type. The 48 quantized pairs are derived from the 15 balanced KVarN bit-pair rules; same-bit pairs retain `_1:_1`, `_1:_0`, and `_0:_0` variants. Homogeneous `f16:f16` and `bf16:bf16` pairs cover KVarN and standard precision tails. Mixed float/quant and mixed F16/BF16 pairs use the normal CUDA FlashAttention fallback instead of a compiled vector case. When enabled, KVarN keeps 15 balanced fast-decode pairs by default and all 36 with `GGML_CUDA_FA_ALL_QUANTS=ON`; every valid KVarN bit pair remains supported through descriptor-native MMA when it is outside the fast matrix. `GGML_CUDA_FA_HALF_QUANTS` has been removed.
+With no quant-matrix flag, CUDA FlashAttention compiles 51 vector pairs. The 48 pairs over `q8_0`, `q6_1`, `q6_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `q3_1`, `q3_0`, `q2_1`, and the fork's internal q2 fallback type follow the 15 balanced KVarN bit-pair rules. Same-bit pairs retain `_1:_1`, `_1:_0`, and `_0:_0` variants. The default also includes `f16:f16`, `bf16:bf16`, and `f8_e4m3:f8_e4m3`. The F16 and BF16 pairs cover KVarN and standard precision tails. Mixed float/quant and mixed F16/BF16 pairs use the normal CUDA FlashAttention fallback instead of a compiled vector case. When enabled, KVarN keeps 15 balanced fast-decode pairs by default and all 36 with `GGML_CUDA_FA_ALL_QUANTS=ON`. Valid KVarN bit pairs outside the fast matrix use descriptor-native MMA. `GGML_CUDA_FA_HALF_QUANTS` has been removed.
 
 ## MUSA
 
@@ -459,6 +462,39 @@ If your GPU is not officially supported you can use the environment variable [`H
 ### Unified Memory
 
 On Linux it is possible to use unified memory architecture (UMA) to share main memory between the CPU and integrated GPU by setting environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1`. However, this hurts performance for non-integrated GPUs (but enables working with integrated GPUs).
+
+## HRX
+
+This provides GPU acceleration on AMD RDNA3, RDNA3.5 and RDNA4 GPUs (gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1200, gfx1201) through the HRX runtime. The backend is experimental. Kernels are written in Loom and compiled for the GPU at first use, so ROCm is not required.
+
+Build and install the HRX SDK v0.2.0 from the [hrx-system release](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) source:
+
+```bash
+curl -L https://github.com/ROCm/hrx-system/archive/refs/tags/v0.2.0.tar.gz | tar xz
+cd hrx-system-0.2.0
+python3 dev.py cmake setup
+source .venv/bin/activate
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_SHARED_LIBS=OFF -DIREE_ENABLE_WERROR_FLAG=OFF \
+      -DLIBHRX_BUILD=ON -DLIBHRX_BUILD_HIP_BINDING=OFF -DLIBHRX_BUILD_PASSTHROUGH=OFF -DLIBHRX_BUILD_CTS=OFF
+cmake --build build --target hrx hrx-info loomc_shared
+cmake --install build --prefix /path/to/hrx-sdk --component HrxPublicDist
+```
+
+Then build llama.cpp with:
+
+```bash
+cmake -B build -DGGML_HRX=ON -DCMAKE_PREFIX_PATH=/path/to/hrx-sdk
+cmake --build build --config Release
+```
+
+The devices are named `HRX0`, `HRX1`, ... Use `--list-devices` to show them and `--device HRX0` to select one.
+
+This version of the backend targets TinyStories-15M (`stories15M-q4_0.gguf`, the model of the llama.cpp tests). It supports only these ops:
+
+* `MUL_MAT` with Q4_0 weights and F32 activations
+* `SET_ROWS`, `CPY`, `DUP` and `CONT` (F32 to F32 or F16) and `FILL` (F32 and F16). llama.cpp runs these ops in place on the KV cache and the recurrent state in GPU memory. The CPU cannot run them there.
+
+All other ops and types run on the CPU.
 
 ## Vulkan
 
