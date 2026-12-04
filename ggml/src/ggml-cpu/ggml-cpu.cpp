@@ -525,7 +525,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                      op->src[7]->type == GGML_TYPE_F16 &&
                      op->src[8]->type == GGML_TYPE_I32 &&
                      op->src[9]->type == GGML_TYPE_I32);
-                return kvarn_k && kvarn_v && rotated && !ggml_flash_attn_ext_has_indexed_bias(op) &&
+                return kvarn_k && kvarn_v && rotated && !ggml_flash_attn_ext_bias_is_indexed(op) &&
                     tail_ok &&
                     (src0->ne[0] == 64 || src0->ne[0] == 128 || src0->ne[0] == 256 || src0->ne[0] == 512) &&
                     src0->ne[0] == src1->ne[0] && src0->ne[0] == src2->ne[0] &&
