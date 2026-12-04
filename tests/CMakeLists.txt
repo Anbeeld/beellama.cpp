@@ -922,7 +922,7 @@ add_test(NAME test-sinq-activation COMMAND test-sinq-activation)
 
 # Offline HF/native parity uses a tiny locally initialized Qwen3.5, never a downloaded model.
 if (GGML_CPU)
-    llama_build(test-sinq-activation-parity.cpp LINK llama ggml ggml-cpu)
+    llama_build(test-sinq-activation-parity.cpp LINK llama ggml)
     if (Python3_Interpreter_FOUND)
         add_test(NAME test-sinq-activation-parity COMMAND ${Python3_EXECUTABLE}
             ${PROJECT_SOURCE_DIR}/tests/test-sinq-activation-parity.py
