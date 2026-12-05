@@ -1093,11 +1093,16 @@ void ggml_cuda_ar_graph_reduce(ggml_cuda_ar_pipeline * p, int rank, ggml_tensor 
     if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         CUDA_CHECK(cudaMemsetAsync(t->data, 0, ggml_nbytes(t), g.streams[rank]));
     }
+    static const bool small_blocks = ggml_cuda_ar_env_u64("GGML_CUDA_AR_GRAPH_SMALL_BLOCKS", 0) == 1;
+    const bool use_bf16 = ggml_cuda_ar_graph_uses_bf16(p, t);
+    const int count = static_cast<int>(ggml_nelements(t));
+    // One warp per stripe distributes up to 4 KiB of BF16 data across the existing eight CTAs.
+    const int block_size = small_blocks && use_bf16 && count <= 2048 ? 32 : 256;
 #define GGML_CUDA_AR_GRAPH_LAUNCH(wire) \
-    ggml_cuda_ar_graph_kernel<wire><<<GGML_CUDA_AR_KERNEL_BLOCKS, 256, 0, g.streams[rank]>>>( \
+    ggml_cuda_ar_graph_kernel<wire><<<GGML_CUDA_AR_KERNEL_BLOCKS, block_size, 0, g.streams[rank]>>>( \
         static_cast<float *>(t->data), g.buffers[rank].dev, g.buffers[1 - rank].dev, \
-        static_cast<int>(ggml_nelements(t)), g.arrivals.dev, rank, g.epochs[rank], remaining)
-    if (ggml_cuda_ar_graph_uses_bf16(p, t)) {
+        count, g.arrivals.dev, rank, g.epochs[rank], remaining)
+    if (use_bf16) {
         GGML_CUDA_AR_GRAPH_LAUNCH(nv_bfloat16);
     } else {
         GGML_CUDA_AR_GRAPH_LAUNCH(float);
