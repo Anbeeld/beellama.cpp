@@ -104,7 +104,7 @@ static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
 // handled only by block 0 to avoid cross-block writes to the same slots.
 // ---------------------------------------------------------------------------
 template <typename T_dst, typename T_wire>
-static __global__ void ggml_cuda_ar_kernel(
+static __device__ __forceinline__ void ggml_cuda_ar_sum(
         const T_dst  *              sendbuf,
         T_dst        *              recvbuf,
         T_wire       * __restrict__ host_mine,
@@ -196,6 +196,13 @@ static __global__ void ggml_cuda_ar_kernel(
                 ggml_cuda_cast<float>(host_other[tail + tid]));
         }
     }
+}
+
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_kernel(
+        const T_dst * sendbuf, T_dst * recvbuf, T_wire * host_mine, const T_wire * host_other,
+        int count, uint32_t * arrival_mine, const uint32_t * arrival_other, uint32_t token) {
+    ggml_cuda_ar_sum(sendbuf, recvbuf, host_mine, host_other, count, arrival_mine, arrival_other, token);
 }
 
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
@@ -293,6 +300,36 @@ struct ggml_cuda_ar_host_mapping {
     }
 };
 
+#if defined(_WIN32) && defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static constexpr size_t GGML_CUDA_AR_GRAPH_SLOT_BYTES = 64 * 1024;
+static constexpr size_t GGML_CUDA_AR_GRAPH_STRIDE = GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+
+struct ggml_cuda_ar_graph_staging {
+    int devices[2] = {};
+    cudaStream_t streams[2] = {};
+    ggml_cuda_ar_host_mapping buffers[2];
+    ggml_cuda_ar_host_mapping arrivals;
+    uint32_t * epochs[2] = {};
+
+    ~ggml_cuda_ar_graph_staging() {
+        for (int rank = 0; rank < 2; ++rank) {
+            ggml_cuda_set_device(devices[rank]);
+            if (streams[rank]) {
+                CUDA_CHECK(cudaStreamSynchronize(streams[rank]));
+            }
+        }
+        for (int rank = 0; rank < 2; ++rank) {
+            ggml_cuda_set_device(devices[rank]);
+            if (epochs[rank]) {
+                CUDA_CHECK(cudaFree(epochs[rank]));
+            }
+            buffers[rank].free();
+        }
+        arrivals.free();
+    }
+};
+#endif
+
 struct ggml_cuda_ar_pipeline {
     int      n_devices;
     int      devices[GGML_CUDA_MAX_DEVICES];
@@ -330,6 +367,9 @@ struct ggml_cuda_ar_pipeline {
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
+#if defined(_WIN32) && defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    std::unique_ptr<ggml_cuda_ar_graph_staging> graph_staging;
+#endif
 };
 
 // Base pointer for the (slot, rank) per-block token block.  The kernel adds
@@ -957,6 +997,115 @@ bool ggml_cuda_ar_allreduce(
 
     return ok;
 }
+
+#if defined(_WIN32) && defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_ar_graph_uses_bf16(const ggml_cuda_ar_pipeline * p, const ggml_tensor * t) {
+    return t->type == GGML_TYPE_F32 && p->bf16_threshold > 0 && ggml_nbytes(t) >= p->bf16_threshold;
+}
+
+bool ggml_cuda_ar_graph_eligible(const ggml_cuda_ar_pipeline * p, const ggml_tensor * lhs, const ggml_tensor * rhs) {
+    if (lhs->type != GGML_TYPE_F32 || rhs->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(lhs, rhs) || ggml_is_empty(lhs) || ggml_nrows(lhs) > 4 ||
+            !ggml_is_contiguously_allocated(lhs) || !ggml_is_contiguously_allocated(rhs) ||
+            lhs->data == nullptr || rhs->data == nullptr ||
+            ((uintptr_t) lhs->data & 0xF) != 0 || ((uintptr_t) rhs->data & 0xF) != 0 ||
+            (ggml_nbytes(lhs) & 0xF) != 0) {
+        return false;
+    }
+    const size_t wire_bytes = ggml_cuda_ar_graph_uses_bf16(p, lhs) ? ggml_nbytes(lhs) / 2 : ggml_nbytes(lhs);
+    return wire_bytes <= GGML_CUDA_AR_GRAPH_SLOT_BYTES && wire_bytes <= p->buf_bytes &&
+           (p->copy_threshold == 0 || wire_bytes < p->copy_threshold);
+}
+
+bool ggml_cuda_ar_graph_prepare(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends) {
+    if (p->graph_staging) {
+        return true;
+    }
+    auto g = std::make_unique<ggml_cuda_ar_graph_staging>();
+    for (int rank = 0; rank < 2; ++rank) {
+        g->devices[rank] = p->devices[rank];
+    }
+    const auto init = [&]() -> cudaError_t {
+        ggml_cuda_set_device(g->devices[0]);
+        const size_t arrival_bytes = GGML_CUDA_AR_POOL_SIZE * 2 * GGML_CUDA_AR_GRAPH_STRIDE;
+        cudaError_t err = g->arrivals.alloc(arrival_bytes);
+        if (err != cudaSuccess) {
+            return err;
+        }
+        memset(g->arrivals.host, 0, arrival_bytes);
+        for (int rank = 0; rank < 2; ++rank) {
+            auto * ctx = static_cast<ggml_backend_cuda_context *>(backends[rank]->context);
+            ggml_cuda_set_device(g->devices[rank]);
+            g->streams[rank] = ctx->stream(g->devices[rank], 0);
+            err = g->buffers[rank].alloc(GGML_CUDA_AR_POOL_SIZE * GGML_CUDA_AR_GRAPH_SLOT_BYTES);
+            if (err != cudaSuccess) {
+                return err;
+            }
+            err = cudaMalloc(reinterpret_cast<void **>(&g->epochs[rank]), sizeof(uint32_t));
+            if (err != cudaSuccess) {
+                return err;
+            }
+            err = cudaMemsetAsync(g->epochs[rank], 0, sizeof(uint32_t), g->streams[rank]);
+            if (err != cudaSuccess) {
+                return err;
+            }
+        }
+        return cudaSuccess;
+    };
+    const cudaError_t err = init();
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        GGML_LOG_WARN("%s: unable to initialize captured reduction staging: %s\n", __func__, cudaGetErrorString(err));
+        return false;
+    }
+    p->graph_staging = std::move(g);
+    return true;
+}
+
+static __global__ void ggml_cuda_ar_graph_advance(uint32_t * epoch, uint32_t count) {
+    *epoch += count;
+}
+
+void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline * p, int rank, uint32_t n_reductions) {
+    auto & g = *p->graph_staging;
+    ggml_cuda_ar_graph_advance<<<1, 1, 0, g.streams[rank]>>>(g.epochs[rank], n_reductions);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename T_wire>
+static __global__ void ggml_cuda_ar_graph_kernel(
+        float * data, uint8_t * host_mine, uint8_t * host_other, int count,
+        uint8_t * arrivals, int rank, const uint32_t * epoch, uint32_t remaining) {
+    // An epoch counts reductions, not graph launches. A change in the number
+    // of reductions between captures still leaves consecutive tokens.
+    const uint32_t token = *epoch - remaining;
+    const size_t slot = (token - 1) % GGML_CUDA_AR_POOL_SIZE;
+    const size_t byte_offset = slot * GGML_CUDA_AR_GRAPH_SLOT_BYTES;
+    uint8_t * arrival = arrivals + slot * 2 * GGML_CUDA_AR_GRAPH_STRIDE;
+    ggml_cuda_ar_sum(data, data, reinterpret_cast<T_wire *>(host_mine + byte_offset),
+        reinterpret_cast<const T_wire *>(host_other + byte_offset), count,
+        reinterpret_cast<uint32_t *>(arrival + rank * GGML_CUDA_AR_GRAPH_STRIDE),
+        reinterpret_cast<const uint32_t *>(arrival + (1 - rank) * GGML_CUDA_AR_GRAPH_STRIDE), token);
+}
+
+void ggml_cuda_ar_graph_reduce(ggml_cuda_ar_pipeline * p, int rank, ggml_tensor * t, uint32_t remaining) {
+    auto & g = *p->graph_staging;
+    if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        CUDA_CHECK(cudaMemsetAsync(t->data, 0, ggml_nbytes(t), g.streams[rank]));
+    }
+#define GGML_CUDA_AR_GRAPH_LAUNCH(wire) \
+    ggml_cuda_ar_graph_kernel<wire><<<GGML_CUDA_AR_KERNEL_BLOCKS, 256, 0, g.streams[rank]>>>( \
+        static_cast<float *>(t->data), g.buffers[rank].dev, g.buffers[1 - rank].dev, \
+        static_cast<int>(ggml_nelements(t)), g.arrivals.dev, rank, g.epochs[rank], remaining)
+    if (ggml_cuda_ar_graph_uses_bf16(p, t)) {
+        GGML_CUDA_AR_GRAPH_LAUNCH(nv_bfloat16);
+    } else {
+        GGML_CUDA_AR_GRAPH_LAUNCH(float);
+    }
+#undef GGML_CUDA_AR_GRAPH_LAUNCH
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
 
 #else // defined(GGML_USE_MUSA)
 

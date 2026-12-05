@@ -2385,6 +2385,9 @@ struct ggml_backend_meta_context {
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    using comm_graph_compute_t = bool (*)(void *, ggml_cgraph * const *, size_t);
+    comm_graph_compute_t comm_graph_compute = nullptr;
+    std::vector<ggml_cgraph *> rank_graphs;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_device_count(meta_dev);
@@ -2416,6 +2419,9 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_graph_compute = reinterpret_cast<comm_graph_compute_t>(
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_cuda_comm_graph_compute"));
         }
     }
 
@@ -3006,6 +3012,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 // tensors and assigns a new identity before capture can resume.
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
+        }
+    }
+
+    if (backend_ctx->comm_graph_compute && n_backends == 2 && backend_ctx->n_subgraphs > 1) {
+        if (needs_rebuild) {
+            auto & rank_graphs = backend_ctx->rank_graphs;
+            rank_graphs.clear();
+            rank_graphs.reserve(n_backends * backend_ctx->n_subgraphs);
+            for (auto & config : backend_ctx->backend_configs) {
+                for (size_t i = 0; i < backend_ctx->n_subgraphs; ++i) {
+                    rank_graphs.push_back(config.cgraphs[i].cgraph_main);
+                }
+            }
+        }
+        if (backend_ctx->comm_graph_compute(backend_ctx->comm_ctx, backend_ctx->rank_graphs.data(), backend_ctx->n_subgraphs)) {
+            return GGML_STATUS_SUCCESS;
         }
     }
 
