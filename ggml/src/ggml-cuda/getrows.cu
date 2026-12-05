@@ -101,6 +101,19 @@ static __global__ void k_get_rows_float(
     }
 }
 
+static __global__ void k_get_rows_f16_scalar(
+        const half * src0, const int32_t * src1, float * dst,
+        const int64_t nrows, const size_t nb01, const size_t s10, const size_t s1) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nrows) {
+        const int32_t row = src1[i*s10];
+        const half * value = (const half *) ((const char *) src0 + row*nb01);
+        dst[i*s1] = ggml_cuda_cast<float>(*value);
+    }
+}
+
 template<typename dst_t>
 static __global__ void k_get_rows_float_vec(
         const dst_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
@@ -249,6 +262,16 @@ static void get_rows_cuda_float(
     const size_t s11 = nb11 / sizeof(int32_t);
     const size_t s12 = nb12 / sizeof(int32_t);
     // const size_t s13 = nb13 / sizeof(int32_t);
+
+    if constexpr (std::is_same<src0_t, half>::value && std::is_same<dst_t, float>::value) {
+        // Flattened mask gathers have one value per row. Give each lane a row.
+        if (ne00 == 1 && ne11 == 1 && ne12 == 1) {
+            const dim3 block_nums((ne10 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
+            const ggml_cuda_kernel_launch_params launch_params{block_nums, block_dims, 0, stream};
+            ggml_cuda_kernel_launch(k_get_rows_f16_scalar, launch_params, src0_d, src1_d, dst_d, ne10, nb01, s10, s1);
+            return;
+        }
+    }
 
     GGML_ASSERT(ne12 > 0);
     GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
