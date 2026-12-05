@@ -2289,7 +2289,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0 &&
+            (!ggml_backend_is_meta(split_backend) || ggml_backend_meta_can_set_host_input_async(split_backend, input_cpy))) {
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
         return true;
     }
@@ -2546,9 +2547,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
 
-        struct ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
-        sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+        if (ggml_backend_is_meta(backends[b])) {
+            // Meta cannot protect a reused input slot with a backend event.
+            sched->fast_async_host_input[b] = sched->n_copies == 1 && ggml_backend_meta_supports_async_host_input(backends[b]);
+        } else {
+            struct ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
+            sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL;
+        }
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {

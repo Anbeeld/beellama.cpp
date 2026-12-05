@@ -2445,6 +2445,48 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
     delete backend;
 }
 
+bool ggml_backend_meta_supports_async_host_input(ggml_backend_t backend) {
+    if (ggml_backend_meta_n_backends(backend) != 2 || backend->iface.set_tensor_async == nullptr) {
+        return false;
+    }
+    for (size_t rank = 0; rank < 2; ++rank) {
+        const auto simple = ggml_backend_meta_simple_backend(backend, rank);
+        const auto device = ggml_backend_get_device(simple);
+        const auto reg = ggml_backend_dev_backend_reg(device);
+        if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0 ||
+                simple->iface.set_tensor_async == nullptr) {
+            return false;
+        }
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(device, &props);
+        if (!props.caps.fast_async_host_input) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_backend_meta_can_set_host_input_async(ggml_backend_t backend, const ggml_tensor * tensor) {
+    // Only whole mirrored copies into the scheduler's own allocation are eligible.
+    const auto buffer = tensor->buffer;
+    if (tensor->view_src != nullptr || !ggml_is_contiguous(tensor) ||
+            !ggml_backend_buffer_is_meta(buffer) || buffer->buft->device != backend->device ||
+            ggml_backend_meta_buffer_n_bufs(buffer) != 2) {
+        return false;
+    }
+    const auto split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    if (split_state.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || split_state.n_segments != 1 || split_state.nr[0] != 1) {
+        return false;
+    }
+    for (size_t rank = 0; rank < 2; ++rank) {
+        const auto simple = ggml_backend_meta_simple_backend(backend, rank);
+        if (ggml_backend_meta_buffer_simple_buffer(buffer, rank)->buft != ggml_backend_get_default_buffer_type(simple)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     GGML_ASSERT(offset == 0);
