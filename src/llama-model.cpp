@@ -444,6 +444,41 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     return llama_model_create(arch, params);
 }
 
+static bool llama_qwen4exp_can_shard_output(const llama_model & model, const ggml_tensor * tensor) {
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_QWEN4_SHARD_OUTPUT");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+
+    if (!enabled || model.arch != LLM_ARCH_QWEN4EXP || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR ||
+            tensor == nullptr || tensor->type != GGML_TYPE_Q8_0 || ggml_n_dims(tensor) != 2 || tensor->ne[1] % 2 != 0 ||
+            std::strcmp(tensor->name, "output.weight") != 0 || model.devices.size() != 1 || !model.devices.front().is_meta) {
+        return false;
+    }
+
+    const auto meta = model.devices.front().dev;
+    if (ggml_backend_meta_device_count(meta) != 2 ||
+            ggml_backend_meta_device_get(meta, 0) == ggml_backend_meta_device_get(meta, 1)) {
+        return false;
+    }
+    for (size_t rank = 0; rank < 2; ++rank) {
+        const auto device = ggml_backend_meta_device_get(meta, rank);
+        const auto reg = ggml_backend_dev_backend_reg(device);
+        if (reg == nullptr || std::strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+            return false;
+        }
+    }
+
+    const float * split = model.tensor_split();
+    return split == nullptr || split[0] == split[1];
+#else
+    GGML_UNUSED(model);
+    GGML_UNUSED(tensor);
+    return false;
+#endif
+}
+
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
@@ -472,6 +507,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
+
+    if (ud->model->arch == LLM_ARCH_QWEN4EXP && tensor_name == "output.weight.lora_b") {
+        // B produces a vocabulary row for each corresponding row of the base head.
+        const auto * output = ud->model->get_tensor("output.weight");
+        if (llama_qwen4exp_can_shard_output(*ud->model, output) && tensor->ne[1] == output->ne[1]) {
+            return llama_meta_device_get_split_state(output, userdata);
+        }
+    }
 
     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
     if (tensor_name.size() >= 6 && tensor_name.compare(tensor_name.size() - 6, 6, ".scale") == 0) {
@@ -736,9 +779,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            // A qwen4exp MTP sidecar can borrow this projection for its sampler.
-            // Its TOP_K requires full vocabulary logits on each device.
-            if (is_dsv4 || ud->model->arch == LLM_ARCH_QWEN4EXP) {
+            // A Qwen 4 MTP sidecar can use backend TOP_K with a mirrored output.
+            if (is_dsv4 || (ud->model->arch == LLM_ARCH_QWEN4EXP && !llama_qwen4exp_can_shard_output(*ud->model, tensor))) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
@@ -2901,6 +2943,11 @@ bool llama_model::self_attention_uses_explicit_bias(uint32_t il) const {
     const auto & fallback = layers.front();
     return layer.attn_rel_bias != nullptr || layer.attn_rel_b != nullptr || fallback.attn_rel_b != nullptr ||
            layer.attn_rel_b_enc != nullptr || fallback.attn_rel_b_enc != nullptr;
+}
+
+bool llama_model::has_qwen4_sharded_output() const {
+    return llama_qwen4exp_can_shard_output(*this, output) && output->buffer != nullptr &&
+        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer)) == devices.front().dev;
 }
 
 bool llama_model::no_alloc() const {

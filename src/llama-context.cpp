@@ -2281,10 +2281,13 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    const bool sharded_shared_output = sampler && model.arch == LLM_ARCH_QWEN4EXP && model.output == nullptr &&
+        cparams.ctx_other != nullptr && cparams.ctx_other->get_model().has_qwen4_sharded_output();
+    if (sampler && (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || sharded_shared_output)) {
         static bool warned = false;
         if (!warned) {
-            LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
+            LLAMA_LOG_WARN("%s: backend sampling not supported with %s; using CPU\n", __func__,
+                    sharded_shared_output ? "a vocabulary-sharded shared output" : "SPLIT_MODE_TENSOR");
             warned = true;
         }
         if (sampling.samplers.count(seq_id) > 0) {
