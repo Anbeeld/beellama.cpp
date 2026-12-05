@@ -765,6 +765,39 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+
+        if (all_pool_mask == nullptr) {
+            return;
+        }
+
+        GGML_ASSERT(ubatch->n_tokens == 1 && ggml_backend_buffer_is_host(all_pool_mask->buffer));
+        const auto * visible = (const ggml_fp16_t *) pool_mask->data;
+        const auto * cells   = (const int32_t *) pool_idxs->data;
+        const auto * tail    = (const int32_t *) tail_idxs->data;
+        const int64_t n_pool = pool_cells->ne[0];
+        const auto keep_pool = ggml_fp32_to_fp16(0.0f);
+
+        // All visible pools fit. Scatter their physical cells and the tail exactly as the ranked mask does.
+        auto fill_mask = [&](auto * row, auto keep, auto drop) {
+            std::fill(row, row + n_kv, drop);
+            for (int64_t p = 0; p < n_pool; ++p) {
+                if (visible[p] == keep_pool) {
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        row[cells[p*kpool + k]] = keep;
+                    }
+                }
+            }
+            for (uint32_t k = 0; k < kpool - 1; ++k) {
+                if (tail[k] < (int32_t) n_kv) {
+                    row[tail[k]] = keep;
+                }
+            }
+        };
+        if (all_pool_mask->type == GGML_TYPE_F16) {
+            fill_mask((ggml_fp16_t *) all_pool_mask->data, keep_pool, ggml_fp32_to_fp16(-INFINITY));
+        } else {
+            fill_mask((float *) all_pool_mask->data, 0.0f, -INFINITY);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -793,6 +826,7 @@ public:
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
+    ggml_tensor * all_pool_mask = nullptr; // F16 or F32 [n_kv], shared when decode does not need ranking
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
@@ -834,6 +868,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+
+    // Bound the host mask even for a fragmented cache. Keep ranked selection during
+    // the fused-mask probe and on the tensor-split graph.
+    if (!cparams.auto_ftkm && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && n_tokens == 1 &&
+            inp->n_kv <= hparams.indexer_top_k && n_pool <= hparams.indexer_top_k / kpool) {
+        const auto type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        inp->all_pool_mask = ggml_new_tensor_1d(ctx0, type_mask, inp->n_kv);
+        ggml_set_input(inp->all_pool_mask);
+        ggml_build_forward_expand(gf, inp->all_pool_mask);
+    }
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -895,9 +939,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
+    // Persist the fresh pooled keys for later ubatches that need to rank.
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (inp_kpool->all_pool_mask != nullptr) {
+        return inp_kpool->all_pool_mask;
+    }
+
+    // Older pools come from the rows earlier ubatches wrote.
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1001,7 +1049,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     const auto & sinfo = inp->mctx->current_sinfo();
     const int64_t n_stream = sinfo.s1 - sinfo.s0 + 1;
     GGML_ASSERT(sel->ne[0] == inp->mctx->get_n_kv() && sel->ne[1] % n_stream == 0);
-    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+    // A single-stream host input already has the required shape. Share it across layers
+    // so the scheduler uploads it once per device instead of copying a view for every layer.
+    if (n_stream != 1 || !(sel->flags & GGML_TENSOR_FLAG_INPUT)) {
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+    }
     // Route the selection through the generic builder to retain KVarN/exact tails.
     cb(sel, "kq_mask_qsa", il);
     return build_attn(inp, nullptr, nullptr, q_cur, k_cur, v_cur,
