@@ -469,6 +469,29 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
             v_win.nb[2] = chunk_len * DV * (int64_t) sizeof(half);
             v_win.nb[3] = (int64_t) plan.n_kv_heads * chunk_len * DV * (int64_t) sizeof(half);
 
+            if constexpr (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8 && !use_logit_softcap) {
+                if (ampere_mma_available(cc) && gqa_ratio == ncols2 && mask &&
+                        mask->type == GGML_TYPE_F16 && mask->nb[0] == sizeof(half) &&
+                        mask->ne[3] == Q->ne[3] && chunk_len % FATTN_KQ_STRIDE == 0 &&
+                        !dst->src[6] && !dst->src[7]) {
+                    bool aligned = true;
+                    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                        aligned &= Q->nb[d] % 16 == 0 && mask->nb[d] % 16 == 0;
+                    }
+
+                    // The unpacked window has ordinary F16 strides. Use the stock sparse
+                    // kernel only when the mask and sparse bound also satisfy its contract.
+                    ggml_tensor body = *dst;
+                    body.src[1] = &k_win;
+                    body.src[2] = &v_win;
+                    if (aligned && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, &body, ncols1, ncols2)) {
+                        ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_F16, GGML_TYPE_F16>(
+                            ctx, &body);
+                        return true;
+                    }
+                }
+            }
+
             fattn_kernel_t f16_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, false,
                 GGML_TYPE_F16, GGML_TYPE_F16, false>;
 #if !defined(GGML_USE_MUSA)

@@ -2261,7 +2261,9 @@ static std::vector<float> test_native_flash_attention_output(
         bool           non_causal_holes = false,
         int            visible_from = 0,
         int            n_stream = 1,
-        bool           staged_swa_tail = false) {
+        bool           staged_swa_tail = false,
+        bool           sparse_body_mask = false,
+        bool           sparse_body_hint = false) {
     require(n_stream > 0, "native FA: invalid stream count");
     require(n_stream == 1 || (exact_tail_tokens == 0 && explicit_stage_slot < 0 && indirect_offset == 0),
             "native FA: multistream fixture does not support exact tails or indirect slots");
@@ -2368,6 +2370,10 @@ static std::vector<float> test_native_flash_attention_output(
     ggml_tensor * sinks = force_generic ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_q_heads) : nullptr;
     ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / std::sqrt(float(head_dim)), 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(out, sinks);
+    if (sparse_body_hint) {
+        require(sparse_body_mask, "native FA: sparse hint requires a bounded mask");
+        ggml_flash_attn_ext_set_n_kv_max(out, (n_kv + 256)/257);
+    }
     out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_WINDOW_CHUNK] = window_chunk;
     if (native_view || materialized_graph) {
         out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_DOMAIN] =
@@ -2555,8 +2561,11 @@ static std::vector<float> test_native_flash_attention_output(
             const bool visible = non_causal_mask
                 ? dflash_visible
                 : ikv <= iq + n_kv - n_q;
+            // Leave the first eight-query tile completely masked in the body,
+            // with exact-tail values still visible for all its queries.
+            const bool selected = !sparse_body_mask || (iq >= 8 && (ikv + 29 * iq) % 257 == 0);
             mask_data[(size_t) siq * n_kv + ikv] = ggml_fp32_to_fp16(
-                    !exact_tail_bodyless && visible ? 0.0f : -INFINITY);
+                    !exact_tail_bodyless && visible && selected ? 0.0f : -INFINITY);
         }
     }
 
@@ -4587,6 +4596,21 @@ static void test_native_flash_attention_prefill_route_parity() {
         require_route_parity(bits, 4096, 2560,
                 "generic and windowed KVarN prefill routes disagree for a 2048-token serving tail");
     }
+
+    const auto sparse_body_output = [&](bool sparse_hint) {
+        return test_native_flash_attention_output(
+                gpu_backend, true, true, 256, 4, 4, 512, 8, 1,
+                4096, 3, false, nullptr, false, 640, true,
+                GGML_TYPE_F16, 0, false, true, -1, true, false, false, 0,
+                4096, false, 0, 1, false, true, sparse_hint);
+    };
+    const std::vector<float> dense = sparse_body_output(false);
+    const std::vector<float> sparse = sparse_body_output(true);
+    require_close_f32_rmse(sparse, dense, 3e-4f,
+            "sparse KVarN prefill differs from dense KVarN with an exact tail");
+    require(std::equal(dense.begin(), dense.begin() + 8*8*256, sparse.begin()),
+            "sparse KVarN prefill changed exact-tail-only rows");
+    std::printf("test-kvarn: sparse windowed body and exact-tail parity OK\n");
 
     ggml_backend_free(gpu_backend);
 }
