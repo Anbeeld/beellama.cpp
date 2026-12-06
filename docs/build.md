@@ -209,6 +209,28 @@ performance matters, try following the split build used in our release workflow
 is built with clang (`cmake/arm64-windows-llvm.cmake`) and the CUDA backend with MSVC
 (`cmake/arm64-windows-msvc-cuda.cmake`), and the artifacts are merged afterwards.
 
+#### Windows x64 Clang and CUDA
+
+For a local package with the Windows release toolchain split, start an x64 Visual Studio
+Developer PowerShell with standalone LLVM, CMake, Ninja, and 7-Zip on `PATH`. The host
+build uses the LLVM major version pinned by GGML's OpenMP configuration. For the RTX 3090
+and CUDA 13.3, build and stage from the same checkout:
+
+```powershell
+$cudaRevision = git rev-parse HEAD
+.\scripts\build-win-cuda-sm_86-default.ps1 -Target ggml-cuda -Package
+.\scripts\build-win-clang-cuda.ps1 -CudaPackage release-packages/build-win-cuda-sm_86-default -CudaRevision $cudaRevision
+```
+
+The second command produces `release-packages/build-win-clang-cuda` with
+`llama-server`, `llama-bench`, and `llama-perplexity`. Clang builds the host and CPU
+libraries. The CUDA backend and its matching runtime DLLs come from the supplied
+NVCC package. Pass the revision that produced that backend. The script checks the
+current CUDA sources and shared headers against it and records the packaged hashes.
+Use `-PackageName` to stage a new package alongside an earlier one. The default host
+build includes all CPU variants for runtime selection. Use `-Zen4` for a local build
+targeted at Zen 4 with only its CPU backend.
+
 ### Non-Native Builds
 
 By default llama.cpp will be built for the hardware that is connected to the system at that time.
