@@ -35,6 +35,9 @@ bool ggml_gallocr_reserve_existing(ggml_gallocr_t, struct ggml_cgraph *, const i
 GGML_API bool ggml_backend_sched_reserve_existing(ggml_backend_sched_t, struct ggml_cgraph *);
 }
 
+enum ggml_status ggml_backend_meta_graph_compute_adjacent(
+        ggml_backend_t backend, ggml_cgraph * graph, uint64_t first_uid, int split_index);
+
 // backend buffer type
 
 const char * ggml_backend_buft_name(ggml_backend_buffer_type_t buft) {
@@ -1254,6 +1257,7 @@ struct ggml_backend_sched {
     struct ggml_backend_sched_split * splits;
     int n_splits;
     int splits_capacity;
+    bool adjacent_meta_decode;
 
     // pipeline parallelism support
     int n_copies;
@@ -2204,6 +2208,31 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
     }
+
+    sched->adjacent_meta_decode = false;
+    if (sched->n_copies == 1 && sched->n_splits == 3 && sched->splits[0].backend_id == sched->n_backends - 1 &&
+            sched->splits[1].backend_id == sched->splits[2].backend_id &&
+            ggml_backend_is_meta(sched->backends[sched->splits[1].backend_id]) &&
+            ggml_backend_meta_n_backends(sched->backends[sched->splits[1].backend_id]) == 2 &&
+            sched->splits[1].graph.n_nodes <= GGML_DEFAULT_GRAPH_SIZE * 4 &&
+            sched->splits[2].graph.n_nodes <= GGML_DEFAULT_GRAPH_SIZE * 4) {
+        // A two- or three-row attention graph is reused during draft verification.
+        // Qualify once per allocation so prompt graphs keep their ordinary retirement path.
+        int64_t query_rows = 0;
+        for (int i = sched->splits[1].i_start; i < sched->splits[2].i_end; ++i) {
+            const struct ggml_tensor * node = graph->nodes[i];
+            if (node->op != GGML_OP_FLASH_ATTN_EXT) {
+                continue;
+            }
+            const auto * q = node->src[0];
+            if (q->ne[1] < 2 || q->ne[1] > 3 || q->ne[3] != 1 || (query_rows != 0 && q->ne[1] != query_rows)) {
+                query_rows = 0;
+                break;
+            }
+            query_rows = q->ne[1];
+        }
+        sched->adjacent_meta_decode = query_rows != 0;
+    }
 }
 
 // Number tensors by first occurrence so graph rebuilds compare by their
@@ -2472,6 +2501,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
+    // Keep the original split boundaries while letting a two-rank Meta backend
+    // retain both projections under this scheduler allocation's split UIDs.
+    const auto can_call_copy_callback = [&](const ggml_backend_sched_split & split) {
+        for (int i = 0; i < split.n_inputs; ++i) {
+            struct ggml_tensor * input = split.inputs[i];
+            if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool adjacent_meta = sched->adjacent_meta_decode && !sched->callback_eval &&
+        (!sched->callback_copy || (!can_call_copy_callback(splits[0]) && !can_call_copy_callback(splits[1]) &&
+                                  !can_call_copy_callback(splits[2])));
+
     int prev_backend_id = -1;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
@@ -2513,7 +2557,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            enum ggml_status ec = adjacent_meta && split_id > 0
+                ? ggml_backend_meta_graph_compute_adjacent(split_backend, &split->graph, splits[1].graph.uid, split_id - 1)
+                : ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }

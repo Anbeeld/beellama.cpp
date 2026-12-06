@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-impl.h"
 
@@ -338,10 +339,250 @@ static void test_trailing_host_view(ggml_backend_dev_t simple, ggml_backend_dev_
     std::puts("trailing external host-view boundary checks passed");
 }
 
+static void test_adjacent_meta_splits(ggml_backend_dev_t simple, ggml_backend_dev_t cpu) {
+    ggml_backend_dev_t devices[] = {simple, simple};
+    auto device = ggml_backend_meta_device(devices, 2, mirrored, nullptr);
+    init_original = simple->iface.init_backend;
+    simple->iface.init_backend = observe_init;
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, nullptr));
+    simple->iface.init_backend = init_original;
+    ggml_backend_ptr host(ggml_backend_dev_init(cpu, nullptr));
+    CHECK(backend && host);
+
+    constexpr int64_t width = 16;
+    constexpr int64_t n_inputs = 37;
+    const ggml_init_params params = {4*1024*1024, nullptr, true};
+    ggml_context_ptr host_storage(ggml_init(params));
+    ggml_context_ptr meta_storage(ggml_init(params));
+    ggml_context_ptr ctx(ggml_init(params));
+    auto input = ggml_new_tensor_1d(host_storage.get(), GGML_TYPE_F32, width*n_inputs);
+    ggml_set_input(input);
+    ggml_backend_buffer_ptr host_buffer(ggml_backend_alloc_ctx_tensors(host_storage.get(), host.get()));
+    CHECK(host_buffer);
+
+    std::vector<float> values(width*n_inputs);
+    for (int64_t i = 0; i < n_inputs; ++i) {
+        for (int64_t j = 0; j < width; ++j) {
+            values[i*width + j] = float(i + j);
+        }
+    }
+    ggml_backend_tensor_set(input, values.data(), 0, ggml_nbytes(input));
+
+    ggml_backend_t backends[] = {backend.get(), host.get()};
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, 2048, false, true));
+    ggml_backend_sched_set_copy_callback(sched.get(),
+        [](ggml_backend_t, const ggml_tensor *, ggml_tensor *, ggml_cgraph *, void *) {
+            CHECK(false); // these input copies are data, not host weights
+            return false;
+        }, nullptr);
+    auto first = ggml_view_1d(ctx.get(), input, width, 0);
+    auto out = ggml_scale(ctx.get(), first, 1.0f);
+    ggml_backend_sched_set_tensor_backend(sched.get(), out, host.get());
+    ggml_tensor * first_meta = nullptr;
+    ggml_tensor * boundary = nullptr;
+    for (int64_t i = 1; i < n_inputs; ++i) {
+        auto view = ggml_view_1d(ctx.get(), input, width, i*width*sizeof(float));
+        out = ggml_add(ctx.get(), out, view);
+        ggml_backend_sched_set_tensor_backend(sched.get(), out, backend.get());
+        if (i == 1) {
+            first_meta = out;
+        }
+        if (i == 29) {
+            boundary = out;
+            ggml_set_output(boundary);
+        }
+    }
+    ggml_set_output(out);
+    auto graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+
+    auto q = ggml_new_tensor_3d(meta_storage.get(), GGML_TYPE_F32, 64, 3, 1);
+    auto k = ggml_new_tensor_3d(meta_storage.get(), GGML_TYPE_F16, 64, 256, 1);
+    auto v = ggml_new_tensor_3d(meta_storage.get(), GGML_TYPE_F16, 64, 256, 1);
+    ggml_backend_buffer_ptr meta_buffer(ggml_backend_alloc_ctx_tensors(meta_storage.get(), backend.get()));
+    CHECK(meta_buffer);
+    ggml_backend_buffer_clear(meta_buffer.get(), 0);
+    auto attention = ggml_flash_attn_ext(ctx.get(), q, k, v, nullptr, 1.0f, 0.0f, 0.0f);
+    ggml_backend_sched_set_tensor_backend(sched.get(), attention, backend.get());
+    ggml_set_output(attention);
+    ggml_build_forward_expand(graph, attention);
+
+    CHECK(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    CHECK(ggml_backend_sched_get_n_splits(sched.get()) == 3);
+    const auto run = [&](int extra) {
+        observed.clear();
+        projected.clear();
+        CHECK(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+        for (auto * t : { boundary, out }) {
+            const int64_t rows = t == boundary ? 30 : n_inputs;
+            std::vector<float> result(width);
+            ggml_backend_tensor_get(t, result.data(), 0, result.size()*sizeof(result[0]));
+            for (int64_t j = 0; j < width; ++j) {
+                CHECK(result[j] == float(rows*(rows - 1)/2 + rows*j + extra));
+            }
+        }
+        float attention_data[64*3];
+        ggml_backend_tensor_get(attention, attention_data, 0, sizeof(attention_data));
+        for (float value : attention_data) {
+            CHECK(value == 0.0f);
+        }
+        CHECK(observed.size() == 4);
+        return std::make_pair(observed, projected);
+    };
+
+    const auto initial = run(0);
+    CHECK(run(0) == initial);
+    first_meta->src[0] = first_meta->src[1];
+    const auto changed = run(1);
+    CHECK(changed.first != initial.first);
+    CHECK(run(1) == changed);
+    std::puts("Adjacent Meta split reuse checks passed");
+}
+
+static ggml_backend_meta_split_state split_partial_inputs(const ggml_tensor * tensor, void *) {
+    if (std::strncmp(tensor->name, "partial_", 8) == 0) {
+        return {GGML_BACKEND_SPLIT_AXIS_0, {2, 2}, {1}, 1};
+    }
+    return mirrored(tensor, nullptr);
+}
+
+static void test_adjacent_meta_arena_limit(ggml_backend_dev_t cpu) {
+    ggml_backend_dev_t ranks[] = {cpu, cpu};
+    auto device = ggml_backend_meta_device(ranks, 2, split_partial_inputs, nullptr);
+    init_original = cpu->iface.init_backend;
+    cpu->iface.init_backend = observe_init;
+    ggml_backend_ptr meta(ggml_backend_dev_init(device, nullptr));
+    cpu->iface.init_backend = init_original;
+    ggml_backend_ptr host(ggml_backend_dev_init(cpu, nullptr));
+    ggml_backend_t backends[] = {meta.get(), host.get()};
+
+    constexpr int graph_size = 8192;
+    constexpr int width = 16;
+    constexpr int n_inputs = 37;
+    constexpr int n_partials = 200;
+    constexpr int dep_count = 2048;
+    const ggml_init_params params = {8*1024*1024, nullptr, true};
+    ggml_context_ptr constants(ggml_init(params));
+    auto a = ggml_set_name(ggml_new_tensor_2d(constants.get(), GGML_TYPE_F32, 4, 1), "partial_a");
+    auto b = ggml_set_name(ggml_new_tensor_2d(constants.get(), GGML_TYPE_F32, 4, 1), "partial_b");
+    auto q = ggml_new_tensor_3d(constants.get(), GGML_TYPE_F32, 64, 3, 1);
+    auto k = ggml_new_tensor_3d(constants.get(), GGML_TYPE_F16, 64, 256, 1);
+    auto v = ggml_new_tensor_3d(constants.get(), GGML_TYPE_F16, 64, 256, 1);
+    auto zero = ggml_new_tensor_1d(constants.get(), GGML_TYPE_F32, width);
+    ggml_backend_buffer_ptr constants_buffer(ggml_backend_alloc_ctx_tensors(constants.get(), meta.get()));
+    CHECK(constants_buffer);
+    ggml_backend_buffer_clear(constants_buffer.get(), 0);
+    const float dot_input[] = {1, 2, 3, 4};
+    ggml_backend_tensor_set(a, dot_input, 0, sizeof(dot_input));
+    ggml_backend_tensor_set(b, dot_input, 0, sizeof(dot_input));
+
+    ggml_context_ptr inputs(ggml_init(params));
+    auto input = ggml_new_tensor_1d(inputs.get(), GGML_TYPE_F32, width*n_inputs);
+    ggml_backend_buffer_ptr input_buffer(ggml_backend_alloc_ctx_tensors(inputs.get(), host.get()));
+    CHECK(input_buffer);
+    std::vector<float> input_data(width*n_inputs, 1.0f);
+    ggml_backend_tensor_set(input, input_data.data(), 0, ggml_nbytes(input));
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, graph_size, false, true));
+    const auto exercise = [&](bool grow) {
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_backend_sched_reset(sched.get());
+        auto graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+        const auto append = [&](ggml_tensor * node, ggml_backend_t backend) {
+            ggml_set_output(node);
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, backend);
+            ggml_build_forward_expand(graph, node);
+        };
+
+        auto out = ggml_scale(ctx.get(), ggml_view_1d(ctx.get(), input, width, 0), 1.0f);
+        ggml_set_output(out);
+        ggml_backend_sched_set_tensor_backend(sched.get(), out, host.get());
+        ggml_build_forward_expand(graph, out);
+        out = ggml_add(ctx.get(), out, ggml_view_1d(ctx.get(), input, width, width*sizeof(float)));
+        append(out, meta.get());
+        auto first_meta = out;
+        auto zero_result = ggml_scale(ctx.get(), zero, 1.0f);
+        append(zero_result, meta.get());
+        ggml_tensor * padding = nullptr;
+        for (int i = 0; i < n_partials; ++i) {
+            padding = ggml_mul_mat(ctx.get(), a, b);
+            append(padding, meta.get());
+        }
+        // Keep the first rank plan's retained arena close to the 64 MiB cap.
+        auto reduced_dot = ggml_scale(ctx.get(), padding, 1.0f);
+        for (int i = 0; i < 3238; ++i) {
+            append(ggml_scale(ctx.get(), padding, 1.0f), meta.get());
+        }
+        append(reduced_dot, meta.get());
+        for (int i = 2; i < n_inputs; ++i) {
+            auto view = ggml_view_1d(ctx.get(), input, width, i*width*sizeof(float));
+            out = ggml_add(ctx.get(), out, view);
+            ggml_backend_sched_set_tensor_backend(sched.get(), out, meta.get());
+        }
+        append(out, meta.get());
+        append(ggml_flash_attn_ext(ctx.get(), q, k, v, nullptr, 1.0f, 0.0f, 0.0f), meta.get());
+        CHECK(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        CHECK(ggml_backend_sched_get_n_splits(sched.get()) == 3);
+
+        const auto run = [&]() {
+            observed.clear();
+            projected.clear();
+            CHECK(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+            float dot;
+            ggml_backend_tensor_get(reduced_dot, &dot, 0, sizeof(dot));
+            CHECK(dot == 30.0f);
+            std::vector<float> result(width);
+            ggml_backend_tensor_get(out, result.data(), 0, result.size()*sizeof(result[0]));
+            for (float value : result) {
+                CHECK(value == float(n_inputs));
+            }
+            return observed;
+        };
+        const auto initial = run();
+        CHECK(initial == run());
+        if (grow) {
+            // Same graph roots, dimensions and rank segment count. A balanced
+            // dependency tree adds rank headers while keeping stack depth small.
+            auto original = first_meta->src[0];
+            std::vector<ggml_tensor *> children;
+            for (int i = 0; i < dep_count; ++i) {
+                auto view = ggml_view_1d(ctx.get(), zero_result, width, 0);
+                CHECK(ggml_backend_view_init(view) == GGML_STATUS_SUCCESS);
+                children.push_back(view);
+            }
+            while (children.size() > 1) {
+                for (size_t i = 0; i < children.size()/2; ++i) {
+                    auto node = ggml_add(ctx.get(), children[2*i], children[2*i+1]);
+                    node->view_src = zero_result;
+                    CHECK(ggml_backend_view_init(node) == GGML_STATUS_SUCCESS);
+                    children[i] = node;
+                }
+                children.resize(children.size()/2);
+            }
+            auto replacement = ggml_add(ctx.get(), original, children.front());
+            replacement->view_src = original;
+            CHECK(ggml_backend_view_init(replacement) == GGML_STATUS_SUCCESS);
+            first_meta->src[0] = replacement;
+            const auto oversized = run();
+            CHECK(oversized != run()); // Over-cap epoch uses the ordinary projection path.
+            first_meta->src[0] = original;
+            const auto shrunk = run();
+            CHECK(shrunk != run()); // The old epoch remains in fallback.
+        }
+    };
+    exercise(true);
+    exercise(false); // A fresh scheduler allocation can cache both projections again.
+    std::puts("Adjacent Meta arena limit and fresh allocation checks passed");
+}
+
 int main(int argc, char ** argv) {
     ggml_backend_load_all();
     auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     CHECK(cpu);
+    if (argc == 2 && std::strcmp(argv[1], "arena-cap") == 0) {
+        test_adjacent_meta_arena_limit(cpu);
+        return 0;
+    }
     const bool use_cuda = argc == 2 && std::strstr(argv[1], "cuda") != nullptr;
     auto simple = use_cuda ? ggml_backend_dev_by_name("CUDA0") : cpu;
     if (!simple) {
@@ -352,6 +593,7 @@ int main(int argc, char ** argv) {
     test_single_head_cache_view_norm(simple, cpu);
     test_single_head_rotation(simple, cpu);
     test_trailing_host_view(simple, cpu);
+    test_adjacent_meta_splits(simple, cpu);
     init_original = simple->iface.init_backend;
     simple->iface.init_backend = observe_init;
     ggml_backend_dev_t devices[] = {simple, simple};
