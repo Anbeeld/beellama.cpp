@@ -2164,6 +2164,53 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     }
 }
 
+static void ggml_backend_meta_buffer_get_tensor_2d(
+        ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size,
+        size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    const ggml_backend_meta_split_state split_state =
+            ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    constexpr size_t max_staging_bytes = 256 * 1024;
+
+    if (split_state.axis != GGML_BACKEND_SPLIT_AXIS_1 || split_state.n_segments != 1 || split_state.nr[0] != 1 ||
+            tensor->ne[3] != 1 || !ggml_is_contiguous(tensor) || size != tensor->nb[2] ||
+            stride_tensor != size || stride_data < size || offset % size != 0 || size > max_staging_bytes) {
+        // Keep row-order semantics for unsupported layouts and overlapping output.
+        for (size_t i = 0; i < n_copies; i++) {
+            ggml_backend_tensor_get(tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size);
+        }
+        return;
+    }
+
+    // KVarN staging rows contain a contiguous span of heads on each rank.
+    // Read rank spans once, then interleave them at the caller's host stride.
+    // The destination pitch can exceed a concrete backend's 2D copy limit.
+    const size_t staging_bytes = size * std::min(n_copies, max_staging_bytes / size);
+    std::unique_ptr<char[]> staging(new char[staging_bytes]);
+    const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
+    const size_t first_row = offset / size;
+    size_t offset_data = 0;
+    for (size_t j = 0; j < n_bufs; j++) {
+        const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        const size_t rank_row_bytes = simple_tensor->nb[2];
+        if (rank_row_bytes == 0) {
+            continue;
+        }
+        const size_t rows_per_read = staging_bytes / rank_row_bytes;
+        for (size_t first = 0; first < n_copies;) {
+            const size_t rows = std::min(n_copies - first, rows_per_read);
+            ggml_backend_tensor_get(simple_tensor, staging.get(),
+                    (first_row + first) * rank_row_bytes, rows * rank_row_bytes);
+            for (size_t i = 0; i < rows; i++) {
+                std::memcpy((char *) data + (first + i) * stride_data + offset_data,
+                            staging.get() + i * rank_row_bytes, rank_row_bytes);
+            }
+            first += rows;
+        }
+        offset_data += rank_row_bytes;
+    }
+    GGML_ASSERT(offset_data == size);
+}
+
 static void ggml_backend_meta_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     const size_t n_buffers = ggml_backend_meta_buffer_n_bufs(buffer);
     for (size_t i = 0; i < n_buffers; i++) {
@@ -2187,7 +2234,7 @@ static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
     /* .set_tensor      = */ ggml_backend_meta_buffer_set_tensor,
     /* .get_tensor      = */ ggml_backend_meta_buffer_get_tensor,
     /* .set_tensor_2d   = */ nullptr,
-    /* .get_tensor_2d   = */ nullptr,
+    /* .get_tensor_2d   = */ ggml_backend_meta_buffer_get_tensor_2d,
     /* .cpy_tensor      = */ nullptr,
     /* .clear           = */ ggml_backend_meta_buffer_clear,
     /* .reset           = */ ggml_backend_meta_buffer_reset,

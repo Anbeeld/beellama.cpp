@@ -1,5 +1,6 @@
 #include "../src/llama-io-write-host.h"
 #include "../ggml/src/ggml-backend-impl.h"
+#include "ggml-alloc.h"
 
 #include <array>
 #include <cstdio>
@@ -325,6 +326,128 @@ static void test_no_tensor_writes() {
     GGML_ASSERT(backend.scalar.empty() && backend.native_2d.empty() && backend.batches.empty());
 }
 
+static std::vector<transfer> meta_rank_reads;
+static size_t meta_rank_pitched_reads = 0;
+
+static ggml_backend_buffer_type_t recording_rank_buffer_type(ggml_backend_dev_t) {
+    static ggml_backend_buffer_type buft = [] {
+        auto result = *ggml_backend_cpu_buffer_type();
+        result.iface.alloc_buffer = [](ggml_backend_buffer_type_t, size_t size) {
+            auto * buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+            if (buffer) {
+                buffer->iface.get_tensor = [](ggml_backend_buffer_t, const ggml_tensor * tensor,
+                        void * data, size_t offset, size_t size) {
+                    meta_rank_reads.push_back({tensor, data, offset, size, 1, 0, 0});
+                    recording_buffer::copy(tensor, data, offset, size);
+                };
+                buffer->iface.get_tensor_2d = [](ggml_backend_buffer_t, const ggml_tensor * tensor,
+                        void * data, size_t offset, size_t size, size_t copies, size_t stride_tensor, size_t stride_data) {
+                    // Model a concrete backend with a finite maximum pitch.
+                    constexpr size_t max_pitch = 64;
+                    GGML_ASSERT(stride_tensor <= max_pitch && stride_data <= max_pitch);
+                    ++meta_rank_pitched_reads;
+                    for (size_t i = 0; i < copies; ++i) {
+                        recording_buffer::copy(tensor, static_cast<uint8_t *>(data) + i * stride_data,
+                                offset + i * stride_tensor, size);
+                    }
+                };
+            }
+            return buffer;
+        };
+        return result;
+    }();
+    return &buft;
+}
+
+static ggml_backend_meta_split_state split_stage_heads(const ggml_tensor *, void *) {
+    // An empty rank and two ranks with unequal numbers of complete heads.
+    return { GGML_BACKEND_SPLIT_AXIS_1, { 0, 1, 2 }, { 1 }, 1 };
+}
+
+static void test_meta_stage_reads() {
+    static ggml_backend_device recording_device = [] {
+        ggml_backend_device device = {};
+        device.iface.get_name = [](ggml_backend_dev_t) { return "recording CPU"; };
+        device.iface.get_description = device.iface.get_name;
+        device.iface.get_buffer_type = recording_rank_buffer_type;
+        return device;
+    }();
+    ggml_backend_dev_t devices[] = { &recording_device, &recording_device, &recording_device };
+    auto * meta = ggml_backend_meta_device(devices, 3, split_stage_heads, nullptr);
+    auto * ctx = ggml_init({ 3 * ggml_tensor_overhead(), nullptr, true });
+    GGML_ASSERT(ctx);
+    auto * stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 4, 3, 12);
+    const size_t row_bytes = stage->nb[2];
+    constexpr size_t view_origin = 3;
+    auto * stage_view = ggml_view_3d(ctx, stage, 4, 3, 9, stage->nb[1], row_bytes, view_origin * row_bytes);
+    auto * buffer = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(meta));
+    GGML_ASSERT(buffer);
+    std::vector<uint8_t> stage_data(ggml_nbytes(stage));
+    for (size_t i = 0; i < stage_data.size(); ++i) {
+        stage_data[i] = uint8_t(i * 37 + i / 7);
+    }
+    ggml_backend_tensor_set(stage, stage_data.data(), 0, stage_data.size());
+
+    // Read contiguous rows from a stream view with a nonzero origin. Metadata
+    // pads the destination stride beyond the recording backend's pitch limit.
+    constexpr size_t header_bytes = 5;
+    constexpr size_t gap_bytes = 64;
+    constexpr size_t rows = 3;
+    const size_t destination_stride = row_bytes + gap_bytes;
+    std::vector<uint8_t> actual(header_bytes + rows * destination_stride, 0xa5);
+    auto expected = actual;
+    for (size_t i = 0; i < rows; ++i) {
+        const size_t dst = header_bytes + i * destination_stride;
+        const size_t src = (view_origin + 1 + i) * row_bytes;
+        std::memset(expected.data() + dst, int(i), gap_bytes);
+        std::memcpy(expected.data() + dst + gap_bytes, stage_data.data() + src, row_bytes);
+    }
+    meta_rank_reads.clear();
+    {
+        llama_io_write_host writer(actual.data() + header_bytes, rows * destination_stride);
+        for (size_t i = 0; i < rows; ++i) {
+            std::array<uint8_t, gap_bytes> metadata;
+            metadata.fill(uint8_t(i));
+            writer.write(metadata.data(), metadata.size());
+            writer.write_tensor(stage_view, (1 + i) * row_bytes, row_bytes);
+        }
+    }
+    GGML_ASSERT(actual == expected);
+    GGML_ASSERT(meta_rank_reads.size() == 2);
+    GGML_ASSERT(meta_rank_pitched_reads == 0);
+    for (size_t rank = 0; rank < meta_rank_reads.size(); ++rank) {
+        const auto & call = meta_rank_reads[rank];
+        const size_t rank_row_bytes = (rank + 1) * stage->nb[1];
+        GGML_ASSERT(call.offset == rank_row_bytes && call.size == rows * rank_row_bytes);
+    }
+
+    // A source stride that skips rows still uses the scalar fallback.
+    meta_rank_reads.clear();
+    std::vector<uint8_t> sparse(rows * destination_stride, 0xa5);
+    auto expected_sparse = sparse;
+    for (size_t i = 0; i < rows; ++i) {
+        std::memcpy(expected_sparse.data() + i * destination_stride,
+                stage_data.data() + (view_origin + 1 + 2*i) * row_bytes, row_bytes);
+    }
+    ggml_backend_tensor_get_2d(stage_view, sparse.data(), row_bytes, row_bytes, rows, 2 * row_bytes, destination_stride);
+    GGML_ASSERT(sparse == expected_sparse);
+    GGML_ASSERT(meta_rank_reads.size() == 2 * rows);
+    GGML_ASSERT(meta_rank_pitched_reads == 0);
+
+    // A destination stride smaller than the row requires the old row-order
+    // overwrite semantics and must not use per-rank copies.
+    meta_rank_reads.clear();
+    std::vector<uint8_t> overlap(row_bytes + stage->nb[1]);
+    ggml_backend_tensor_get_2d(stage_view, overlap.data(), row_bytes, row_bytes, 2, 2 * row_bytes, stage->nb[1]);
+    GGML_ASSERT(std::memcmp(overlap.data(), stage_data.data() + (view_origin + 1) * row_bytes, stage->nb[1]) == 0);
+    GGML_ASSERT(std::memcmp(overlap.data() + stage->nb[1], stage_data.data() + (view_origin + 3) * row_bytes, row_bytes) == 0);
+    GGML_ASSERT(meta_rank_reads.size() == 4);
+    GGML_ASSERT(meta_rank_pitched_reads == 0);
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+}
+
 int main() {
     test_no_tensor_writes();
     test_views_and_buffers();
@@ -336,6 +459,7 @@ int main() {
     test_broken_runs(false, false);
     test_broken_runs(true, false);
     test_broken_runs(true, true);
+    test_meta_stage_reads();
     std::puts("test-io-write-host: OK");
     return 0;
 }
