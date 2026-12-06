@@ -30,6 +30,10 @@
 #include <string>
 #include <vector>
 
+extern "C" {
+GGML_API bool ggml_backend_sched_reserve_existing(ggml_backend_sched_t, struct ggml_cgraph *);
+}
+
 struct llama_kv_tail_config {
     struct group {
         std::string id;
@@ -2400,6 +2404,26 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // Warmup and output graphs can replace the full-width allocation plan.
+    // Prepare the largest zero-output prompt layout on entering this run.
+    const bool steady_prefill =
+        model.arch == LLM_ARCH_QWEN4EXP && cparams.kvarn.type != LLAMA_KVARN_TYPE_DISABLED &&
+        model.n_devices() > 0 && cparams.offload_kqv && cparams.flash_attn && cparams.n_seq_max == 1 &&
+        !cparams.pipeline_parallel && !cparams.training && !model.no_alloc() &&
+        mctx && gtype == LLM_GRAPH_TYPE_DEFAULT && n_outputs == 0 &&
+        ubatch.n_seqs_unq == 1 && ubatch.token && !ubatch.is_mixed() &&
+        ubatch.n_tokens > 1 && ubatch.n_tokens == cparams.n_ubatch;
+    const auto * previous_tokens = gf_res_prev_active && gf_res_prev_active == get_gf_res_prev() ?
+        gf_res_prev_active->get_inp_tokens() : nullptr;
+    if (steady_prefill && (!previous_tokens || previous_tokens->ne[0] != ubatch.n_tokens)) {
+        ggml_backend_sched_synchronize(sched.get());
+        const auto full = memory->init_full();
+        if (full) {
+            const bool fits = graph_reserve(ubatch.n_tokens, 1, 0, full.get()) != nullptr;
+            LLAMA_LOG_DEBUG("%s: full prefill reservation %s\n", __func__, fits ? "prepared" : "does not fit");
+        }
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -3655,8 +3679,6 @@ static void ubatch_prepare_reserve(
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
-
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
@@ -3714,6 +3736,11 @@ ggml_cgraph * llama_context::graph_reserve(
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
         } else {
             ggml_backend_sched_split_graph(sched.get(), gf);
+        }
+    } else if (n_outputs == 0) {
+        // This optional prompt reservation must keep the startup buffer budget.
+        if (!ggml_backend_sched_reserve_existing(sched.get(), gf)) {
+            return nullptr;
         }
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);
@@ -5853,6 +5880,7 @@ struct ggml_cgraph * llama_graph_reserve(
     if (memory) {
         mctx = memory->init_full();
     }
+    GGML_ASSERT(n_outputs >= 1);
     return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
 }
 
