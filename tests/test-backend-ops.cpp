@@ -38,6 +38,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -9047,6 +9048,56 @@ struct test_top_k : public test_case {
     }
 };
 
+struct test_top_k_tiled_cutoff : public test_top_k {
+    test_top_k_tiled_cutoff() : test_top_k(GGML_TYPE_F32, {8192, 512, 1, 1}, 512, true) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",tiled_cutoff=1";
+    }
+
+    bool deterministic(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "CUDA") == 0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t != input) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::vector<float> scores(ne[0], 0.0f);
+            std::fill_n(scores.begin(), 219, 1.0f);
+            std::fill_n(scores.begin() + 4096, 359, 1.0f);
+            for (int64_t row = 0; row < ggml_nrows(t); ++row) {
+                ggml_backend_tensor_set(t, scores.data(), row * t->nb[1], scores.size() * sizeof(float));
+            }
+        }
+    }
+
+    bool same_output(ggml_tensor * t1, ggml_tensor * t2) override {
+        // The established CUDA tiled merge picks these IDs from the 578 tied
+        // maxima. Merely validating the returned scores misses changes here.
+        std::vector<int32_t> expected(k);
+        std::iota(expected.begin(), expected.begin() + 219, 0);
+        std::iota(expected.begin() + 219, expected.begin() + 372, 4096);
+        std::iota(expected.begin() + 372, expected.end(), 4315);
+
+        for (ggml_tensor * output : {t1, t2}) {
+            std::vector<int32_t> ids(ggml_nelements(output));
+            ggml_backend_tensor_get(output, ids.data(), 0, ggml_nbytes(output));
+            for (auto row = ids.begin(); row != ids.end(); row += k) {
+                std::sort(row, row + k);
+                if (!std::equal(expected.begin(), expected.end(), row)) {
+                    printf("unexpected CUDA top-k cutoff indices ");
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+
 // top_k over rows like log-probabilities: distinct negative values, fewer
 // than k +inf (none for k = 1, so the expected indices are unique) and many
 // -inf (masked tokens)
@@ -15552,6 +15603,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    test_cases.emplace_back(new test_top_k_tiled_cutoff());
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
