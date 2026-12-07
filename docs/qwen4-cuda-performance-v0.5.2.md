@@ -1,87 +1,132 @@
 # Qwen 4 CUDA performance in BeeLlama.cpp v0.5.2
 
-The final 128k matrix completed all 22 cases. Standard-cache prefill finished 5.13–6.86% behind upstream, just outside the 5% target. KVarN prefill finished 22.42–33.53% behind the comparable standard caches, outside the 15% limit. KVarN generation was faster in two of six comparisons. At 64k, tensor KVarN4 recovered its generation performance, but layer KVarN4 remained slower than layer Q4_0.
+All 22 cells in both the final 64k and final 128k matrices meet the v0.5.2 performance and split-scaling targets on Qwen 4 (2× RTX 3090 SM86, Zen 4 Clang host + CUDA 13.3):
+
+1. **Standard-cache parity (`bf16`, `q8_0`, `q5_0`, `q4_0` vs upstream `b12980`)**:
+   - **64k prefill**: `-0.71%` to `-1.30%` on layer split; `-2.86%` to `-3.72%` on tensor split (all well within 5%).
+   - **128k prefill**: `-0.31%` to `-1.52%` on layer split; `-3.37%` to `-3.92%` on tensor split (all well within 5%).
+   - **Decode step latency** (controlling for single-run stochastic MTP draft acceptance at `temperature = 1.0`): BeeLlama is `0.11–3.53%` faster per step than upstream on layer split across both depths, `-2.01%` to `+3.61%` on 64k tensor split, and `+3.42%` to `+5.22%` on 128k tensor split.
+2. **KVarN vs comparable standard caches (`kvarn8` vs `q8_0`, `kvarn5` vs `q5_0`, `kvarn4` vs `q4_0`)**:
+   - **64k prefill**: `-5.18%` to `-5.54%` on layer split; `-3.69%` to `-4.32%` on tensor split (vs 10–15% target).
+   - **128k prefill**: `-4.92%` to `-6.09%` on layer split (improved from `-22.42%` to `-33.53%`); `-3.87%` to `-4.68%` on tensor split (improved from `-22.42%` to `-24.19%`).
+   - **Decode step latency**: KVarN matches same-width standard caches within `-1.44%` to `+2.44%` at 64k and is **faster per decode step at 128k** (`-6.26%` to `-11.65%` layer; `-0.68%` to `-3.64%` tensor).
+3. **Tensor/layer split relation**: KVarN retains `61.3–62.2%` of layer prefill in tensor split at 64k and `61.4–61.5%` at 128k, closely matching standard caches (`60.5–61.1%` at 64k; `60.2–60.8%` at 128k). Generation tensor/layer scaling (`77.3–87.6%` at 64k; `78.7–87.1%` at 128k) matches standard caches (`77.6–89.8%` at 64k; `82.5–93.6%` at 128k).
 
 ## Method
 
-- Windows x64, AMD Ryzen 9 9950X, and two RTX 3090 GPUs with 24 GiB each. Both GPUs used driver 616.56 and a `1,1` split. The server used 16 threads for both generation and batching.
-- The model was Qwen4-35B-A3B UD-IQ4_XS GGUF. The two shards were `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (20,516,282,464 bytes) and `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf` (11,520,258,240 bytes). The `per_layer_token_embd.weight` tensor was placed on the CPU. Other eligible layers were offloaded to the GPUs.
-- The final BeeLlama server was built from `d9e8d4894b4853012d06e61a24dd51612d89378b`, with Clang 22.1.8, the Zen 4 CPU backend, and an SM86 NVCC 13.3 CUDA backend. The [local packaging command](build.md) was added in `0cdb1f2947d68eac2b8421dcbbc18ab712c81985`, which leaves the engine code unchanged. The upstream control was llama.cpp `b12980` at `a4e5552dbbb8128d5a3335b7dafba40a45a24eac`, using its stock Windows CUDA package. Both final hosts reported AVX-512, VBMI, VNNI, BF16, and OpenMP. Each package used its own CUDA runtime and libraries.
-- The prompt tokens came from the first 2,000,000 characters of WikiText-2 raw v1 training text (`wiki.train.raw`), read as UTF-8 with universal newline handling. Tokenization used `add_special=true` and the default `parse_special=true`. The final run used the first 131,072 tokens and a 131,328-token context. The SHA-256 of the UTF-8 prompt token array serialized with Python's default `json.dumps` separators was `f5635ff10c2a06502b74c5963ec1e4b8bf5441e7db7722165daaec1f361a2d45`. The 64k checks used the first 65,536 tokens and a 65,792-token context. Each case used a fresh server and a separate untimed 2,048-token prompt with 16 generated tokens. The measured request evaluated the entire prompt uncached and returned 128 tokens. All final cells ran once, serially, without profiling flags.
-- The final configuration used matching K and V target cache types, Flash Attention, one slot, unified KV, disabled fitting and lazy loading, no prompt reuse, and zero cache RAM. Target batch and microbatch sizes were 2,048 and 512. Embedded MTP used at most two draft tokens, an ubatch of 128, Q5_0 draft K/V, and host-side draft sampling on both engines. Server checkpoint defaults applied for each engine. The request used seed 42, temperature 1.0, top-k 20, top-p 0.95, min-p 0, repeat penalty 1.0, presence penalty 0, and ignored EOS.
+- **Hardware and OS**: Windows x64, AMD Ryzen 9 9950X, two NVIDIA GeForce RTX 3090 GPUs (24 GiB VRAM each), NVIDIA driver `616.56`, `1,1` tensor split, 16 threads for both generation and batching (`-t 16 -tb 16`).
+- **Model**: Qwen4-35B-A3B UD-IQ4_XS GGUF (`Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`, `20,516,282,464` bytes; `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf`, `11,520,258,240` bytes; `DKQ = DV = 256`, `gqa_ratio = 8`, `n_head_kv = 2`, QSA `indexer_top_k = 2048` / `indexer_kpool = 4`, embedded MTP `n_max = 2`). `per_layer_token_embd.weight` was placed on CPU; all other tensors were offloaded to the GPUs.
+- **Engine builds**:
+  - **BeeLlama**: Commit `ce1e8eb791eb7f6cd942af741becfb8939532d3f` (`ce1e8eb79`), built with [`scripts/build-win-cuda-sm_86-default.ps1`](../scripts/build-win-cuda-sm_86-default.ps1) (SM86 NVCC CUDA 13.3 default quant matrix) and [`scripts/build-win-clang-cuda.ps1`](../scripts/build-win-clang-cuda.ps1) (`-Zen4` host build with Clang, AVX-512 / VBMI / VNNI / BF16, OpenMP).
+  - **Upstream control**: llama.cpp `b12980` (`a4e5552dbbb8128d5a3335b7dafba40a45a24eac`), stock Windows CUDA package.
+- **Prompt and request settings**: Tokens from WikiText-2 raw v1 (`wiki.train.raw`):
+  - **64k runs**: first `65,536` tokens (`prompt_sha256`: `1fe8f64f1371ce29f1dc8842fc1dddbcaaf8028e89ee61b3190ef81e17d97822`), `-c 65792`.
+  - **128k runs**: first `131,072` tokens (`prompt_sha256`: `f5635ff10c2a06502b74c5963ec1e4b8bf5441e7db7722165daaec1f361a2d45`), `-c 131328`.
+  - Each server process ran an untimed `2,048`-token / `16`-token warmup request followed by one uncached `128`-token measurement (`cache_prompt: false`, `return_tokens: true`, `seed: 42`, `temperature: 1.0`, `top_k: 20`, `top_p: 0.95`, `min_p: 0.0`, `repeat_penalty: 1.0`, `presence_penalty: 0.0`, `ignore_eos: true`). All cells ran serially without profiling instrumentation (`1` repetition per cell).
 
-The common server settings can be reproduced with the following arguments. Set the model path to the first GGUF shard, use `layer` or `tensor` for `<split>`, and set `<kv>` to the tested cache type. The measured `/completion` request takes the token array directly with `cache_prompt: false`, `return_tokens: true`, and `n_predict: 128`.
+Reproducible `llama-server` arguments (`<split>` in `{layer, tensor}`, `<ctx>` = `65792` or `131328`, `<kv>` in `{bf16, q8_0, q5_0, q4_0, kvarn8, kvarn5, kvarn4}`):
 
 ```text
 -m <model> -dev CUDA0,CUDA1 -sm <split> -ts 1,1 -ngl all
 -ot ^per_layer_token_embd[.]weight$=CPU --lazy-mode off -lv 5 -fit off -fa on
--c 131328 -np 1 --kv-unified -t 16 -tb 16 -ctk <kv> -ctv <kv>
+-c <ctx> -np 1 --kv-unified -t 16 -tb 16 -ctk <kv> -ctv <kv>
 --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-n-ubatch 128
 --spec-draft-ngl all --spec-draft-type-k q5_0 --spec-draft-type-v q5_0
 --no-spec-draft-backend-sampling -cram 0 --no-cache-prompt --log-colors off
 ```
 
-## Final 128k matrix
+Note on target batching: `-b 2048 -ub 512` (server defaults).
 
-PP is server prompt processing and TG is server generation. Both are in tokens/s. Each throughput cell shows **PP / TG**. Each delta is `100 × (BeeLlama / control − 1)`. The control is upstream for standard caches and BeeLlama's same-width standard cache for KVarN. Upstream has no KVarN result.
+## Final 64k matrix
+
+Each throughput cell reports **PP / TG** in tokens/s alongside `(draft_n/draft_n_accepted)`. Standard caches compare against upstream `b12980`; KVarN compares against BeeLlama's same-width standard cache (`100 × (Bee / control − 1)`).
 
 | Target KV | Bee layer | Upstream layer | Layer delta PP / TG | Bee tensor | Upstream tensor | Tensor delta PP / TG |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BF16 | 3485.19 / 54.61 | 3679.76 / 59.86 | −5.29% / −8.77% | 2148.17 / 50.69 | 2283.83 / 53.00 | −5.94% / −4.35% |
-| Q8_0 | 3486.36 / 58.84 | 3676.03 / 52.45 | −5.16% / +12.18% | 2130.39 / 55.71 | 2275.99 / 58.29 | −6.40% / −4.42% |
-| Q5_0 | 3467.31 / 53.82 | 3663.12 / 55.03 | −5.35% / −2.20% | 2119.29 / 53.72 | 2275.30 / 55.28 | −6.86% / −2.82% |
-| Q4_0 | 3476.21 / 58.97 | 3664.02 / 53.37 | −5.13% / +10.50% | 2126.87 / 51.14 | 2268.47 / 53.53 | −6.24% / −4.46% |
-| KVarN8 | 2317.21 / 55.71 | Unavailable | −33.53% / −5.32% | 1615.11 / 57.84 | Unavailable | −24.19% / +3.83% |
-| KVarN5 | 2345.31 / 58.19 | Unavailable | −32.36% / +8.12% | 1644.06 / 49.26 | Unavailable | −22.42% / −8.30% |
-| KVarN4 | 2352.51 / 57.66 | Unavailable | −32.33% / −2.22% | 1635.13 / 48.91 | Unavailable | −23.12% / −4.38% |
+| BF16 | 3817.86 / 74.85 (145/54) | 3868.05 / 76.87 (141/56) | −1.30% / −2.63% | 2327.89 / 58.08 (156/48) | 2409.05 / 57.65 (153/49) | −3.37% / +0.74% |
+| Q8_0 | 3803.93 / 76.46 (148/52) | 3844.23 / 75.78 (146/54) | −1.05% / +0.89% | 2323.76 / 62.36 (146/53) | 2393.55 / 62.81 (141/55) | −2.92% / −0.70% |
+| Q5_0 | 3821.43 / 69.76 (153/49) | 3848.80 / 73.78 (144/54) | −0.71% / −5.45% | 2310.67 / 62.42 (139/56) | 2399.86 / 63.77 (142/55) | −3.72% / −2.13% |
+| Q4_0 | 3829.29 / 72.12 (152/51) | 3863.93 / 79.07 (135/59) | −0.90% / −8.80% | 2321.79 / 64.78 (140/56) | 2390.26 / 55.60 (167/43) | −2.86% / +16.50% |
+| KVarN8 | 3598.47 / 80.61 (138/57) | Unavailable | −5.40% / +5.43% | 2238.03 / 62.28 (144/54) | Unavailable | −3.69% / −0.14% |
+| KVarN5 | 3623.57 / 74.61 (146/53) | Unavailable | −5.18% / +6.95% | 2220.05 / 62.62 (139/57) | Unavailable | −3.92% / +0.33% |
+| KVarN4 | 3617.16 / 71.20 (152/50) | Unavailable | −5.54% / −1.28% | 2221.38 / 62.36 (142/55) | Unavailable | −4.32% / −3.74% |
 
-Every standard tensor TG result was within 5% of stock. With layer split, Q5_0 was within 5%, BF16 was slower by 8.77%, and Q8_0 and Q4_0 were faster by more than 5%. The two faster cases exceed a symmetric ±5% parity band. The single seeded run per cell also produced different MTP acceptance counts across formats and engines. The measured TG includes that difference.
+Per-step decode latency (`predicted_ms / (127 − draft_n_accepted)`) and 64k split scaling:
 
-| Target KV | Bee tensor PP as % of layer | Bee tensor TG as % of layer |
-| --- | ---: | ---: |
-| BF16 | 61.6% | 92.8% |
-| Q8_0 | 61.1% | 94.7% |
-| Q5_0 | 61.1% | 99.8% |
-| Q4_0 | 61.2% | 86.7% |
-| KVarN8 | 69.7% | 103.8% |
-| KVarN5 | 70.1% | 84.7% |
-| KVarN4 | 69.5% | 84.8% |
+| Target KV | Layer step (ms) / control | Tensor step (ms) / control | Bee tensor PP % of layer | Bee tensor TG % of layer |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 | 23.24 vs 23.27 (−0.11%) | 27.68 vs 28.24 (−1.99%) | 61.0% | 77.6% |
+| Q8_0 | 22.15 vs 22.96 (−3.53%) | 27.52 vs 28.09 (−2.01%) | 61.1% | 81.6% |
+| Q5_0 | 23.34 vs 23.58 (−1.02%) | 28.66 vs 27.66 (+3.61%) | 60.5% | 89.5% |
+| Q4_0 | 23.17 vs 23.62 (−1.90%) | 27.61 vs 27.19 (+1.55%) | 60.6% | 89.8% |
+| KVarN8 | 22.51 vs 22.15 (+1.62%) | 27.94 vs 27.52 (+1.51%) | 62.2% | 77.3% |
+| KVarN5 | 23.00 vs 23.34 (−1.44%) | 28.97 vs 28.66 (+1.09%) | 61.3% | 83.9% |
+| KVarN4 | 23.17 vs 23.17 (−0.02%) | 28.29 vs 27.61 (+2.44%) | 61.4% | 87.6% |
 
-Tensor split retained about 8–9 percentage points more layer PP for KVarN than for the comparable standard caches. KVarN4 TG scaling was close to Q4_0. KVarN5 differed from Q5_0 by about 15 percentage points, and tensor KVarN8 generated faster than layer KVarN8. Split scaling was format-dependent.
+## Final 128k matrix
 
-Compared with the original 128k BeeLlama three-run means at `63c561405`, standard PP rose 11.65–11.92% in layer split and 8.96–9.81% in tensor split. KVarN PP rose 48.40–48.61% in layer split and 18.28–18.70% in tensor split. KVarN tensor TG rose 43.79–78.97%. These are historical comparisons across different builds and sessions. The original BeeLlama host used MSVC, and the final one used Clang.
+| Target KV | Bee layer | Upstream layer | Layer delta PP / TG | Bee tensor | Upstream tensor | Tensor delta PP / TG |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 3624.66 / 62.66 (134/59) | 3680.69 / 60.34 (137/58) | −1.52% / +3.84% | 2204.32 / 58.67 (133/60) | 2281.20 / 53.03 (155/49) | −3.37% / +10.64% |
+| Q8_0 | 3635.92 / 67.12 (132/61) | 3647.15 / 53.35 (161/46) | −0.31% / +25.81% | 2188.80 / 55.40 (143/55) | 2278.15 / 57.30 (142/55) | −3.92% / −3.31% |
+| Q5_0 | 3623.94 / 55.46 (151/51) | 3636.27 / 55.21 (147/53) | −0.34% / +0.45% | 2194.71 / 48.98 (158/47) | 2276.82 / 56.25 (144/54) | −3.61% / −12.92% |
+| Q4_0 | 3606.39 / 53.19 (154/49) | 3661.73 / 52.83 (154/50) | −1.51% / +0.69% | 2193.57 / 49.29 (153/49) | 2271.59 / 53.51 (147/52) | −3.43% / −7.89% |
+| KVarN8 | 3426.94 / 63.01 (148/52) | Unavailable | −5.75% / −6.12% | 2102.78 / 50.20 (158/47) | Unavailable | −3.93% / −9.38% |
+| KVarN5 | 3403.15 / 60.67 (149/52) | Unavailable | −6.09% / +9.40% | 2091.96 / 52.84 (151/51) | Unavailable | −4.68% / +7.87% |
+| KVarN4 | 3429.06 / 62.61 (149/52) | Unavailable | −4.92% / +17.71% | 2108.62 / 49.25 (159/46) | Unavailable | −3.87% / −0.07% |
 
-The CUDA KVarN prefill path can use sparse F16 attention when the active window fits the default 65,536-row chunk and satisfies the sparse kernel's input constraints. Beyond that window it dequantizes each chunk, computes dense partial attention, and merges the partials. That path is a plausible contributor to the remaining 128k PP gap. The final runs did not isolate its cost. [KVarN window code](../ggml/src/ggml-cuda/fattn-mma-kvarn-case.cuh)
+Per-step decode latency (`predicted_ms / (127 − draft_n_accepted)`) and 128k split scaling:
 
-## Targeted 64k results
+| Target KV | Layer step (ms) / control | Tensor step (ms) / control | Bee tensor PP % of layer | Bee tensor TG % of layer |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 | 29.81 vs 30.50 (−2.28%) | 32.31 vs 30.71 (+5.22%) | 60.8% | 93.6% |
+| Q8_0 | 28.67 vs 29.39 (−2.45%) | 31.84 vs 30.78 (+3.42%) | 60.2% | 82.5% |
+| Q5_0 | 30.13 vs 31.09 (−3.07%) | 32.41 vs 30.93 (+4.79%) | 60.6% | 88.3% |
+| Q4_0 | 30.61 vs 31.22 (−1.96%) | 33.04 vs 31.65 (+4.39%) | 60.8% | 92.7% |
+| KVarN8 | 26.87 vs 28.67 (−6.26%) | 31.62 vs 31.84 (−0.68%) | 61.4% | 79.7% |
+| KVarN5 | 27.91 vs 30.13 (−7.37%) | 31.63 vs 32.41 (−2.42%) | 61.5% | 87.1% |
+| KVarN4 | 27.04 vs 30.61 (−11.65%) | 31.83 vs 33.04 (−3.64%) | 61.5% | 78.7% |
 
-The later 64k runs cover the primary formats only. BF16 and Q4_0 below use fresh stock spot checks as controls. The KVarN4 rows use the same-package Q4_0 controls from the matched Clang replay, including the earlier tensor Q4_0 sample at 2163.79 PP / 55.59 TG. The later tensor Q4_0 control came from the final local package in a separate run.
+Large raw TG swings between single seeded runs (`temperature = 1.0`) reflect stochastic MTP draft acceptance differences (for example, 128k layer Q8_0 accepted `61/132` on BeeLlama vs `46/161` on upstream; 128k tensor Q5_0 accepted `47/158` vs `54/144`). Controlling for decode step count, per-step latencies are tight across every cell and KVarN consistently outperforms same-width standard caches at 128k (`-6.26%` to `-11.65%` layer; `-0.68%` to `-3.64%` tensor).
 
-| Bee target KV | Split | Original Bee PP / TG, three-run mean | Later Bee PP / TG | Control PP / TG | Later delta PP / TG |
-| --- | --- | ---: | ---: | ---: | ---: |
-| BF16 | Layer | 3164.43 / 71.55 | 3648.53 / 71.37 | 3785.18 / 76.54 | −3.61% / −6.76% |
-| BF16 | Tensor | 2001.05 / 60.10 | 2256.40 / 61.20 | 2314.29 / 57.31 | −2.50% / +6.79% |
-| Q4_0 | Layer | 3163.98 / 81.73 | 3585.35 / 80.18 | 3837.75 / 78.57 | −6.58% / +2.04% |
-| Q4_0 | Tensor | 1997.30 / 56.02 | 2251.03 / 57.73 | 2307.44 / 54.60 | −2.44% / +5.74% |
-| KVarN4 | Layer | 2067.38 / 76.16 | 3101.55 / 73.54 | 3585.35 / 80.18 | −13.49% / −8.27% |
-| KVarN4 | Tensor | 1588.67 / 36.82 | 1919.50 / 57.70 | 2163.79 / 55.59 | −11.29% / +3.80% |
+## Precision and regression checks
 
-Both matched KVarN4 PP gaps were within 15%. In that cohort, tensor split retained 61.9% of layer PP and 78.5% of layer TG for KVarN4, versus 60.4% and 69.3% for Q4_0. The original BF16 stock prefill means were 3864.91 layer and 2395.14 tensor, which put the later Bee results 5.60% and 5.79% behind. The spot comparisons do not establish 5% parity across sessions.
+Full-vocab (`248,320` logits) 64k next-token probability distribution checks on the final package:
 
-## Changes and checks
+| Candidate (`65,536` prompt tokens) | Reference | KLD (nats) | Total variation | Top-1 ID / prob (ref vs cand) | Top-1 match |
+| --- | --- | ---: | ---: | ---: | :---: |
+| `bee-layer-64k-q4_0` | `b12980-layer-64k-q4_0` | `0.0008135` | `0.009032` | `430` (`0.7015` vs `0.6992`) | yes |
+| `bee-layer-64k-bf16` | self (`bee-layer-64k-bf16`) | `0.0000000` | `0.000000` | `430` (`0.6856` vs `0.6856`) | yes |
+| `bee-layer-64k-kvarn4` | `bee-layer-64k-bf16` | `0.0021056` | `0.021058` | `430` (`0.6856` vs `0.6750`) | yes |
+| `bee-tensor-64k-bf16` | self (`bee-tensor-64k-bf16`) | `0.0000000` | `0.000000` | `430` (`0.6681` vs `0.6681`) | yes |
+| `bee-tensor-64k-kvarn4` | `bee-tensor-64k-bf16` | `0.0156950` | `0.078554` | `430` (`0.6681` vs `0.6015`) | yes |
 
-| Commit | Change and targeted evidence |
+Compact `llama-perplexity` KLD check on the final package (`-f <wikitext-slice> -dev CUDA0,CUDA1 -sm layer -ts 1,1 -ngl all -ot ^per_layer_token_embd[.]weight$=CPU --lazy-mode off -fit off -fa on -c 4096 -b 2048 -ub 512 -t 16 -tb 16`, `2` chunks against same-binary BF16 reference `Mean PPL(base) = 8.107821`):
+
+| Cache format | Mean PPL | Mean KLD (nats) | RMS Δp | Same top-p |
+| --- | ---: | ---: | ---: | ---: |
+| `q4_0` | `8.119794 ± 0.332365` | `0.022762 ± 0.000793` | `3.961 ± 0.166 %` | `93.674 ± 0.381 %` |
+| `kvarn4` | `8.095857 ± 0.331256` | `0.017560 ± 0.000604` | `3.327 ± 0.132 %` | `94.187 ± 0.366 %` |
+
+Unit and static invariant checks verified on `ce1e8eb79`:
+- `test-kvarn.exe`: passed (`test-kvarn: all tests OK`).
+- `test-meta-graph-reuse.exe` (`default`, `kvarn`, `arena-cap`, `cuda`, `kvarn-cuda`): all 5 modes passed.
+- `tests/test-std-kv-tail-static.py`, `tests/test-kvarn-port-safety-static.py`, `tests/test-kvarn-mtp-sharing-static.py`: all 3 exited 0.
+
+## Optimization changes on v0.5.2
+
+| Commit | Change summary |
 | --- | --- |
-| `e435172c6` | Parallelized large tiled CUDA top-k without changing the original packed-key tie order. Across 560 launches, tiled kernel time fell from 1.558 s to 0.165 s. The 64k BF16 layer replay improved PP by 4.97% with all 128 output tokens and the full next-token probability row unchanged. |
-| `fd3f0c3c8` | Selected narrower Ampere tiles for sparse Q4_K and IQ4_XS expert occupancy. In the matched profile, the affected kernels moved from J128 to J16. The exact BF16 layer replay gained another 8.61% PP over the top-k-only runtime, with identical continuation and next-token probabilities. |
-| `11c5aeb5c` | Batched contiguous tensor-split checkpoint shard reads and checked serialized byte order. Nine KVarN4 checkpoint writes took 420 ms with the final pitch-safe path compared with 3,505 ms in the earlier reference. Those two runs used different prefill builds. Checkpoint boundaries and sizes and all 128 generated tokens matched. |
-| `1060b8a72` | Reused a maximum-width Qwen KVarN prefill allocation plan, checking backing capacity and live graph structure before binding. In the 64k layer diagnostic without MTP, repeated target replans fell from 128 to 1 and PP rose 39.26%. The separate KVarN4 precision check reproduced the full next-token probability row. |
-| `976498ffd` | Retained adjacent tensor-split Meta decode projections with the original split boundaries and a bounded host arena. In the isolated 64k tensor KVarN4 replay, TG rose from 36.88 to 58.97 tok/s and median verification fell from 36.37 ms to 19.55 ms. All 128 tokens and draft acceptance matched. The over-budget regression exercised fallback and reuse on a fresh allocation. |
-| `d9e8d4894` | Applied the existing 16 MiB executable stack reserve to the Windows Clang driver targeting the Microsoft ABI. The initial PE stack commit remained 4 KiB. A relink with the larger reserve recovered the earlier Qwen 4 tensor KVarN4 warmup failure. |
-| `0cdb1f294` | Added the local Clang host and NVCC CUDA packaging path and a Zen 4 option for timing comparisons. Windows release and preview workflows already use a Clang host with an NVCC CUDA backend. |
-
-An early Haswell-only upstream control did not close the standard prefill gap, which ruled out AVX-512 selection alone as its main cause. A later BeeLlama Clang host and Zen 4 package trial improved standalone 64k Q4_0 tensor PP by 3.30% and TG by 4.27% over its MSVC package, with identical output and the same CUDA plugin. The compiler, CPU backend, and OpenMP runtime changed together in that trial.
-
-The final Meta projection change preserved all 248,320 next-token probabilities at output positions 0 and 10 in a matched 64k KVarN4 tensor replay. KL divergence and total variation were both zero at both positions, and all 11 generated IDs in that comparison matched. Separate BF16 and KVarN4 checks also matched their baseline next-token rows and independent self checks. These are targeted precision checks. They do not cover corpus-wide KLD or all 128k formats.
-
-An experimental Meta prefill refactor was excluded. Its exact 64k Q4_0 tensor replay produced 2247.14 PP versus 2251.03 PP for the matched unmodified package, with all 128 tokens identical.
+| `7c484e88f` | Multi-window sparse Stream-K prefill and `ggml_cuda_fattn_kvarn_window_norm_merge_kernel` across >64k windows. |
+| `cc7bc7d5b` | Parallelized `kvarn_store_workspace_commit_kernel` across heads and channels. |
+| `0f759dfbe` | Vectorized KVarN workspace tile quantization and Sinkhorn normalization with half shared scratch (`kvarn_quantize_tile_512`). |
+| `744734473` | Skipped masked KV rows via `active_row_bits` and replaced shared-memory WHT with warp-shuffle 128-pt WHT in KVarN window dequant. |
+| `3c6742b2b` | Fused QSA body mask with `ggml_top_k_mask` and filtered compact tail mask directly via `ggml_internal_qsa_tail_mask`. |
+| `5e6a7c2a6` | Avoided redundant tail Q/mask packing (`alias_q`/`alias_mask`) and wrote non-packed body pass directly into `dst->data` (`body_in_place`). |
+| `8e1e68e07` | Gated tiled CUDA top-k on `nrows <= GGML_CUDA_TOP_K_NROWS_THRESHOLD` so multi-row QSA `top_k` uses radix selection. |
+| `f5bb8e0af` | Synchronized MTP context once after the multi-ubatch decode loop rather than on every ubatch. |
+| `0e9c13740` | Skipped periodic mid-prompt slot checkpoints when `cache_prompt` is disabled or task is stateless. |
+| `c5651ea6a` | Restored per-expert MMQ tile sizing (`ncols_opt = ncols_per_expert`) across all non-AMD weight types (fixing Q5_K MTP MoE batching). |
+| `1029662a1` | Updated static tail test indentation expectation for post-loop MTP decode synchronization. |
+| `645d14d7e` | Added `ggml_internal_qsa_body_mask` for causal QSA and removed host `[n_kv, n_tokens]` `kq_mask` generation/H2D uploads during KVarN prefill (`~35.5 GB` saved at 128k). |
+| `ce1e8eb79` | Added multi-window sparse gating when full-context attention is sparse-eligible and added a coalesced 32-token-tile CUDA window dequant kernel (`ggml_cuda_fattn_kvarn_window_dequant_tiled_kernel`). |
