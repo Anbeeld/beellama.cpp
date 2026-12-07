@@ -3195,13 +3195,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy
         n_tokens_prev  += ubatch.n_tokens;
 
         has_next_ubatch = mctx->next();
-
-        // MTP ubatches update the same KV cache and must complete in order.
-        // The final ubatch must also finish before draft state can be inspected or checkpointed.
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-            synchronize();
-        }
     } while (has_next_ubatch);
+
+    // The final ubatch must finish before draft state can be inspected or checkpointed.
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        synchronize();
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
