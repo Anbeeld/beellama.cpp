@@ -491,8 +491,6 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
-
-    bool check_leaf_sizes;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -969,7 +967,6 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
 
-    galloc->check_leaf_sizes = existing_buffers_only;
     if (existing_buffers_only) {
         return true;
     }
@@ -1131,11 +1128,12 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         }
     }
 
-    if (galloc->check_leaf_sizes) {
-        for (int i = 0; i < graph->n_leafs; ++i) {
-            if (!ggml_gallocr_node_needs_realloc(galloc, graph->leafs[i], &galloc->leaf_allocs[i].leaf)) {
-                return true;
-            }
+    // Leaves must be validated like nodes and sources: host-filled graph inputs
+    // (e.g. Qwen4 k-pool masks) may have no consuming op, so leaf-only growth
+    // would otherwise reuse a stale slot and corrupt neighbouring tensors.
+    for (int i = 0; i < graph->n_leafs; ++i) {
+        if (!ggml_gallocr_node_needs_realloc(galloc, graph->leafs[i], &galloc->leaf_allocs[i].leaf)) {
+            return true;
         }
     }
     return false;
