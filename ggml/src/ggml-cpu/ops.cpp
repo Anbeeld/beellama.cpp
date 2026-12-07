@@ -13670,13 +13670,109 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_forward_internal_qsa_tail_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src_tail       = dst->src[0];
+    const ggml_tensor * top_k          = dst->src[1];
+    const ggml_tensor * score          = dst->src[2];
+    const ggml_tensor * blocks         = dst->src[3];
+    const ggml_tensor * extra          = dst->src[4];
+    const ggml_tensor * bias_read_idxs = dst->src[5];
+
+    const int32_t n_kv = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
+    GGML_ASSERT(n_kv > 0);
+    GGML_ASSERT(src_tail && top_k && score && blocks && extra && bias_read_idxs);
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src_tail->type == dst->type && ggml_are_same_shape(src_tail, dst));
+
+    const int64_t n_tail   = dst->ne[0];
+    const int64_t ne1      = dst->ne[1];
+    const int64_t n_tokens = ne1 * dst->ne[3];
+    const int64_t n_top    = top_k->ne[0];
+    const int64_t n_pick   = blocks->ne[1];
+    const int64_t n_blk    = blocks->ne[0];
+    const int64_t n_extra  = extra->ne[0];
+
+    std::vector<uint32_t> bits(size_t((n_kv + 31) >> 5), 0u);
+    for (int64_t ir = params->ith; ir < n_tokens; ir += params->nth) {
+        std::fill(bits.begin(), bits.end(), 0u);
+
+        const char * top_k_row = (const char *) top_k->data + ir * top_k->nb[1];
+        for (int64_t j = 0; j < n_top; ++j) {
+            const int32_t p = *(const int32_t *) (top_k_row + j * top_k->nb[0]);
+            if (p < 0 || p >= n_pick) {
+                continue;
+            }
+            const float s = *(const float *) ((const char *) score->data + p * score->nb[0] + ir * score->nb[1]);
+            if (!(s > -INFINITY)) {
+                continue;
+            }
+            for (int64_t k = 0; k < n_blk; ++k) {
+                const int32_t c = *(const int32_t *) ((const char *) blocks->data + k * blocks->nb[0] + p * blocks->nb[1]);
+                if (c >= 0 && c < n_kv) {
+                    bits[c >> 5] |= 1u << (c & 31);
+                }
+            }
+        }
+
+        const char * extra_row = (const char *) extra->data + ir * extra->nb[1];
+        for (int64_t j = 0; j < n_extra; ++j) {
+            const int32_t c = *(const int32_t *) (extra_row + j * extra->nb[0]);
+            if (c >= 0 && c < n_kv) {
+                bits[c >> 5] |= 1u << (c & 31);
+            }
+        }
+
+        const int64_t i1 = ir % ne1;
+        const int64_t i3 = ir / ne1;
+        const char * src_row  = (const char *) src_tail->data + i1 * src_tail->nb[1] + i3 * src_tail->nb[3];
+        char       * dst_row  = (char *) dst->data + i1 * dst->nb[1] + i3 * dst->nb[3];
+        const char * bias_row = (const char *) bias_read_idxs->data + ir * bias_read_idxs->nb[1];
+        const int64_t row_off = ir * int64_t(n_kv);
+
+        if (dst->type == GGML_TYPE_F16) {
+            const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
+            const ggml_fp16_t * src_f16 = (const ggml_fp16_t *) src_row;
+            ggml_fp16_t       * dst_f16 = (ggml_fp16_t *) dst_row;
+            for (int64_t t = 0; t < n_tail; ++t) {
+                const ggml_fp16_t v = src_f16[t];
+                const float vf = GGML_CPU_FP16_TO_FP32(v);
+                if (!std::isfinite(vf)) {
+                    dst_f16[t] = ninf;
+                    continue;
+                }
+                const int32_t raw_idx = *(const int32_t *) (bias_row + t * bias_read_idxs->nb[0]);
+                const int64_t cell = int64_t(raw_idx) - row_off;
+                const bool keep = cell >= 0 && cell < n_kv && ((bits[cell >> 5] >> (cell & 31)) & 1u) != 0u;
+                dst_f16[t] = keep ? v : ninf;
+            }
+        } else {
+            const float * src_f32 = (const float *) src_row;
+            float       * dst_f32 = (float *) dst_row;
+            for (int64_t t = 0; t < n_tail; ++t) {
+                const float v = src_f32[t];
+                if (!std::isfinite(v)) {
+                    dst_f32[t] = -INFINITY;
+                    continue;
+                }
+                const int32_t raw_idx = *(const int32_t *) (bias_row + t * bias_read_idxs->nb[0]);
+                const int64_t cell = int64_t(raw_idx) - row_off;
+                const bool keep = cell >= 0 && cell < n_kv && ((bits[cell >> 5] >> (cell & 31)) & 1u) != 0u;
+                dst_f32[t] = keep ? v : -INFINITY;
+            }
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy", ggml_compute_forward_internal_saxpy },
+    { "ggml_internal_saxpy",         ggml_compute_forward_internal_saxpy         },
+    { "ggml_internal_qsa_tail_mask", ggml_compute_forward_internal_qsa_tail_mask },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

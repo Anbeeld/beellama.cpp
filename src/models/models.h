@@ -3201,18 +3201,23 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel,
                     int64_t                   n_sel,
                           float   kq_scale,
-                            int   il);
+                            int   il,
+                    ggml_tensor * kq_mask_tail_override = nullptr,
+                           bool   kq_mask_override_has_body_mask = false);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         ggml_tensor * build_qsa_sel(
+        llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                  ggml_tensor ** kq_mask_tail_out = nullptr,
+                           bool * body_mask_merged_out = nullptr);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
