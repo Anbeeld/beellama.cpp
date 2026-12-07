@@ -2263,7 +2263,9 @@ static std::vector<float> test_native_flash_attention_output(
         int            n_stream = 1,
         bool           staged_swa_tail = false,
         bool           sparse_body_mask = false,
-        bool           sparse_body_hint = false) {
+        bool           sparse_body_hint = false,
+        int            sparse_empty_window = -1,
+        int            sparse_empty_window_chunk = 4096) {
     require(n_stream > 0, "native FA: invalid stream count");
     require(n_stream == 1 || (exact_tail_tokens == 0 && explicit_stage_slot < 0 && indirect_offset == 0),
             "native FA: multistream fixture does not support exact tails or indirect slots");
@@ -2564,8 +2566,10 @@ static std::vector<float> test_native_flash_attention_output(
             // Leave the first eight-query tile completely masked in the body,
             // with exact-tail values still visible for all its queries.
             const bool selected = !sparse_body_mask || (iq >= 8 && (ikv + 29 * iq) % 257 == 0);
+            const bool in_empty_window = sparse_empty_window == -2 ||
+                (sparse_empty_window >= 0 && (ikv / sparse_empty_window_chunk) == sparse_empty_window);
             mask_data[(size_t) siq * n_kv + ikv] = ggml_fp32_to_fp16(
-                    !exact_tail_bodyless && visible && selected ? 0.0f : -INFINITY);
+                    !in_empty_window && !exact_tail_bodyless && visible && selected ? 0.0f : -INFINITY);
         }
     }
 
@@ -4611,6 +4615,72 @@ static void test_native_flash_attention_prefill_route_parity() {
     require(std::equal(dense.begin(), dense.begin() + 8*8*256, sparse.begin()),
             "sparse KVarN prefill changed exact-tail-only rows");
     std::printf("test-kvarn: sparse windowed body and exact-tail parity OK\n");
+
+    const auto check_multi_window_sparse = [&](int n_kv_heads, int n_kv, int wchunk,
+                                               int empty_win, int tail_tokens, const char * label) {
+        const int n_q_heads = n_kv_heads * 8;
+        if (tail_tokens == 0) {
+            std::vector<float> dense_meta;
+            std::vector<float> sparse_meta;
+            const std::vector<float> mw_dense = test_native_flash_attention_output(
+                    gpu_backend, true, true, 256, 4, 4, 512, n_q_heads, n_kv_heads,
+                    n_kv, 3, false, &dense_meta, false, 0, true,
+                    GGML_TYPE_F16, 0, false, true, -1, true, false, false, 0,
+                    wchunk, false, 0, 1, false, true, false, empty_win, wchunk);
+            const std::vector<float> mw_sparse = test_native_flash_attention_output(
+                    gpu_backend, true, true, 256, 4, 4, 512, n_q_heads, n_kv_heads,
+                    n_kv, 3, false, &sparse_meta, false, 0, true,
+                    GGML_TYPE_F16, 0, false, true, -1, true, false, false, 0,
+                    wchunk, false, 0, 1, false, true, true, empty_win, wchunk);
+            require_close_f32_rmse(mw_sparse, mw_dense, 3e-4f, label);
+            const size_t masked_rows = size_t(8) * size_t(n_q_heads);
+            for (size_t row = 0; row < masked_rows; ++row) {
+                require(sparse_meta[2 * row + 1] == 0.0f && dense_meta[2 * row + 1] == 0.0f,
+                        "expected zero rowsum for fully masked multi-window row");
+                const size_t out_base = row * 256;
+                for (size_t d = 0; d < 256; ++d) {
+                    require(mw_sparse[out_base + d] == 0.0f && mw_dense[out_base + d] == 0.0f,
+                            "expected zero output for fully masked multi-window row");
+                }
+            }
+            const std::vector<float> sparse_live_meta(
+                    sparse_meta.begin() + ptrdiff_t(2 * masked_rows), sparse_meta.end());
+            const std::vector<float> dense_live_meta(
+                    dense_meta.begin() + ptrdiff_t(2 * masked_rows), dense_meta.end());
+            require_attention_meta_close(sparse_live_meta, dense_live_meta, label);
+        } else {
+            const std::vector<float> mw_dense = test_native_flash_attention_output(
+                    gpu_backend, true, true, 256, 4, 4, 512, n_q_heads, n_kv_heads,
+                    n_kv, 3, false, nullptr, false, tail_tokens, true,
+                    GGML_TYPE_F16, 0, false, true, -1, true, false, false, 0,
+                    wchunk, false, 0, 1, false, true, false, empty_win, wchunk);
+            const std::vector<float> mw_sparse = test_native_flash_attention_output(
+                    gpu_backend, true, true, 256, 4, 4, 512, n_q_heads, n_kv_heads,
+                    n_kv, 3, false, nullptr, false, tail_tokens, true,
+                    GGML_TYPE_F16, 0, false, true, -1, true, false, false, 0,
+                    wchunk, false, 0, 1, false, true, true, empty_win, wchunk);
+            require_close_f32_rmse(mw_sparse, mw_dense, 3e-4f, label);
+            require(std::equal(mw_dense.begin(), mw_dense.begin() + 8*n_q_heads*256, mw_sparse.begin()),
+                    "multi-window sparse KVarN prefill changed exact-tail-only rows");
+        }
+    };
+    for (int n_kv_heads : { 1, 2 }) {
+        check_multi_window_sparse(n_kv_heads, 12288, 4096, -1, 0,
+                "multi-window sparse KVarN prefill body+meta disagrees with dense");
+        check_multi_window_sparse(n_kv_heads, 12288, 4096, -1, 640,
+                "multi-window sparse KVarN prefill with exact tail disagrees with dense");
+        check_multi_window_sparse(n_kv_heads, 8704, 4096, -1, 640,
+                "multi-window sparse KVarN prefill with short dense remainder disagrees with dense");
+    }
+    check_multi_window_sparse(1, 12288, 4096, 0, 0,
+            "multi-window sparse KVarN prefill empty first window disagrees with dense");
+    check_multi_window_sparse(1, 12288, 4096, 1, 0,
+            "multi-window sparse KVarN prefill empty middle window disagrees with dense");
+    check_multi_window_sparse(1, 12288, 4096, 2, 0,
+            "multi-window sparse KVarN prefill empty last window disagrees with dense");
+    check_multi_window_sparse(1, 8192, 4096, -2, 640,
+            "multi-window sparse KVarN prefill fully masked body with live exact tail disagrees with dense");
+    std::printf("test-kvarn: multi-window sparse prefill parity OK\n");
 
     ggml_backend_free(gpu_backend);
 }

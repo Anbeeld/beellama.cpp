@@ -314,6 +314,61 @@ static __global__ void ggml_cuda_fattn_kvarn_window_single_finalize_kernel(
     }
 }
 
+template<int D>
+__launch_bounds__(D, 1)
+static __global__ void ggml_cuda_fattn_kvarn_window_norm_merge_kernel(
+        const float * __restrict__ chunk_out_ptr,
+        const float2 * __restrict__ chunk_meta_ptr,
+        float * __restrict__ acc_out_ptr,
+        float2 * __restrict__ acc_meta_ptr,
+        const bool init,
+        const int n_rows) {
+    const int row = blockIdx.x;
+    const int d = threadIdx.x;
+    if (row >= n_rows) {
+        return;
+    }
+
+    const float2 part_meta = chunk_meta_ptr[row];
+    const size_t off = (size_t) row * D + d;
+
+    if (init) {
+        const bool has_data = part_meta.y > 0.0f;
+        acc_out_ptr[off] = has_data ? chunk_out_ptr[off] : 0.0f;
+        if (d == 0) {
+            acc_meta_ptr[row] = has_data ? part_meta : make_float2(0.0f, 0.0f);
+        }
+        return;
+    }
+
+    if (part_meta.y <= 0.0f) {
+        return;
+    }
+
+    const float2 prev_meta = acc_meta_ptr[row];
+    __syncthreads();
+    if (prev_meta.y <= 0.0f) {
+        acc_out_ptr[off] = chunk_out_ptr[off];
+        if (d == 0) {
+            acc_meta_ptr[row] = part_meta;
+        }
+        return;
+    }
+
+    const float max_new = fmaxf(prev_meta.x, part_meta.x);
+    const float prev_diff = prev_meta.x - max_new;
+    const float part_diff = part_meta.x - max_new;
+    const float w_prev = (prev_diff >= SOFTMAX_FTZ_THRESHOLD ? expf(prev_diff) : 0.0f) * prev_meta.y;
+    const float w_part = (part_diff >= SOFTMAX_FTZ_THRESHOLD ? expf(part_diff) : 0.0f) * part_meta.y;
+    const float denom = w_prev + w_part;
+    acc_out_ptr[off] = denom > 0.0f
+        ? (w_prev * acc_out_ptr[off] + w_part * chunk_out_ptr[off]) / denom
+        : 0.0f;
+    if (d == 0) {
+        acc_meta_ptr[row] = denom > 0.0f ? make_float2(max_new, denom) : make_float2(0.0f, 0.0f);
+    }
+}
+
 template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap>
 static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
         ggml_backend_cuda_context & ctx,
@@ -538,6 +593,122 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
             partial.get(), (float *) dst->data, dst_meta, ne01, Q->ne[2], plan.n_kv_heads, gqa_ratio, ntiles_dst);
         CUDA_CHECK(cudaGetLastError());
         return true;
+    }
+
+    bool multi_window_sparse_eligible = false;
+    if constexpr (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8 && !use_logit_softcap) {
+        if (Q->ne[1] >= 512 && ampere_mma_available(cc) && gqa_ratio == ncols2 &&
+                ggml_is_contiguous(dst) && dst->nb[0] == sizeof(float) &&
+                (dst->src[8] == nullptr || ggml_is_contiguous(dst->src[8])) &&
+                Q->nb[0] == sizeof(float) &&
+                mask && mask->type == GGML_TYPE_F16 && mask->nb[0] == sizeof(half) &&
+                mask->ne[0] == plan.n_kv && mask->ne[1] >= Q->ne[1] &&
+                mask->ne[2] == 1 && mask->ne[3] == Q->ne[3] &&
+                plan.n_kv % FATTN_KQ_STRIDE == 0 && window_chunk % FATTN_KQ_STRIDE == 0 &&
+                !dst->src[4] && !dst->src[5] && !dst->src[6] && !dst->src[7] &&
+                ggml_get_op_params_i32(dst, 4) > 0) {
+            bool aligned = true;
+            for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                aligned &= Q->nb[d] % 16 == 0 && mask->nb[d] % 16 == 0;
+            }
+            multi_window_sparse_eligible = aligned;
+        }
+    }
+
+    if (multi_window_sparse_eligible) {
+        if constexpr (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8 && !use_logit_softcap) {
+            ggml_cuda_pool_alloc<float> chunk_out(pool, (size_t) n_rows * DV);
+            ggml_cuda_pool_alloc<float2> chunk_meta(pool, n_rows);
+            ggml_cuda_pool_alloc<float2> acc_meta_alloc(pool);
+            float2 * const acc_meta_ptr = dst_meta != nullptr ? dst_meta : (acc_meta_alloc.alloc(n_rows), acc_meta_alloc.get());
+
+            bool init = true;
+            for (int chunk_begin = 0; chunk_begin < plan.n_kv; chunk_begin += window_chunk) {
+                const int chunk_len = std::min(window_chunk, plan.n_kv - chunk_begin);
+                const dim3 dequant_grid((uint32_t) chunk_len, (uint32_t) plan.n_kv_heads, (uint32_t) plan.n_stream);
+                ggml_cuda_kernel_launch_params dequant_params(dequant_grid, dequant_block, 0, stream);
+                ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
+                    k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(), chunk_begin, chunk_len, plan.n_kv_heads);
+
+                CUDA_CHECK(cudaMemsetAsync(chunk_meta.get(), 0, (size_t) n_rows * sizeof(float2), stream));
+
+                ggml_tensor k_win = *dst->src[1];
+                ggml_tensor v_win = *dst->src[2];
+                k_win.type = GGML_TYPE_F16;
+                k_win.data = k_f16.get();
+                k_win.view_src = nullptr;
+                k_win.view_offs = 0;
+                k_win.ne[0] = DKQ;
+                k_win.ne[1] = chunk_len;
+                k_win.ne[2] = plan.n_kv_heads;
+                k_win.ne[3] = plan.n_stream;
+                k_win.nb[0] = sizeof(half);
+                k_win.nb[1] = DKQ * (int64_t) sizeof(half);
+                k_win.nb[2] = chunk_len * DKQ * (int64_t) sizeof(half);
+                k_win.nb[3] = (int64_t) plan.n_kv_heads * chunk_len * DKQ * (int64_t) sizeof(half);
+
+                v_win.type = GGML_TYPE_F16;
+                v_win.data = v_f16.get();
+                v_win.view_src = nullptr;
+                v_win.view_offs = 0;
+                v_win.ne[0] = DV;
+                v_win.ne[1] = chunk_len;
+                v_win.ne[2] = plan.n_kv_heads;
+                v_win.ne[3] = plan.n_stream;
+                v_win.nb[0] = sizeof(half);
+                v_win.nb[1] = DV * (int64_t) sizeof(half);
+                v_win.nb[2] = chunk_len * DV * (int64_t) sizeof(half);
+                v_win.nb[3] = (int64_t) plan.n_kv_heads * chunk_len * DV * (int64_t) sizeof(half);
+
+                ggml_tensor mask_win = *mask;
+                mask_win.data = (char *) mask->data + (size_t) chunk_begin * mask->nb[0];
+                mask_win.ne[0] = chunk_len;
+                mask_win.view_src = nullptr;
+                mask_win.view_offs = 0;
+
+                ggml_tensor chunk_meta_tensor = *Q;
+                chunk_meta_tensor.type = GGML_TYPE_F32;
+                chunk_meta_tensor.ne[0] = 2;
+                chunk_meta_tensor.ne[1] = Q->ne[2];
+                chunk_meta_tensor.ne[2] = Q->ne[1];
+                chunk_meta_tensor.ne[3] = Q->ne[3];
+                chunk_meta_tensor.nb[0] = sizeof(float);
+                chunk_meta_tensor.nb[1] = 2 * sizeof(float);
+                chunk_meta_tensor.nb[2] = (size_t) Q->ne[2] * 2 * sizeof(float);
+                chunk_meta_tensor.nb[3] = (size_t) Q->ne[1] * Q->ne[2] * 2 * sizeof(float);
+                chunk_meta_tensor.data = chunk_meta.get();
+                chunk_meta_tensor.view_src = nullptr;
+                chunk_meta_tensor.view_offs = 0;
+
+                ggml_tensor body = *dst;
+                body.data = chunk_out.get();
+                body.nb[0] = sizeof(float);
+                body.nb[1] = (size_t) DV * sizeof(float);
+                body.nb[2] = (size_t) Q->ne[2] * DV * sizeof(float);
+                body.nb[3] = (size_t) Q->ne[1] * Q->ne[2] * DV * sizeof(float);
+                body.src[1] = &k_win;
+                body.src[2] = &v_win;
+                body.src[3] = &mask_win;
+                body.src[4] = nullptr;
+                body.src[5] = nullptr;
+                body.src[6] = nullptr;
+                body.src[7] = nullptr;
+                body.src[8] = &chunk_meta_tensor;
+                body.view_src = nullptr;
+                body.view_offs = 0;
+
+                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_F16, GGML_TYPE_F16>(
+                    ctx, &body);
+
+                const dim3 norm_merge_grid((uint32_t) n_rows, 1, 1);
+                ggml_cuda_kernel_launch_params norm_merge_params(norm_merge_grid, merge_block, 0, stream);
+                ggml_cuda_kernel_launch(ggml_cuda_fattn_kvarn_window_norm_merge_kernel<DV>, norm_merge_params,
+                    chunk_out.get(), chunk_meta.get(), (float *) dst->data, acc_meta_ptr, init, n_rows);
+                init = false;
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
     }
 
     ggml_cuda_pool_alloc<float2> partial(pool, partial_fixup_f2);
