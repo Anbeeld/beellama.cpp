@@ -294,17 +294,16 @@ void ggml_cuda_mul_mat_q(
             ncols_opt = ncols_max;
 
             // Keep Bee's RDNA3 expert-width tuning in the selector that sizes scratch padding.
-            if (GGML_CUDA_CC_IS_RDNA3(cc)) {
+            if (!GGML_CUDA_CC_IS_AMD(cc)) {
+                ncols_opt = ncols_per_expert;
+            } else if (GGML_CUDA_CC_IS_RDNA3(cc)) {
                 ncols_opt = std::min(2*ncols_per_expert, ncols_max);
             } else if (GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
                 // Upstream RDNA4 families size tiles against the average tokens per expert.
                 ncols_opt = ncols_per_expert;
             } else if (J_max > 0) {
                 const ggml_cuda_mmq_config config_max = ggml_cuda_mmq_get_config(src0->type, J_max, fallback, cc, prec_src1);
-                // On Ampere, narrow tiles reduce wasted work for lightly loaded Q4_K and IQ4_XS experts.
-                const bool use_typical_ampere_moe_ncols = ampere_mma_available(cc) && cc < GGML_CUDA_CC_ADA_LOVELACE &&
-                    (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_IQ4_XS) && ncols_per_expert <= 16;
-                if ((config_max.use_typical_moe_ncols || use_typical_ampere_moe_ncols) && ncols_per_expert >= 1 &&
+                if (config_max.use_typical_moe_ncols && ncols_per_expert >= 1 &&
                     ncols_per_expert < J_max && ncols_per_expert < ncols_max) {
                     ncols_opt = ncols_per_expert;
                 }
