@@ -326,7 +326,7 @@ def main() -> None:
     context_decode = context_source.split("llama_context::decode(const llama_batch_ext & batch_inp,", 1)[1].split(
         "llama_context::build_graph", 1
     )[0]
-    if "if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {\n            synchronize();" not in context_decode:
+    if "    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {\n        synchronize();\n    }" not in context_decode:
         raise AssertionError("MTP decode exposes asynchronous draft KV updates")
 
     constructor = cache_source.split("llama_kv_cache::llama_kv_cache(", 1)[1].split(
