@@ -13765,6 +13765,92 @@ static void ggml_compute_forward_internal_qsa_tail_mask(
     }
 }
 
+static void ggml_compute_forward_internal_qsa_body_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src_tail       = dst->src[0];
+    const ggml_tensor * top_k          = dst->src[1];
+    const ggml_tensor * score          = dst->src[2];
+    const ggml_tensor * blocks         = dst->src[3];
+    const ggml_tensor * extra          = dst->src[4];
+    const ggml_tensor * bias_read_idxs = dst->src[5];
+
+    GGML_ASSERT(src_tail && top_k && score && blocks && extra && bias_read_idxs);
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src_tail->type == dst->type && dst->ne[2] == 1 && dst->ne[3] == 1);
+
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    const int64_t n_tail   = src_tail->ne[0];
+    const int64_t ne1      = src_tail->ne[1];
+    GGML_ASSERT(n_tokens == ne1 * src_tail->ne[3]);
+
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t n_pick  = blocks->ne[1];
+    const int64_t n_blk   = blocks->ne[0];
+    const int64_t n_extra = extra->ne[0];
+
+    for (int64_t ir = params->ith; ir < n_tokens; ir += params->nth) {
+        const int64_t i1 = ir % ne1;
+        const int64_t i3 = ir / ne1;
+        const char * src_row   = (const char *) src_tail->data + i1 * src_tail->nb[1] + i3 * src_tail->nb[3];
+        char       * dst_row   = (char *) dst->data + ir * dst->nb[1];
+        const char * top_k_row = (const char *) top_k->data + ir * top_k->nb[1];
+        const char * extra_row = (const char *) extra->data + ir * extra->nb[1];
+        const char * bias_row  = (const char *) bias_read_idxs->data + ir * bias_read_idxs->nb[1];
+        const int64_t row_off  = ir * n_kv;
+
+        auto fill_and_scatter = [&](auto zero, auto ninf, auto to_float) {
+            using elem_t = decltype(zero);
+            const auto * src_t = (const elem_t *) src_row;
+            auto       * dst_t = (elem_t *) dst_row;
+            std::fill_n(dst_t, n_kv, ninf);
+
+            for (int64_t j = 0; j < n_top; ++j) {
+                const int32_t p = *(const int32_t *) (top_k_row + j * top_k->nb[0]);
+                if (p < 0 || p >= n_pick) {
+                    continue;
+                }
+                const float s = *(const float *) ((const char *) score->data + p * score->nb[0] + ir * score->nb[1]);
+                if (!(s > -INFINITY)) {
+                    continue;
+                }
+                for (int64_t k = 0; k < n_blk; ++k) {
+                    const int32_t c = *(const int32_t *) ((const char *) blocks->data + k * blocks->nb[0] + p * blocks->nb[1]);
+                    if (c >= 0 && c < n_kv) {
+                        dst_t[c] = zero;
+                    }
+                }
+            }
+
+            for (int64_t j = 0; j < n_extra; ++j) {
+                const int32_t c = *(const int32_t *) (extra_row + j * extra->nb[0]);
+                if (c >= 0 && c < n_kv) {
+                    dst_t[c] = zero;
+                }
+            }
+
+            for (int64_t t = 0; t < n_tail; ++t) {
+                if (!std::isfinite(to_float(src_t[t]))) {
+                    continue;
+                }
+                const int32_t raw_idx = *(const int32_t *) (bias_row + t * bias_read_idxs->nb[0]);
+                const int64_t cell = int64_t(raw_idx) - row_off;
+                if (cell >= 0 && cell < n_kv) {
+                    dst_t[cell] = ninf;
+                }
+            }
+        };
+
+        if (dst->type == GGML_TYPE_F16) {
+            fill_and_scatter(GGML_CPU_FP32_TO_FP16(0.0f), GGML_CPU_FP32_TO_FP16(-INFINITY),
+                    [](ggml_fp16_t x) { return GGML_CPU_FP16_TO_FP32(x); });
+        } else {
+            fill_and_scatter(0.0f, -INFINITY, [](float x) { return x; });
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -13773,6 +13859,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",         ggml_compute_forward_internal_saxpy         },
     { "ggml_internal_qsa_tail_mask", ggml_compute_forward_internal_qsa_tail_mask },
+    { "ggml_internal_qsa_body_mask", ggml_compute_forward_internal_qsa_body_mask },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

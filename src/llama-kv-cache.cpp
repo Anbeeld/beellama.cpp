@@ -7743,7 +7743,11 @@ template <typename T>
 static void set_input_kq_mask_tail_impl(
         const llama_kv_tail_store & tail,
         const std::vector<std::vector<uint64_t>> & generations,
+        const std::vector<llama_kv_cells> & v_cells,
         const std::vector<uint32_t> & seq_to_stream,
+        const llama_hparams & hparams,
+        uint32_t n_swa,
+        llama_swa_type swa_type,
         T * body_data,
         T * exact_data,
         int32_t * read_data,
@@ -7754,6 +7758,7 @@ static void set_input_kq_mask_tail_impl(
         uint32_t attention_stride,
         bool causal_attn,
         const std::vector<int32_t> * physical_to_read) {
+    const T keep = llama_cast<T>(0.0f);
     const T drop = llama_cast<T>(-INFINITY);
     std::fill(exact_data, exact_data + uint64_t(attention_stride)*ubatch->n_tokens, drop);
     if (read_data) {
@@ -7770,6 +7775,7 @@ static void set_input_kq_mask_tail_impl(
         llama_kv_tail_mask_entry mask;
         int32_t slot;
         int32_t body_row;
+        uint32_t physical_cell;
     };
     struct copy_run {
         uint32_t exact;
@@ -7782,6 +7788,26 @@ static void set_input_kq_mask_tail_impl(
         std::vector<llama_kv_tail_mask_entry> mask_entries;
     };
 
+    bool effective_causal = causal_attn;
+    if (!effective_causal && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+        effective_causal = swa_type == LLAMA_SWA_TYPE_NONE;
+    }
+    if (!effective_causal && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
+        effective_causal = swa_type != LLAMA_SWA_TYPE_NONE;
+    }
+    const bool is_2d = ubatch->is_pos_2d();
+    const bool swa   = swa_type != LLAMA_SWA_TYPE_NONE;
+    const bool alibi = hparams.use_alibi;
+
+    llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+    if (body_data == nullptr && !effective_causal && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL) {
+        std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+        }
+    }
+
     // Physical cache allocation and tail insertion are both position ordered
     // in the steady state.  Collapse their matching spans into memcpy/fill
     // runs once per active sequence instead of repeating candidate metadata,
@@ -7789,9 +7815,11 @@ static void set_input_kq_mask_tail_impl(
     std::unordered_map<llama_seq_id, sequence_plan> plans_by_seq;
     std::unordered_map<llama_seq_id, uint32_t> query_count_by_seq;
     std::vector<uint8_t> finite;
+    std::vector<T> cand_vals;
     std::vector<uint32_t> selected;
     std::vector<copy_run> selected_runs;
     finite.reserve(attention_stride);
+    cand_vals.reserve(attention_stride);
     selected.reserve(tail.retention());
     selected_runs.reserve(tail.retention());
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
@@ -7828,39 +7856,83 @@ static void set_input_kq_mask_tail_impl(
                 const llama_kv_tail_mask_entry mask_entry {
                     uint32_t(j - first), uint32_t(read_cell), candidate.position,
                 };
-                plan.entries.push_back({ mask_entry, candidate.slot, int32_t(body_row) });
+                plan.entries.push_back({ mask_entry, candidate.slot, int32_t(body_row), identity.cell });
                 plan.mask_entries.push_back(mask_entry);
             }
         }
         const auto & plan = plan_it->second;
-        T * body_row = body_data + uint64_t(i)*n_kv;
+        T * body_row = body_data != nullptr ? body_data + uint64_t(i)*n_kv : nullptr;
         T * exact_row = exact_data + uint64_t(i)*attention_stride;
 
         finite.assign(plan.entries.size(), 0);
-        for (size_t j = 0; j < plan.entries.size(); ++j) {
-            finite[j] = kv_tail_mask_finite(body_row[plan.entries[j].mask.cell]);
+        if (body_row != nullptr) {
+            for (size_t j = 0; j < plan.entries.size(); ++j) {
+                finite[j] = kv_tail_mask_finite(body_row[plan.entries[j].mask.cell]);
+            }
+        } else {
+            cand_vals.resize(plan.entries.size());
+            const auto & cells = v_cells.at(stream);
+            const llama_pos p1 = ubatch->pos[i];
+            const llama_pos p1_x = is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0;
+            const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
+            for (size_t j = 0; j < plan.entries.size(); ++j) {
+                const uint32_t pcell = plan.entries[j].physical_cell;
+                T val = drop;
+                if (!cells.is_empty(pcell) && cells.seq_has(pcell, seq_id)) {
+                    const llama_pos p0 = cells.pos_get(pcell);
+                    bool keep_cell = true;
+                    if (effective_causal) {
+                        if (p0 > p1) {
+                            keep_cell = false;
+                        } else if (is_2d && p0 == p1 && cells.ext_get(pcell).is_2d_gt(p1_x, p1_y)) {
+                            keep_cell = false;
+                        }
+                    }
+                    if (keep_cell && swa) {
+                        const bool in_span = !effective_causal &&
+                                hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL &&
+                                p0 >= seq_pos_min[seq_id];
+                        if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                            keep_cell = false;
+                        }
+                    }
+                    if (keep_cell) {
+                        val = alibi ? llama_cast<T>(static_cast<float>(-std::abs(p0 - p1))) : keep;
+                        finite[j] = 1;
+                    }
+                }
+                cand_vals[j] = val;
+            }
         }
         llama_kv_tail_select_masked_entries(
                 plan.mask_entries, finite, ubatch->pos[i], tail.retention(), causal_attn, selected);
         GGML_ASSERT(selected.size() <= tail.retention());
 
-        selected_runs.clear();
-        for (uint32_t index : selected) {
-            const auto & entry = plan.entries[index].mask;
-            if (!selected_runs.empty()) {
-                auto & run = selected_runs.back();
-                if (run.exact + run.length == entry.exact && run.stream == stream &&
-                        run.cell + run.length == entry.cell) {
-                    ++run.length;
-                    continue;
+        if (body_row != nullptr) {
+            selected_runs.clear();
+            for (uint32_t index : selected) {
+                const auto & entry = plan.entries[index].mask;
+                if (!selected_runs.empty()) {
+                    auto & run = selected_runs.back();
+                    if (run.exact + run.length == entry.exact && run.stream == stream &&
+                            run.cell + run.length == entry.cell) {
+                        ++run.length;
+                        continue;
+                    }
                 }
+                selected_runs.push_back({ entry.exact, stream, entry.cell, 1 });
             }
-            selected_runs.push_back({ entry.exact, stream, entry.cell, 1 });
-        }
-        for (const auto & run : selected_runs) {
-            GGML_ASSERT(run.exact + run.length <= attention_stride && run.cell + run.length <= n_kv);
-            std::memcpy(exact_row + run.exact, body_row + run.cell, size_t(run.length)*sizeof(T));
-            std::fill_n(body_row + run.cell, run.length, drop);
+            for (const auto & run : selected_runs) {
+                GGML_ASSERT(run.exact + run.length <= attention_stride && run.cell + run.length <= n_kv);
+                std::memcpy(exact_row + run.exact, body_row + run.cell, size_t(run.length)*sizeof(T));
+                std::fill_n(body_row + run.cell, run.length, drop);
+            }
+        } else {
+            for (uint32_t index : selected) {
+                const auto & entry = plan.entries[index].mask;
+                GGML_ASSERT(entry.exact < attention_stride);
+                exact_row[entry.exact] = cand_vals[index];
+            }
         }
         if (read_data || body_read_data || bias_read_data) {
             for (uint32_t index : selected) {
@@ -7906,8 +7978,8 @@ void llama_kv_cache::set_input_kq_mask_tail_mapped(
         return;
     }
     scoped_kv_tail_planner_timer timer(tail_planner_timing_enabled, tail_planner_timing_ns);
-    GGML_ASSERT(body && body->buffer);
-    GGML_ASSERT(ggml_backend_buffer_is_host(body->buffer));
+    GGML_ASSERT(body);
+    GGML_ASSERT(!body->buffer || ggml_backend_buffer_is_host(body->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(exact->buffer));
     GGML_ASSERT(!read_idxs || !read_idxs->buffer || ggml_backend_buffer_is_host(read_idxs->buffer));
     GGML_ASSERT(!body_read_idxs || !body_read_idxs->buffer || ggml_backend_buffer_is_host(body_read_idxs->buffer));
@@ -7943,8 +8015,8 @@ void llama_kv_cache::set_input_kq_mask_tail_mapped(
         }
     }
     if (body->type == GGML_TYPE_F16) {
-        set_input_kq_mask_tail_impl(*tail, tail_generations, seq_to_stream,
-                static_cast<ggml_fp16_t *>(body->data), static_cast<ggml_fp16_t *>(exact->data),
+        set_input_kq_mask_tail_impl(*tail, tail_generations, v_cells, seq_to_stream, hparams, n_swa, swa_type,
+                body->buffer ? static_cast<ggml_fp16_t *>(body->data) : nullptr, static_cast<ggml_fp16_t *>(exact->data),
                 read_idxs && read_idxs->buffer ? static_cast<int32_t *>(read_idxs->data) : nullptr,
                 body_read_idxs && body_read_idxs->buffer ? static_cast<int32_t *>(body_read_idxs->data) : nullptr,
                 bias_read_idxs && bias_read_idxs->buffer ? static_cast<int32_t *>(bias_read_idxs->data) : nullptr,
@@ -7952,8 +8024,8 @@ void llama_kv_cache::set_input_kq_mask_tail_mapped(
                 physical_to_read.empty() ? nullptr : &physical_to_read);
     } else {
         GGML_ASSERT(body->type == GGML_TYPE_F32);
-        set_input_kq_mask_tail_impl(*tail, tail_generations, seq_to_stream,
-                static_cast<float *>(body->data), static_cast<float *>(exact->data),
+        set_input_kq_mask_tail_impl(*tail, tail_generations, v_cells, seq_to_stream, hparams, n_swa, swa_type,
+                body->buffer ? static_cast<float *>(body->data) : nullptr, static_cast<float *>(exact->data),
                 read_idxs && read_idxs->buffer ? static_cast<int32_t *>(read_idxs->data) : nullptr,
                 body_read_idxs && body_read_idxs->buffer ? static_cast<int32_t *>(body_read_idxs->data) : nullptr,
                 bias_read_idxs && bias_read_idxs->buffer ? static_cast<int32_t *>(bias_read_idxs->data) : nullptr,
@@ -8100,8 +8172,9 @@ void llama_kv_cache::set_input_tail_body_plan(
         return other->set_input_tail_body_plan(query_order, run_desc, body_mask, ubatch, causal_attn);
     }
     const uint32_t attention_stride = get_tail_attention_stride(uint32_t(query_order ? query_order->ne[0] : 0));
+    const bool pack_body = run_desc && run_desc->ne[0] > int64_t(6 + attention_stride);
     if (!query_order || !run_desc || !body_mask || run_desc->ne[0] < int64_t(6 + attention_stride) ||
-            !query_order->buffer || !run_desc->buffer || !body_mask->buffer) {
+            !query_order->buffer || !run_desc->buffer || (pack_body && !body_mask->buffer)) {
         return;
     }
     GGML_ASSERT(tail && (run_desc->ne[0] == int64_t(6 + attention_stride) ||
@@ -8109,12 +8182,12 @@ void llama_kv_cache::set_input_tail_body_plan(
     GGML_ASSERT(query_order->type == GGML_TYPE_I32 && run_desc->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_backend_buffer_is_host(query_order->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(run_desc->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(body_mask->buffer));
+    GGML_ASSERT(!body_mask->buffer || ggml_backend_buffer_is_host(body_mask->buffer));
     GGML_ASSERT(query_order->ne[1] == run_desc->ne[1]);
     if (body_mask->type == GGML_TYPE_F16) {
         set_input_tail_body_plan_impl(*tail, v_cells, seq_to_stream,
                 static_cast<const int32_t *>(query_order->data), static_cast<int32_t *>(run_desc->data),
-                static_cast<const ggml_fp16_t *>(body_mask->data), ubatch,
+                body_mask->buffer ? static_cast<const ggml_fp16_t *>(body_mask->data) : nullptr, ubatch,
                 query_order->ne[0], query_order->ne[1], run_desc->ne[0],
                 body_mask->ne[0], body_mask->ne[1], body_mask->ne[3],
                 attention_stride, tail_arena_stride, n_swa, swa_type, causal_attn);
@@ -8122,7 +8195,7 @@ void llama_kv_cache::set_input_tail_body_plan(
         GGML_ASSERT(body_mask->type == GGML_TYPE_F32);
         set_input_tail_body_plan_impl(*tail, v_cells, seq_to_stream,
                 static_cast<const int32_t *>(query_order->data), static_cast<int32_t *>(run_desc->data),
-                static_cast<const float *>(body_mask->data), ubatch,
+                body_mask->buffer ? static_cast<const float *>(body_mask->data) : nullptr, ubatch,
                 query_order->ne[0], query_order->ne[1], run_desc->ne[0],
                 body_mask->ne[0], body_mask->ne[1], body_mask->ne[3],
                 attention_stride, tail_arena_stride, n_swa, swa_type, causal_attn);

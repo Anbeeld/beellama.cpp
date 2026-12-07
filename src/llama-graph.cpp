@@ -989,9 +989,14 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
-    // (e.g. DFlash's KV-injection pass)
+    // (e.g. DFlash's KV-injection pass) or when sparse QSA masks replace the full body mask
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
+    if (self_attn_mask.raw &&
+            (self_attn_mask.raw->buffer != nullptr ||
+             (self_kq_mask_tail && self_kq_mask_tail->buffer) ||
+             (self_tail_run_desc && self_tail_run_desc->buffer))) {
         mctx->set_input_kq_mask_tail(self_attn_mask.raw, self_kq_mask_tail,
                 self_tail_read_idxs, self_tail_body_read_idxs, self_tail_bias_read_idxs,
                 ubatch, cparams.causal_attn);

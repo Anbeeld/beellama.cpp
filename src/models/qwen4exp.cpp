@@ -1014,6 +1014,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                         const int32_t n_kv_i32 = (int32_t) inp_kpool->n_kv;
                         std::memcpy(&tail_cand->op_params[GGML_INTERNAL_OP_PARAMS], &n_kv_i32, sizeof(n_kv_i32));
                         if (ggml_backend_dev_supports_op(model.dev_layer(il), tail_cand)) {
+                            const auto * kvarn_ctx = dynamic_cast<const llama_kv_cache_kvarn_context *>(inp_attn->mctx);
+                            if (cparams.causal_attn && hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
+                                    !hparams.use_alibi && kq_mask_body->ne[3] == 1 &&
+                                    (kvarn_ctx == nullptr || !kvarn_ctx->uses_compact_read_indices())) {
+                                ggml_tensor * body_cand = ggml_custom_4d(
+                                    ctx0, type_mask, inp_kpool->n_kv, n_tokens, 1, 1,
+                                    tail_args, 6, nullptr, 0, (void *) "ggml_internal_qsa_body_mask");
+                                if (ggml_backend_dev_supports_op(model.dev_layer(il), body_cand)) {
+                                    *kq_mask_tail_out = tail_cand;
+                                    *body_mask_merged_out = true;
+                                    cb(tail_cand, "kq_mask_tail_qsa", il);
+                                    cb(body_cand, "indexer_sel", il);
+                                    return body_cand;
+                                }
+                            }
                             body_src = kq_mask_body->ne[3] == 1 ? kq_mask_body :
                                 ggml_reshape_2d(ctx0, kq_mask_body, kq_mask_body->ne[0], kq_mask_body->ne[1] * kq_mask_body->ne[3]);
                             *kq_mask_tail_out = tail_cand;
