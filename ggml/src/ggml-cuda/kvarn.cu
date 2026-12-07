@@ -12,20 +12,18 @@
 static constexpr int KVAR_N_DIM = 128;
 // Dynamic stage/tail depth is carried explicitly in op_params[7]/[8].
 static constexpr int KVAR_N_TILE_VALUES = KVAR_N_DIM * KVAR_N_DIM;
+// Pad rows by 8 halfs (4 32-bit banks) so both column and half2 row scans are bank-conflict free
+// and tile storage (128 * 136 * 2 = 34,816 B) keeps 16-byte alignment for trailing float arrays.
+static constexpr int KVAR_N_TILE_STRIDE = KVAR_N_DIM + 8;
+static constexpr int KVAR_N_TILE_STORAGE = KVAR_N_DIM * KVAR_N_TILE_STRIDE;
 static constexpr int KVAR_N_REDUCE_FLOATS = 4 * 4;
-#if defined(GGML_USE_HIP)
-// RDNA3 LDS is 64 KiB, so a float tile (69,704 B) can never take the headwide
-// route. The tile only ever holds verbatim half source values, so storing it
-// as half (36,936 B) is bit-identical and unlocks headwide on gfx1100.
+// Store shared tile verbatim as half on both CUDA and HIP (~39 KiB total shared, allowing 2 CTAs/SM on SM86).
 using kvarn_tile_elem_t = half;
-#else
-using kvarn_tile_elem_t = float;
-#endif
 static __device__ __forceinline__ float kvarn_tile_get(half v) { return __half2float(v); }
 static __device__ __forceinline__ float kvarn_tile_get(float v) { return v; }
-static constexpr int KVAR_N_SHARED_SCRATCH_FLOATS = 8 * KVAR_N_DIM + 2 + KVAR_N_REDUCE_FLOATS;
+static constexpr int KVAR_N_SHARED_SCRATCH_FLOATS = 10 * KVAR_N_DIM + 2 + KVAR_N_REDUCE_FLOATS;
 static constexpr int KVAR_N_SHARED_BYTES =
-    KVAR_N_TILE_VALUES * (int) sizeof(kvarn_tile_elem_t) + KVAR_N_SHARED_SCRATCH_FLOATS * (int) sizeof(float);
+    KVAR_N_TILE_STORAGE * (int) sizeof(kvarn_tile_elem_t) + KVAR_N_SHARED_SCRATCH_FLOATS * (int) sizeof(float);
 static constexpr int KVAR_N_LOWSHMEM_FLOATS = 6 * KVAR_N_DIM + 2 + KVAR_N_REDUCE_FLOATS;
 static constexpr int KVAR_N_LOWSHMEM_BYTES = KVAR_N_LOWSHMEM_FLOATS * sizeof(float);
 static constexpr int KVAR_N_STAGE_CHUNK = 4;
@@ -555,36 +553,54 @@ static __device__ void kvarn_wht_cross_slices(float values[4], int head_slices) 
 
 static __device__ float kvarn_std_col(
         const kvarn_tile_elem_t * tile,
-        const float * s_col,
-        const float * s_row,
+        const float * inv_s_col,
+        const float * inv_s_row,
         int col) {
-    float sum = 0.0f;
-    float sum_sq = 0.0f;
-    const float sc = s_col[col];
-    for (int row = 0; row < KVAR_N_DIM; ++row) {
-        const float value = kvarn_tile_get(tile[row * KVAR_N_DIM + col]) / (sc * s_row[row]);
-        sum += value;
-        sum_sq += value * value;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    const float inv_sc = inv_s_col[col];
+    for (int row = 0; row < KVAR_N_DIM; row += 4) {
+        const float v0 = __half2float(tile[(row + 0) * KVAR_N_TILE_STRIDE + col]) * inv_s_row[row + 0];
+        const float v1 = __half2float(tile[(row + 1) * KVAR_N_TILE_STRIDE + col]) * inv_s_row[row + 1];
+        const float v2 = __half2float(tile[(row + 2) * KVAR_N_TILE_STRIDE + col]) * inv_s_row[row + 2];
+        const float v3 = __half2float(tile[(row + 3) * KVAR_N_TILE_STRIDE + col]) * inv_s_row[row + 3];
+        s0 += v0; s1 += v1; s2 += v2; s3 += v3;
+        q0 += v0 * v0; q1 += v1 * v1; q2 += v2 * v2; q3 += v3 * v3;
     }
-    const float mean = sum / KVAR_N_DIM;
-    return sqrtf(fmaxf((sum_sq - KVAR_N_DIM * mean * mean) / (KVAR_N_DIM - 1), 0.0f));
+    const float sum = (s0 + s2) + (s1 + s3);
+    const float sum_sq = (q0 + q2) + (q1 + q3);
+    const float mean = sum * (1.0f / KVAR_N_DIM);
+    return sqrtf(fmaxf((sum_sq - KVAR_N_DIM * mean * mean) / (KVAR_N_DIM - 1), 0.0f)) * inv_sc;
 }
 
 static __device__ float kvarn_std_row(
         const kvarn_tile_elem_t * tile,
-        const float * s_col,
-        const float * s_row,
+        const float * inv_s_col,
+        const float * inv_s_row,
         int row) {
-    float sum = 0.0f;
-    float sum_sq = 0.0f;
-    const float sr = s_row[row];
-    for (int col = 0; col < KVAR_N_DIM; ++col) {
-        const float value = kvarn_tile_get(tile[row * KVAR_N_DIM + col]) / (s_col[col] * sr);
-        sum += value;
-        sum_sq += value * value;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    const float inv_sr = inv_s_row[row];
+    const half2 * row_h2 = (const half2 *) (tile + row * KVAR_N_TILE_STRIDE);
+    const float2 * inv_sc_f2 = (const float2 *) inv_s_col;
+    for (int c2 = 0; c2 < KVAR_N_DIM / 2; c2 += 4) {
+        const float2 x0 = __half22float2(row_h2[c2 + 0]); const float2 i0 = inv_sc_f2[c2 + 0];
+        const float a0 = x0.x * i0.x, b0 = x0.y * i0.y;
+        s0 += a0 + b0; q0 += a0 * a0 + b0 * b0;
+        const float2 x1 = __half22float2(row_h2[c2 + 1]); const float2 i1 = inv_sc_f2[c2 + 1];
+        const float a1 = x1.x * i1.x, b1 = x1.y * i1.y;
+        s1 += a1 + b1; q1 += a1 * a1 + b1 * b1;
+        const float2 x2 = __half22float2(row_h2[c2 + 2]); const float2 i2 = inv_sc_f2[c2 + 2];
+        const float a2 = x2.x * i2.x, b2 = x2.y * i2.y;
+        s2 += a2 + b2; q2 += a2 * a2 + b2 * b2;
+        const float2 x3 = __half22float2(row_h2[c2 + 3]); const float2 i3 = inv_sc_f2[c2 + 3];
+        const float a3 = x3.x * i3.x, b3 = x3.y * i3.y;
+        s3 += a3 + b3; q3 += a3 * a3 + b3 * b3;
     }
-    const float mean = sum / KVAR_N_DIM;
-    return sqrtf(fmaxf((sum_sq - KVAR_N_DIM * mean * mean) / (KVAR_N_DIM - 1), 0.0f));
+    const float sum = (s0 + s2) + (s1 + s3);
+    const float sum_sq = (q0 + q2) + (q1 + q3);
+    const float mean = sum * (1.0f / KVAR_N_DIM);
+    return sqrtf(fmaxf((sum_sq - KVAR_N_DIM * mean * mean) / (KVAR_N_DIM - 1), 0.0f)) * inv_sr;
 }
 
 static __device__ __forceinline__ float kvarn_warp_min(float value) {
@@ -674,7 +690,7 @@ static __device__ void kvarn_quantize_tile(
         int iterations,
         float * shared) {
     kvarn_tile_elem_t * tile = (kvarn_tile_elem_t *) shared;
-    float * log_s_col = (float *) (tile + KVAR_N_TILE_VALUES);
+    float * log_s_col = (float *) (tile + KVAR_N_TILE_STORAGE);
     float * log_s_row = log_s_col + KVAR_N_DIM;
     float * s_col = log_s_row + KVAR_N_DIM;
     float * s_row = s_col + KVAR_N_DIM;
@@ -682,7 +698,9 @@ static __device__ void kvarn_quantize_tile(
     float * best_row = best_col + KVAR_N_DIM;
     float * col_std = best_row + KVAR_N_DIM;
     float * row_std = col_std + KVAR_N_DIM;
-    float * best_imbalance = row_std + KVAR_N_DIM;
+    float * inv_s_col = row_std + KVAR_N_DIM;
+    float * inv_s_row = inv_s_col + KVAR_N_DIM;
+    float * best_imbalance = inv_s_row + KVAR_N_DIM;
     float * better = best_imbalance + 1;
     float * reduce = better + 1;
 
@@ -692,10 +710,12 @@ static __device__ void kvarn_quantize_tile(
     s_row[threadIdx.x] = 1.0f;
     best_col[threadIdx.x] = 1.0f;
     best_row[threadIdx.x] = 1.0f;
+    inv_s_col[threadIdx.x] = 1.0f;
+    inv_s_row[threadIdx.x] = 1.0f;
     __syncthreads();
 
-    col_std[threadIdx.x] = kvarn_std_col(tile, s_col, s_row, threadIdx.x);
-    row_std[threadIdx.x] = kvarn_std_row(tile, s_col, s_row, threadIdx.x);
+    col_std[threadIdx.x] = kvarn_std_col(tile, inv_s_col, inv_s_row, threadIdx.x);
+    row_std[threadIdx.x] = kvarn_std_row(tile, inv_s_col, inv_s_row, threadIdx.x);
     __syncthreads();
     if (threadIdx.x == 0) {
         *best_imbalance = 3.402823466e+38F;
@@ -709,20 +729,26 @@ static __device__ void kvarn_quantize_tile(
     for (int iter = 0; iter < iterations; ++iter) {
         const float col = fminf(fmaxf(col_std[threadIdx.x], 1e-3f), 1e3f);
         log_s_col[threadIdx.x] = fminf(fmaxf(log_s_col[threadIdx.x] + logf(col), -0.3f), 10.0f);
-        s_col[threadIdx.x] = expf(log_s_col[threadIdx.x]);
+        const float sc_new = expf(log_s_col[threadIdx.x]);
+        s_col[threadIdx.x] = sc_new;
+        inv_s_col[threadIdx.x] = 1.0f / sc_new;
         __syncthreads();
 
-        row_std[threadIdx.x] = kvarn_std_row(tile, s_col, s_row, threadIdx.x);
+        row_std[threadIdx.x] = kvarn_std_row(tile, inv_s_col, inv_s_row, threadIdx.x);
         __syncthreads();
 
         const float row = fminf(fmaxf(row_std[threadIdx.x], 1e-3f), 1e3f);
+        const float sr_old = s_row[threadIdx.x];
         const float log_s_row_new = fminf(fmaxf(log_s_row[threadIdx.x] + logf(row), -0.3f), 10.0f);
+        const float sr_new = expf(log_s_row_new);
+        const float inv_sr_new = 1.0f / sr_new;
         log_s_row[threadIdx.x] = log_s_row_new;
-        s_row[threadIdx.x] = expf(log_s_row_new);
+        s_row[threadIdx.x] = sr_new;
+        inv_s_row[threadIdx.x] = inv_sr_new;
+        row_std[threadIdx.x] *= sr_old * inv_sr_new;
         __syncthreads();
 
-        row_std[threadIdx.x] = kvarn_std_row(tile, s_col, s_row, threadIdx.x);
-        col_std[threadIdx.x] = kvarn_std_col(tile, s_col, s_row, threadIdx.x);
+        col_std[threadIdx.x] = kvarn_std_col(tile, inv_s_col, inv_s_row, threadIdx.x);
         __syncthreads();
 
         kvarn_update_best_from_std(
@@ -732,28 +758,57 @@ static __device__ void kvarn_quantize_tile(
     }
 
     const int row = threadIdx.x;
+    inv_s_col[row] = 1.0f / best_col[row];
+    const float inv_br = 1.0f / best_row[row];
+    __syncthreads();
+
     float lo = 3.402823466e+38F;
     float hi = -3.402823466e+38F;
     for (int col = 0; col < KVAR_N_DIM; ++col) {
-        const float x = kvarn_tile_get(tile[row * KVAR_N_DIM + col]) / (best_col[col] * best_row[row]);
+        const float x = kvarn_tile_get(tile[row * KVAR_N_TILE_STRIDE + col]) * (inv_s_col[col] * inv_br);
         lo = fminf(lo, x);
         hi = fmaxf(hi, x);
     }
 
     const int qmax = (1 << bits) - 1;
     const float scale = fmaxf((hi - lo) / qmax, 1e-10f);
+    const float inv_scale = 1.0f / scale;
+    const float mul_scale = inv_br * inv_scale;
+    const float neg_lo_scaled = -lo * inv_scale;
     const int row_bytes = KVAR_N_DIM * bits / 8;
     uint8_t * row_payload = record + row * row_bytes;
-    for (int i = 0; i < row_bytes; ++i) {
-        row_payload[i] = 0;
-    }
-    for (int col = 0; col < KVAR_N_DIM; ++col) {
-        const float x = kvarn_tile_get(tile[row * KVAR_N_DIM + col]) / (best_col[col] * best_row[row]);
-        const uint8_t q = (uint8_t) fminf(fmaxf(roundf((x - lo) / scale), 0.0f), (float) qmax);
-        const int bit_offset = col * bits;
-        for (int bit = 0; bit < bits; ++bit) {
-            const int dst_bit = bit_offset + bit;
-            row_payload[dst_bit / 8] |= ((q >> bit) & 1u) << (dst_bit % 8);
+    uint64_t acc = 0;
+    int acc_bits = 0;
+    if (((uintptr_t) row_payload & 3) == 0) {
+        uint32_t * row_words = (uint32_t *) row_payload;
+        int word_idx = 0;
+        for (int col = 0; col < KVAR_N_DIM; ++col) {
+            const float x_scaled = fmaf(
+                kvarn_tile_get(tile[row * KVAR_N_TILE_STRIDE + col]) * inv_s_col[col],
+                mul_scale, neg_lo_scaled);
+            const uint32_t q = (uint32_t) fminf(fmaxf(roundf(x_scaled), 0.0f), (float) qmax);
+            acc |= uint64_t(q) << acc_bits;
+            acc_bits += bits;
+            if (acc_bits >= 32) {
+                row_words[word_idx++] = uint32_t(acc);
+                acc >>= 32;
+                acc_bits -= 32;
+            }
+        }
+    } else {
+        int byte_idx = 0;
+        for (int col = 0; col < KVAR_N_DIM; ++col) {
+            const float x_scaled = fmaf(
+                kvarn_tile_get(tile[row * KVAR_N_TILE_STRIDE + col]) * inv_s_col[col],
+                mul_scale, neg_lo_scaled);
+            const uint32_t q = (uint32_t) fminf(fmaxf(roundf(x_scaled), 0.0f), (float) qmax);
+            acc |= uint64_t(q) << acc_bits;
+            acc_bits += bits;
+            while (acc_bits >= 8) {
+                row_payload[byte_idx++] = uint8_t(acc);
+                acc >>= 8;
+                acc_bits -= 8;
+            }
         }
     }
 
@@ -764,6 +819,286 @@ static __device__ void kvarn_quantize_tile(
     scale_axis[row] = __float2half_rn(best_row[row] * scale);
     zp_axis[row] = __float2half_rn(best_row[row] * lo);
     other_axis[row] = __float2half_rn(best_col[row]);
+    __syncthreads();
+}
+
+static __device__ void kvarn_std_col_512(
+        const kvarn_tile_elem_t * tile,
+        const float * inv_s_col,
+        const float * inv_s_row,
+        float * col_std) {
+    const int col = threadIdx.x >> 2;
+    const int sub = threadIdx.x & 3;
+    const float inv_sc = inv_s_col[col];
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int r = 0; r < KVAR_N_DIM; r += 4) {
+        const int row = r + sub;
+        const float value = __half2float(tile[row * KVAR_N_TILE_STRIDE + col]) * inv_s_row[row];
+        sum += value;
+        sum_sq += value * value;
+    }
+    sum += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum, 2);
+    sum += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum, 1);
+    sum_sq += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum_sq, 2);
+    sum_sq += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum_sq, 1);
+    if (sub == 0) {
+        const float mean = sum * (1.0f / KVAR_N_DIM);
+        col_std[col] = sqrtf(fmaxf((sum_sq - KVAR_N_DIM * mean * mean) / (KVAR_N_DIM - 1), 0.0f)) * inv_sc;
+    }
+}
+
+static __device__ void kvarn_std_row_512(
+        const kvarn_tile_elem_t * tile,
+        const float * inv_s_col,
+        const float * inv_s_row,
+        float * row_std) {
+    const int row = threadIdx.x >> 2;
+    const int sub = threadIdx.x & 3;
+    const float inv_sr = inv_s_row[row];
+    const half2 * row_h2 = (const half2 *) (tile + row * KVAR_N_TILE_STRIDE);
+    const float2 * inv_sc_f2 = (const float2 *) inv_s_col;
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int c2 = 0; c2 < KVAR_N_DIM / 2; c2 += 4) {
+        const int col2 = c2 + sub;
+        const float2 vals = __half22float2(row_h2[col2]);
+        const float2 isc = inv_sc_f2[col2];
+        const float v0 = vals.x * isc.x;
+        const float v1 = vals.y * isc.y;
+        sum += v0 + v1;
+        sum_sq += v0 * v0 + v1 * v1;
+    }
+    sum += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum, 2);
+    sum += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum, 1);
+    sum_sq += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum_sq, 2);
+    sum_sq += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, sum_sq, 1);
+    if (sub == 0) {
+        const float mean = sum * (1.0f / KVAR_N_DIM);
+        row_std[row] = sqrtf(fmaxf((sum_sq - KVAR_N_DIM * mean * mean) / (KVAR_N_DIM - 1), 0.0f)) * inv_sr;
+    }
+}
+
+static __device__ void kvarn_update_best_from_std_512(
+        const float * candidate_col,
+        const float * candidate_row,
+        float * best_col,
+        float * best_row,
+        const float * col_std,
+        const float * row_std,
+        float * best_imbalance,
+        float * better,
+        float * reduce) {
+    const int tid = threadIdx.x;
+    if (tid < KVAR_N_DIM) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const float col_min = kvarn_warp_min(col_std[tid]);
+        const float col_max = kvarn_warp_max(col_std[tid]);
+        const float row_min = kvarn_warp_min(row_std[tid]);
+        const float row_max = kvarn_warp_max(row_std[tid]);
+        if (lane == 0) {
+            reduce[warp * 4 + 0] = col_min;
+            reduce[warp * 4 + 1] = col_max;
+            reduce[warp * 4 + 2] = row_min;
+            reduce[warp * 4 + 3] = row_max;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 4) {
+        float value = reduce[tid];
+        for (int w = 1; w < 4; ++w) {
+            const float next = reduce[w * 4 + tid];
+            value = (tid == 0 || tid == 2) ? fminf(value, next) : fmaxf(value, next);
+        }
+        reduce[tid] = value;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const float imbalance =
+            reduce[1] / fmaxf(reduce[0], 1e-8f) +
+            reduce[3] / fmaxf(reduce[2], 1e-8f);
+        *better = imbalance <= *best_imbalance ? 1.0f : 0.0f;
+        if (*better != 0.0f) {
+            *best_imbalance = imbalance;
+        }
+    }
+    __syncthreads();
+
+    if (*better != 0.0f && tid < KVAR_N_DIM) {
+        best_col[tid] = candidate_col[tid];
+        best_row[tid] = candidate_row[tid];
+    }
+    __syncthreads();
+}
+
+static __device__ void kvarn_quantize_tile_512(
+        uint8_t * record,
+        int bits,
+        int iterations,
+        float * shared) {
+    kvarn_tile_elem_t * tile = (kvarn_tile_elem_t *) shared;
+    float * log_s_col = (float *) (tile + KVAR_N_TILE_STORAGE);
+    float * log_s_row = log_s_col + KVAR_N_DIM;
+    float * s_col = log_s_row + KVAR_N_DIM;
+    float * s_row = s_col + KVAR_N_DIM;
+    float * best_col = s_row + KVAR_N_DIM;
+    float * best_row = best_col + KVAR_N_DIM;
+    float * col_std = best_row + KVAR_N_DIM;
+    float * row_std = col_std + KVAR_N_DIM;
+    float * inv_s_col = row_std + KVAR_N_DIM;
+    float * inv_s_row = inv_s_col + KVAR_N_DIM;
+    float * best_imbalance = inv_s_row + KVAR_N_DIM;
+    float * better = best_imbalance + 1;
+    float * reduce = better + 1;
+
+    const int tid = threadIdx.x;
+    if (tid < KVAR_N_DIM) {
+        log_s_col[tid] = 0.0f;
+        log_s_row[tid] = 0.0f;
+        s_col[tid] = 1.0f;
+        s_row[tid] = 1.0f;
+        best_col[tid] = 1.0f;
+        best_row[tid] = 1.0f;
+        inv_s_col[tid] = 1.0f;
+        inv_s_row[tid] = 1.0f;
+        if (tid == 0) {
+            *best_imbalance = 3.402823466e+38F;
+        }
+    }
+    __syncthreads();
+
+    kvarn_std_col_512(tile, inv_s_col, inv_s_row, col_std);
+    kvarn_std_row_512(tile, inv_s_col, inv_s_row, row_std);
+    __syncthreads();
+
+    kvarn_update_best_from_std_512(
+            s_col, s_row, best_col, best_row, col_std, row_std,
+            best_imbalance, better, reduce);
+
+    for (int iter = 0; iter < iterations; ++iter) {
+        if (tid < KVAR_N_DIM) {
+            const float col = fminf(fmaxf(col_std[tid], 1e-3f), 1e3f);
+            log_s_col[tid] = fminf(fmaxf(log_s_col[tid] + logf(col), -0.3f), 10.0f);
+            const float sc_new = expf(log_s_col[tid]);
+            s_col[tid] = sc_new;
+            inv_s_col[tid] = 1.0f / sc_new;
+        }
+        __syncthreads();
+
+        kvarn_std_row_512(tile, inv_s_col, inv_s_row, row_std);
+        __syncthreads();
+
+        if (tid < KVAR_N_DIM) {
+            const float row = fminf(fmaxf(row_std[tid], 1e-3f), 1e3f);
+            const float sr_old = s_row[tid];
+            const float log_s_row_new = fminf(fmaxf(log_s_row[tid] + logf(row), -0.3f), 10.0f);
+            const float sr_new = expf(log_s_row_new);
+            const float inv_sr_new = 1.0f / sr_new;
+            log_s_row[tid] = log_s_row_new;
+            s_row[tid] = sr_new;
+            inv_s_row[tid] = inv_sr_new;
+            row_std[tid] *= sr_old * inv_sr_new;
+        }
+        __syncthreads();
+
+        kvarn_std_col_512(tile, inv_s_col, inv_s_row, col_std);
+        __syncthreads();
+
+        kvarn_update_best_from_std_512(
+                s_col, s_row, best_col, best_row, col_std, row_std,
+                best_imbalance, better, reduce);
+    }
+
+    if (tid < KVAR_N_DIM) {
+        inv_s_col[tid] = 1.0f / best_col[tid];
+    }
+    __syncthreads();
+
+    const int row = tid >> 2;
+    const int sub = tid & 3;
+    const float inv_br = 1.0f / best_row[row];
+    const half2 * row_h2 = (const half2 *) (tile + row * KVAR_N_TILE_STRIDE + sub * 32);
+    const float2 * inv_bc_f2 = (const float2 *) (inv_s_col + sub * 32);
+
+    float lo = 3.402823466e+38F;
+    float hi = -3.402823466e+38F;
+#pragma unroll
+    for (int j2 = 0; j2 < 16; ++j2) {
+        const float2 vals = __half22float2(row_h2[j2]);
+        const float2 ibc = inv_bc_f2[j2];
+        const float x0 = vals.x * (ibc.x * inv_br);
+        const float x1 = vals.y * (ibc.y * inv_br);
+        lo = fminf(lo, fminf(x0, x1));
+        hi = fmaxf(hi, fmaxf(x0, x1));
+    }
+    lo = fminf(lo, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, lo, 2));
+    lo = fminf(lo, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, lo, 1));
+    hi = fmaxf(hi, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, hi, 2));
+    hi = fmaxf(hi, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, hi, 1));
+
+    const int qmax = (1 << bits) - 1;
+    const float scale = fmaxf((hi - lo) / qmax, 1e-10f);
+    const float inv_scale = 1.0f / scale;
+    const float mul_scale = inv_br * inv_scale;
+    const float neg_lo_scaled = -lo * inv_scale;
+    const int row_bytes = KVAR_N_DIM * bits / 8;
+    uint8_t * row_payload = record + row * row_bytes;
+    uint64_t acc = 0;
+    int acc_bits = 0;
+    if (((uintptr_t) row_payload & 3) == 0) {
+        uint32_t * row_words = (uint32_t *) (row_payload + sub * 4 * bits);
+        int word_idx = 0;
+#pragma unroll
+        for (int j2 = 0; j2 < 16; ++j2) {
+            const float2 vals = __half22float2(row_h2[j2]);
+            const float2 ibc = inv_bc_f2[j2];
+            const uint32_t q0 = (uint32_t) fminf(fmaxf(roundf(fmaf(vals.x * ibc.x, mul_scale, neg_lo_scaled)), 0.0f), (float) qmax);
+            const uint32_t q1 = (uint32_t) fminf(fmaxf(roundf(fmaf(vals.y * ibc.y, mul_scale, neg_lo_scaled)), 0.0f), (float) qmax);
+            acc |= uint64_t(q0) << acc_bits;
+            acc_bits += bits;
+            acc |= uint64_t(q1) << acc_bits;
+            acc_bits += bits;
+            if (acc_bits >= 32) {
+                row_words[word_idx++] = uint32_t(acc);
+                acc >>= 32;
+                acc_bits -= 32;
+            }
+        }
+    } else {
+        uint8_t * sub_payload = row_payload + sub * 4 * bits;
+        int byte_idx = 0;
+#pragma unroll
+        for (int j2 = 0; j2 < 16; ++j2) {
+            const float2 vals = __half22float2(row_h2[j2]);
+            const float2 ibc = inv_bc_f2[j2];
+            const uint32_t q0 = (uint32_t) fminf(fmaxf(roundf(fmaf(vals.x * ibc.x, mul_scale, neg_lo_scaled)), 0.0f), (float) qmax);
+            const uint32_t q1 = (uint32_t) fminf(fmaxf(roundf(fmaf(vals.y * ibc.y, mul_scale, neg_lo_scaled)), 0.0f), (float) qmax);
+            acc |= uint64_t(q0) << acc_bits;
+            acc_bits += bits;
+            acc |= uint64_t(q1) << acc_bits;
+            acc_bits += bits;
+            while (acc_bits >= 8) {
+                sub_payload[byte_idx++] = uint8_t(acc);
+                acc >>= 8;
+                acc_bits -= 8;
+            }
+        }
+    }
+
+    if (sub == 0) {
+        const int payload_bytes = KVAR_N_TILE_VALUES * bits / 8;
+        half * scale_axis = (half *) (record + payload_bytes);
+        half * zp_axis = scale_axis + KVAR_N_DIM;
+        half * other_axis = zp_axis + KVAR_N_DIM;
+        scale_axis[row] = __float2half_rn(best_row[row] * scale);
+        zp_axis[row] = __float2half_rn(best_row[row] * lo);
+        other_axis[row] = __float2half_rn(best_col[row]);
+    }
     __syncthreads();
 }
 
@@ -793,7 +1128,7 @@ static __device__ void kvarn_quantize_stage(
         const int token = value ? row : col;
         const int dim = value ? col : row;
         const int stage_pos = stage_base + stage_slot * KVAR_N_DIM + token;
-        tile[i] = stage[(stage_pos * n_heads + head) * KVAR_N_DIM + dim];
+        tile[row * KVAR_N_TILE_STRIDE + col] = stage[(stage_pos * n_heads + head) * KVAR_N_DIM + dim];
     }
     __syncthreads();
     // Stage and records are rotated-domain for both K and V.
@@ -1582,18 +1917,18 @@ static __global__ void kvarn_store_workspace_flush_kernel(
             const int dim = value ? col : row;
             const int src_token = group_token + token - group_first_pos;
             if (src_token >= group_token && src_token < group_token + group_count) {
-                tile[i] = workspace[
+                tile[row * KVAR_N_TILE_STRIDE + col] = workspace[
                         ((int64_t) (token_base + src_token) * n_heads + head) * KVAR_N_DIM + dim];
             } else {
                 const int stage_pos = stage_base + source_stage_slot * KVAR_N_DIM + token;
-                tile[i] = stage[(stage_pos * n_heads + head) * KVAR_N_DIM + dim];
+                tile[row * KVAR_N_TILE_STRIDE + col] = stage[(stage_pos * n_heads + head) * KVAR_N_DIM + dim];
             }
         }
         __syncthreads();
 
         const int flush_record_group = group_stream * groups_per_stream + group;
         uint8_t * record = records + ((int64_t) flush_record_group * n_heads + head) * record_bytes;
-        kvarn_quantize_tile(record, bits, iterations, shared);
+        kvarn_quantize_tile_512(record, bits, iterations, shared);
         return;
     }
 
@@ -1667,17 +2002,17 @@ static __global__ void kvarn_store_workspace_flush_kernel(
         const int local_pos = flush_start + token;
         if (local_pos >= start_local && local_pos < end_local) {
             const int src_token = token_base + local_pos - start_local;
-            tile[i] = workspace[((int64_t) src_token * n_heads + head) * KVAR_N_DIM + dim];
+            tile[row * KVAR_N_TILE_STRIDE + col] = workspace[((int64_t) src_token * n_heads + head) * KVAR_N_DIM + dim];
         } else {
             const int stage_pos = stage_base + source_stage_slot * KVAR_N_DIM + token;
-            tile[i] = stage[(stage_pos * n_heads + head) * KVAR_N_DIM + dim];
+            tile[row * KVAR_N_TILE_STRIDE + col] = stage[(stage_pos * n_heads + head) * KVAR_N_DIM + dim];
         }
     }
     __syncthreads();
 
     const int flush_record_group = stream * groups_per_stream + (swa ? record_group % groups_per_stream : record_group);
     uint8_t * record = records + ((int64_t) flush_record_group * n_heads + head) * record_bytes;
-    kvarn_quantize_tile(record, bits, iterations, shared);
+    kvarn_quantize_tile_512(record, bits, iterations, shared);
 }
 
 static __global__ void kvarn_store_workspace_commit_kernel(
@@ -2587,7 +2922,7 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 GGML_ABORT("unsupported KVarN head_slices");
         }
         dim3 blocks_flush(n_heads, active_streams * flush_candidates, 1);
-        kvarn_store_workspace_flush_kernel<<<blocks_flush, KVAR_N_DIM, KVAR_N_SHARED_BYTES, stream>>>(
+        kvarn_store_workspace_flush_kernel<<<blocks_flush, 4 * KVAR_N_DIM, KVAR_N_SHARED_BYTES, stream>>>(
             (const int64_t *) indices->data,
             (const half *) stage->data,
             workspace.get(),
@@ -2727,7 +3062,7 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             n_tokens,
             value);
         dim3 blocks_flush(n_heads, active_streams * flush_candidates, 1);
-        kvarn_store_workspace_flush_kernel<<<blocks_flush, KVAR_N_DIM, KVAR_N_SHARED_BYTES, stream>>>(
+        kvarn_store_workspace_flush_kernel<<<blocks_flush, 4 * KVAR_N_DIM, KVAR_N_SHARED_BYTES, stream>>>(
             (const int64_t *) indices->data,
             (const half *) stage->data,
             workspace.get(),
