@@ -116,6 +116,9 @@ extern "C" {
 
     bool ggml_backend_meta_supports_async_host_input(ggml_backend_t backend);
     bool ggml_backend_meta_can_set_host_input_async(ggml_backend_t backend, const struct ggml_tensor * tensor);
+    bool ggml_gallocr_reserve_existing(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids);
+    enum ggml_status ggml_backend_meta_graph_compute_adjacent(
+            ggml_backend_t backend, struct ggml_cgraph * graph, uint64_t first_uid, int split_index);
 
     //
     // Backend (stream)

@@ -31,12 +31,8 @@
 
 
 extern "C" {
-bool ggml_gallocr_reserve_existing(ggml_gallocr_t, struct ggml_cgraph *, const int *, const int *);
 GGML_API bool ggml_backend_sched_reserve_existing(ggml_backend_sched_t, struct ggml_cgraph *);
 }
-
-enum ggml_status ggml_backend_meta_graph_compute_adjacent(
-        ggml_backend_t backend, ggml_cgraph * graph, uint64_t first_uid, int split_index);
 
 // backend buffer type
 
