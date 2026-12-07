@@ -639,22 +639,48 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
 
     static const ggml_cuda_fattn_kvarn_window_dequant_kernel_t dequant_kernel =
         ggml_cuda_fattn_kvarn_window_dequant_get_kernel<DKQ>();
+    static const ggml_cuda_fattn_kvarn_window_dequant_kernel_t dequant_tiled_kernel =
+        ggml_cuda_fattn_kvarn_window_dequant_tiled_get_kernel<DKQ>();
     static const ggml_cuda_fattn_kvarn_window_finalize_kernel_t finalize_kernel =
         ggml_cuda_fattn_kvarn_window_finalize_get_kernel<DV>();
     const dim3 dequant_block((uint32_t) (2 * plan.slices * warp_size_host), 1, 1);
+    const dim3 dequant_tiled_block((uint32_t) (plan.slices * warp_size_host), 1, 1);
     const dim3 partial_block((uint32_t) warp_size_host,
             (uint32_t) nwarps, 1);
     const dim3 partial_grid((uint32_t) ntiles_dst, 1, 1);
     const dim3 merge_block(DV, 1, 1);
     const dim3 merge_grid((uint32_t) ntiles_dst, ncols, 1);
 
+    const bool can_tiled_dequant = warp_size_host == 32 &&
+        !k_original_domain && v_original_domain &&
+        !plan.k.swa && !plan.k.read_indirect &&
+        !plan.v.swa && !plan.v.read_indirect &&
+        plan.k.record_dim == GGML_CUDA_FATTN_KVARN_DIM &&
+        plan.v.record_dim == GGML_CUDA_FATTN_KVARN_DIM;
+    const auto launch_dequant = [&](const int chunk_begin_i, const int chunk_len_i,
+            const uint32_t * active_bits, const int active_words, const int active_ne3) {
+        if (can_tiled_dequant && (chunk_begin_i & 127) == 0) {
+            const dim3 tiled_grid((uint32_t) ((chunk_len_i + 31) / 32), (uint32_t) plan.n_kv_heads, (uint32_t) plan.n_stream);
+            ggml_cuda_kernel_launch_params tiled_params(tiled_grid, dequant_tiled_block, 0, stream);
+            ggml_cuda_kernel_launch(dequant_tiled_kernel, tiled_params,
+                k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
+                chunk_begin_i, chunk_len_i, plan.n_kv_heads,
+                active_bits, active_words, active_ne3);
+        } else {
+            const dim3 dequant_grid((uint32_t) chunk_len_i, (uint32_t) plan.n_kv_heads, (uint32_t) plan.n_stream);
+            ggml_cuda_kernel_launch_params dequant_params(dequant_grid, dequant_block, 0, stream);
+            ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
+                k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
+                chunk_begin_i, chunk_len_i, plan.n_kv_heads,
+                active_bits, active_words, active_ne3);
+        }
+    };
+
     // The single-window path below may dequantize the full active window, but it
     // is bounded by window_chunk and kept as a transient scratch allocation.
     // It is not a graph-level KVarN materialize fallback.
     if (window_chunk >= plan.n_kv) {
         const int chunk_len = plan.n_kv;
-        const dim3 dequant_grid((uint32_t) chunk_len, (uint32_t) plan.n_kv_heads, (uint32_t) plan.n_stream);
-        ggml_cuda_kernel_launch_params dequant_params(dequant_grid, dequant_block, 0, stream);
 
         const char * mask_data = mask ? (const char *) mask->data : nullptr;
         if (Q->ne[1] >= 512) {
@@ -712,10 +738,7 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
                         ggml_cuda_flash_attn_ext_compact_mask_active(
                             mask, kv_max_buf.get(), kv_max_buf.get() + size_t(n_kv_max) * n_lists,
                             active_row_bits.get(), Q->ne[1], ncols1, n_kv_max, stream);
-                        ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
-                            k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
-                            0, chunk_len, plan.n_kv_heads,
-                            active_row_bits.get(), active_words, (int) mask->ne[3]);
+                        launch_dequant(0, chunk_len, active_row_bits.get(), active_words, (int) mask->ne[3]);
                         ggml_cuda_fattn_kvarn_launch_sparse_f16<DKQ, DV, ncols1, ncols2>(
                             ctx, &body, kv_max_buf.get(), n_kv_max);
                         return true;
@@ -723,9 +746,7 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
                 }
             }
 
-            ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
-                k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
-                0, chunk_len, plan.n_kv_heads, (const uint32_t *) nullptr, 0, 0);
+            launch_dequant(0, chunk_len, (const uint32_t *) nullptr, 0, 0);
 
             fattn_kernel_t f16_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, false,
                 GGML_TYPE_F16, GGML_TYPE_F16, false>;
@@ -746,9 +767,7 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
             return true;
         }
 
-        ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
-            k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
-            0, chunk_len, plan.n_kv_heads, (const uint32_t *) nullptr, 0, 0);
+        launch_dequant(0, chunk_len, (const uint32_t *) nullptr, 0, 0);
 
         ggml_cuda_pool_alloc<float2> partial(pool, partial_fixup_f2);
         ggml_cuda_kernel_launch_params partial_params(partial_grid, partial_block, nbytes_shared_total, stream);
@@ -813,11 +832,10 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
             ggml_cuda_pool_alloc<int32_t> kv_max_buf(pool, size_t(n_kv_max_cap) * n_lists + n_lists);
             ggml_cuda_pool_alloc<uint32_t> active_row_bits(pool, size_t(mask->ne[3]) * active_words_cap);
 
+            const bool full_context_sparse = ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2);
             bool init = true;
             for (int chunk_begin = 0; chunk_begin < plan.n_kv; chunk_begin += window_chunk) {
                 const int chunk_len = std::min(window_chunk, plan.n_kv - chunk_begin);
-                const dim3 dequant_grid((uint32_t) chunk_len, (uint32_t) plan.n_kv_heads, (uint32_t) plan.n_stream);
-                ggml_cuda_kernel_launch_params dequant_params(dequant_grid, dequant_block, 0, stream);
 
                 CUDA_CHECK(cudaMemsetAsync(chunk_meta.get(), 0, (size_t) n_rows * sizeof(float2), stream));
 
@@ -886,22 +904,18 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
                 body.view_src = nullptr;
                 body.view_offs = 0;
 
-                if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, &body, ncols1, ncols2)) {
+                if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, &body, ncols1, ncols2) ||
+                        (full_context_sparse && chunk_len >= 4096)) {
                     const int32_t n_kv_max_win = (int32_t) std::min<int64_t>(chunk_len, int64_t(ncols1) * n_kv_max_query);
                     const int active_words_win = (chunk_len + 31) / 32;
                     ggml_cuda_flash_attn_ext_compact_mask_active(
                         &mask_win, kv_max_buf.get(), kv_max_buf.get() + size_t(n_kv_max_win) * n_lists,
                         active_row_bits.get(), Q->ne[1], ncols1, n_kv_max_win, stream);
-                    ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
-                        k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
-                        chunk_begin, chunk_len, plan.n_kv_heads,
-                        active_row_bits.get(), active_words_win, (int) mask_win.ne[3]);
+                    launch_dequant(chunk_begin, chunk_len, active_row_bits.get(), active_words_win, (int) mask_win.ne[3]);
                     ggml_cuda_fattn_kvarn_launch_sparse_f16<DKQ, DV, ncols1, ncols2>(
                         ctx, &body, kv_max_buf.get(), n_kv_max_win);
                 } else {
-                    ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
-                        k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
-                        chunk_begin, chunk_len, plan.n_kv_heads, (const uint32_t *) nullptr, 0, 0);
+                    launch_dequant(chunk_begin, chunk_len, (const uint32_t *) nullptr, 0, 0);
                     ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_F16, GGML_TYPE_F16>(
                         ctx, &body);
                 }
@@ -923,11 +937,7 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
     bool init = true;
     for (int chunk_begin = 0; chunk_begin < plan.n_kv; chunk_begin += window_chunk) {
         const int chunk_len = std::min(window_chunk, plan.n_kv - chunk_begin);
-        const dim3 dequant_grid((uint32_t) chunk_len, (uint32_t) plan.n_kv_heads, (uint32_t) plan.n_stream);
-        ggml_cuda_kernel_launch_params dequant_params(dequant_grid, dequant_block, 0, stream);
-        ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
-            k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
-            chunk_begin, chunk_len, plan.n_kv_heads, (const uint32_t *) nullptr, 0, 0);
+        launch_dequant(chunk_begin, chunk_len, (const uint32_t *) nullptr, 0, 0);
 
         const char * mask_data = mask ? (const char *) mask->data + (size_t) chunk_begin * mask->nb[0] : nullptr;
         ggml_cuda_kernel_launch_params partial_params(partial_grid, partial_block, nbytes_shared_total, stream);

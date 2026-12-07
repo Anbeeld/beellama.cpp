@@ -24,6 +24,9 @@ using ggml_cuda_fattn_kvarn_window_finalize_kernel_t = void (*)(
 template <int D>
 ggml_cuda_fattn_kvarn_window_dequant_kernel_t ggml_cuda_fattn_kvarn_window_dequant_get_kernel();
 
+template <int D>
+ggml_cuda_fattn_kvarn_window_dequant_kernel_t ggml_cuda_fattn_kvarn_window_dequant_tiled_get_kernel();
+
 template<int D>
 ggml_cuda_fattn_kvarn_window_finalize_kernel_t ggml_cuda_fattn_kvarn_window_finalize_get_kernel();
 
