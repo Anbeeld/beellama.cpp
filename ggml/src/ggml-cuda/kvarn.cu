@@ -1703,31 +1703,106 @@ static __global__ void kvarn_store_workspace_commit_kernel(
 
     const int wanted_slot = stage_local / KVAR_N_DIM;
     const int wanted_pos = stage_local % KVAR_N_DIM;
-    int selected_token = -1;
-    int selected_stream = -1;
-    for (int t = tokens_per_stream - 1; t >= 0; --t) {
-        const int64_t encoded = indices[token_base + t];
-        const int64_t idx = kvarn_index_cell(encoded);
-        if (idx % KVAR_N_DIM != wanted_pos) {
-            continue;
+    const int64_t first_idx = kvarn_index_cell(indices[token_base]);
+    const int64_t last_idx = kvarn_index_cell(indices[token_base + tokens_per_stream - 1]);
+    const bool contiguous = last_idx == first_idx + tokens_per_stream - 1;
+
+    __shared__ int s_sel[2];
+    __shared__ int s_best_t[4];
+    __shared__ int s_best_stream[4];
+
+    if (contiguous) {
+        if (threadIdx.x == 0) {
+            int selected_token = -1;
+            int selected_stream = -1;
+            const int first_pos = int(first_idx % KVAR_N_DIM);
+            int delta = wanted_pos - first_pos;
+            if (delta < 0) {
+                delta += KVAR_N_DIM;
+            }
+            if (delta < tokens_per_stream) {
+                const int t_last = delta + ((tokens_per_stream - 1 - delta) / KVAR_N_DIM) * KVAR_N_DIM;
+                for (int t = t_last; t >= 0; t -= KVAR_N_DIM) {
+                    const int64_t encoded = indices[token_base + t];
+                    const int64_t idx = kvarn_index_cell(encoded);
+                    const int group_global = int(idx / KVAR_N_DIM);
+                    const int stream = swa ? kvarn_swa_stream(encoded) : group_global / groups_per_stream;
+                    const int group = swa ? group_global : group_global - stream * groups_per_stream;
+                    if (stream < 0 || stream >= n_stream || group < 0 ||
+                            (!swa && group >= groups_per_stream)) {
+                        continue;
+                    }
+                    const int assigned_slot = kvarn_index_stage_slot(encoded);
+                    const int slot = assigned_slot >= 0 ? assigned_slot :
+                            (swa ? group % stage_groups :
+                             (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+                    if (slot == wanted_slot) {
+                        selected_token = token_base + t;
+                        selected_stream = stream;
+                        break;
+                    }
+                }
+            }
+            s_sel[0] = selected_token;
+            s_sel[1] = selected_stream;
         }
-        const int group_global = int(idx / KVAR_N_DIM);
-        const int stream = swa ? kvarn_swa_stream(encoded) : group_global / groups_per_stream;
-        const int group = swa ? group_global : group_global - stream * groups_per_stream;
-        if (stream < 0 || stream >= n_stream || group < 0 ||
-                (!swa && group >= groups_per_stream)) {
-            continue;
+    } else {
+        int best_t = -1;
+        int best_stream = -1;
+        for (int t = threadIdx.x; t < tokens_per_stream; t += KVAR_N_DIM) {
+            const int64_t encoded = indices[token_base + t];
+            const int64_t idx = kvarn_index_cell(encoded);
+            if (idx % KVAR_N_DIM != wanted_pos) {
+                continue;
+            }
+            const int group_global = int(idx / KVAR_N_DIM);
+            const int stream = swa ? kvarn_swa_stream(encoded) : group_global / groups_per_stream;
+            const int group = swa ? group_global : group_global - stream * groups_per_stream;
+            if (stream < 0 || stream >= n_stream || group < 0 ||
+                    (!swa && group >= groups_per_stream)) {
+                continue;
+            }
+            const int assigned_slot = kvarn_index_stage_slot(encoded);
+            const int slot = assigned_slot >= 0 ? assigned_slot :
+                    (swa ? group % stage_groups :
+                     (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+            if (slot == wanted_slot) {
+                best_t = t;
+                best_stream = stream;
+            }
         }
-        const int assigned_slot = kvarn_index_stage_slot(encoded);
-        const int slot = assigned_slot >= 0 ? assigned_slot :
-                (swa ? group % stage_groups :
-                 (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
-        if (slot == wanted_slot) {
-            selected_token = token_base + t;
-            selected_stream = stream;
-            break;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const int other_t = __shfl_down_sync(GGML_CUDA_FULL_THREAD_MASK, best_t, offset);
+            const int other_stream = __shfl_down_sync(GGML_CUDA_FULL_THREAD_MASK, best_stream, offset);
+            if (other_t > best_t) {
+                best_t = other_t;
+                best_stream = other_stream;
+            }
+        }
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        if (lane == 0) {
+            s_best_t[warp] = best_t;
+            s_best_stream[warp] = best_stream;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int final_t = s_best_t[0];
+            int final_stream = s_best_stream[0];
+            for (int w = 1; w < 4; ++w) {
+                if (s_best_t[w] > final_t) {
+                    final_t = s_best_t[w];
+                    final_stream = s_best_stream[w];
+                }
+            }
+            s_sel[0] = final_t >= 0 ? token_base + final_t : -1;
+            s_sel[1] = final_stream;
         }
     }
+    __syncthreads();
+
+    const int selected_token = s_sel[0];
+    const int selected_stream = s_sel[1];
     if (selected_token < 0) {
         return;
     }
