@@ -5094,7 +5094,8 @@ private:
                     // Structured chats already checkpoint user boundaries. Add
                     // periodic anchors only for raw/unstructured prompts, where
                     // no semantic edit boundary is available.
-                    const int64_t checkpoint_interval = spans.spans.empty() ?
+                    const int64_t checkpoint_interval =
+                            (spans.spans.empty() && slot.task->params.cache_prompt && !slot.task->is_stateless()) ?
                             server_prompt_checkpoint_interval(
                                     slot.n_ctx, params_base.n_ctx_checkpoints, checkpoint_min_step,
                                     prompt_reuse_alignment()) : 0;
