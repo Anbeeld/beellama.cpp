@@ -3,6 +3,7 @@
 #include "fattn-common.cuh"
 #include "fattn-kvarn-dispatch.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-mma-kvarn-case-decl.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -13,7 +14,9 @@
 template <int ncols1, bool oob>
 __launch_bounds__(256, 1)
 static __global__ void flash_attn_mask_to_sparse_indices(
-        const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, const int ne30, const int n_queries,
+        const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr,
+        uint32_t * active_row_bits, const int active_words,
+        const int ne30, const int n_queries,
         const int n_kv_max, const int64_t s31, const int64_t s33) {
     ggml_cuda_pdl_sync();
 
@@ -80,8 +83,27 @@ static __global__ void flash_attn_mask_to_sparse_indices(
         for (int item = 0; item < values_per_lane; ++item) {
             const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
             const int dst = row_count + warp_offsets[warp] + warp_item_offset + ggml_cuda_popc(selected_warp[item] & lane_mask);
-            if ((selected_warp[item] & ((ggml_cuda_thread_mask_t)1 << lane)) && dst < n_kv_max) {
+            const bool emitted = (selected_warp[item] & ((ggml_cuda_thread_mask_t)1 << lane)) && dst < n_kv_max;
+            if (emitted) {
                 indices[dst] = i;
+            }
+            if (active_row_bits != nullptr) {
+                const ggml_cuda_thread_mask_t emit_mask = ggml_cuda_ballot((int) emitted);
+                if (emit_mask != 0 && lane == 0) {
+                    const int word_base = (i0 + (warp*values_per_lane + item)*warp_size) >> 5;
+                    if constexpr (warp_size == 32) {
+                        atomicOr(&active_row_bits[int64_t(sequence) * active_words + word_base], uint32_t(emit_mask));
+                    } else {
+                        const uint32_t lo = uint32_t(emit_mask);
+                        const uint32_t hi = uint32_t(uint64_t(emit_mask) >> 32);
+                        if (lo != 0) {
+                            atomicOr(&active_row_bits[int64_t(sequence) * active_words + word_base + 0], lo);
+                        }
+                        if (hi != 0) {
+                            atomicOr(&active_row_bits[int64_t(sequence) * active_words + word_base + 1], hi);
+                        }
+                    }
+                }
             }
             warp_item_offset += ggml_cuda_popc(selected_warp[item]);
         }
@@ -107,12 +129,18 @@ static __global__ void flash_attn_mask_to_sparse_indices(
 }
 #endif // !defined(GGML_USE_MUSA)
 
-void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
+void ggml_cuda_flash_attn_ext_compact_mask_active(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts,
+        uint32_t * active_row_bits, int32_t n_queries, int32_t ncols1,
+        int32_t n_kv_max, cudaStream_t stream) {
 #ifdef GGML_USE_MUSA
-    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
+    GGML_UNUSED_VARS(mask, indices, counts, active_row_bits, n_queries, ncols1, n_kv_max, stream);
     GGML_ABORT("sparse flash attention is not supported on MUSA");
 #else
+    const int active_words = (int(mask->ne[0]) + 31) / 32;
+    if (active_row_bits != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(active_row_bits, 0, size_t(mask->ne[3]) * active_words * sizeof(uint32_t), stream));
+    }
     const int64_t s31 = mask->nb[1] / sizeof(half);
     const int64_t s33 = mask->nb[3] / sizeof(half);
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
@@ -124,9 +152,16 @@ void ggml_cuda_flash_attn_ext_compact_mask(
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
                                              flash_attn_mask_to_sparse_indices<8, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
-        (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
+        (const half *) mask->data, indices, counts,
+        active_row_bits, active_words,
+        int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
     CUDA_CHECK(cudaGetLastError());
 #endif // !defined(GGML_USE_MUSA)
+}
+
+void ggml_cuda_flash_attn_ext_compact_mask(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
+    ggml_cuda_flash_attn_ext_compact_mask_active(mask, indices, counts, nullptr, n_queries, ncols1, n_kv_max, stream);
 }
 
 #ifdef GGML_USE_HIP

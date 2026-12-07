@@ -10,9 +10,14 @@ void ggml_cuda_fattn_kvarn_init_descs(
         int v_original_domain,
         cudaStream_t stream);
 
+void ggml_cuda_flash_attn_ext_compact_mask_active(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts,
+        uint32_t * active_row_bits, int32_t n_queries, int32_t ncols1,
+        int32_t n_kv_max, cudaStream_t stream);
+
 using ggml_cuda_fattn_kvarn_window_dequant_kernel_t = void (*)(
         const ggml_cuda_fattn_kvarn_desc *, const ggml_cuda_fattn_kvarn_desc *,
-        half *, half *, int, int, int);
+        half *, half *, int, int, int, const uint32_t *, int, int);
 using ggml_cuda_fattn_kvarn_window_finalize_kernel_t = void (*)(
         float *, const float2 *, float2 *, int);
 

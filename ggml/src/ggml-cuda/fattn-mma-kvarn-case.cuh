@@ -369,6 +369,171 @@ static __global__ void ggml_cuda_fattn_kvarn_window_norm_merge_kernel(
     }
 }
 
+template <int DKQ, int DV, int ncols1, int ncols2>
+static void ggml_cuda_fattn_kvarn_launch_sparse_f16(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        const int32_t * precomputed_kv_max,
+        const int32_t n_kv_max) {
+    constexpr int ncols = ncols1 * ncols2;
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * body_meta = dst->src[8] && dst->src[8]->type == GGML_TYPE_F32 ? dst->src[8] : nullptr;
+
+    ggml_cuda_pool & pool = ctx.pool();
+    cudaStream_t main_stream = ctx.stream();
+    const int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
+    const int nsm = ggml_cuda_info().devices[id].nsm;
+    const int warp_size_host = ggml_cuda_info().devices[id].warp_size;
+
+    const int nthreads       = ggml_cuda_fattn_mma_get_nthreads      (DKQ, DV, ncols, cc);
+    const int nwarps         = nthreads / warp_size_host;
+    const int nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, cc);
+    const int nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
+    const int nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
+    const int nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
+    const bool Q_in_reg      = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
+    const int nstages        = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, cc);
+    const int cols_per_warp  = std::min(ncols, get_cols_per_warp(cc));
+
+    constexpr int DKQp = GGML_PAD(DKQ, 16);
+    const bool swz = ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols, cc);
+    const int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
+    const int stride_tile_V = swz ? nbatch_V2 : nbatch_V2 + 4;
+    const size_t nbytes_shared_KV_1stage = nbatch_fa            * std::max(stride_tile_K, stride_tile_V) * sizeof(half2);
+    const size_t nbytes_shared_KV_2stage = nbatch_fa            *         (stride_tile_K + stride_tile_V) * sizeof(half2);
+    const size_t nbytes_shared_Q         = ncols                * (DKQp/2 + 4)                            * sizeof(half2);
+    const size_t nbytes_shared_mask      = ncols1               * (nbatch_fa/2 + 4)                       * sizeof(half2);
+    const size_t nbytes_shared_combine   = nwarps*cols_per_warp * (nbatch_combine + 4)                    * sizeof(half2);
+    const size_t nbytes_shared_KV        = nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage;
+    const size_t nbytes_shared_total     = std::max(nbytes_shared_combine, Q_in_reg ?
+        std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask) :
+                 nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask);
+
+    fattn_kernel_t fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, true, GGML_TYPE_F16, GGML_TYPE_F16>;
+#if !defined(GGML_USE_MUSA)
+    static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
+    if (!shared_memory_limit_raised[id]) {
+        CUDA_CHECK(cudaFuncSetAttribute(
+            reinterpret_cast<ggml_cuda_fattn_kernel_attr_ptr_t>(fattn_kernel),
+            cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+        shared_memory_limit_raised[id] = true;
+    }
+#endif
+
+    const int ntiles_x     = (Q->ne[1] + ncols1 - 1) / ncols1;
+    const int gqa_ratio    = Q->ne[2] / K->ne[2];
+    const int ntiles_z_gqa = (gqa_ratio + ncols2 - 1) / ncols2;
+    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+
+    const dim3 block_dim(warp_size_host, nwarps, 1);
+    int max_blocks_per_sm = 1;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared_total));
+    GGML_ASSERT(max_blocks_per_sm > 0);
+
+    const int ntiles_KV = (n_kv_max + nbatch_fa - 1) / nbatch_fa;
+    const int max_blocks = max_blocks_per_sm * nsm;
+    bool use_stream_k = false;
+    {
+        const int tiles_nwaves = (ntiles_dst + max_blocks - 1) / max_blocks;
+        const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks * tiles_nwaves);
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+            use_stream_k = true;
+        } else if (amd_wmma_available(cc) && DKQ == 64) {
+            use_stream_k = true;
+        } else {
+            use_stream_k = tiles_efficiency_percent < 75;
+        }
+    }
+
+    dim3 blocks_num(ntiles_dst, 1, 1);
+    if (use_stream_k) {
+        const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV * ntiles_dst);
+        const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;
+        const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
+            ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
+            : 100;
+        blocks_num.x = efficiency_loss_percent <= 5 ? nblocks_stream_k_rounded : nblocks_stream_k_raw;
+    }
+
+    ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
+    if (ntiles_dst % blocks_num.x != 0) {
+        dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
+    }
+
+    float scale = 1.0f;
+    float max_bias = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    const uint32_t n_head      = Q->ne[2];
+    const uint32_t n_head_log2 = 1u << uint32_t(floorf(log2f(float(n_head))));
+    const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
+    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+    const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
+
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, nbytes_shared_total, main_stream);
+    ggml_cuda_kernel_launch(fattn_kernel, launch_params,
+        (const float2 *) Q->data,
+        (const char *) K->data,
+        (const char *) V->data,
+        mask ? ((const half *) mask->data) : nullptr,
+        (const float *) nullptr,
+        precomputed_kv_max,
+        (const int *) nullptr,
+        (float *) dst->data, dst_tmp_meta.ptr,
+        body_meta ? (float2 *) body_meta->data : nullptr,
+        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+        Q->ne[0], ne01, Q->ne[2], Q->ne[3],
+        int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+        K->ne[0], n_kv_max, K->ne[2], K->ne[3],
+        int32_t(K->nb[1] / sizeof(half2)), int32_t(K->nb[2] / sizeof(half2)), int64_t(K->nb[3] / sizeof(half2)),
+        int32_t(V->nb[1] / sizeof(half2)), int32_t(V->nb[2] / sizeof(half2)), int64_t(V->nb[3] / sizeof(half2)),
+        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        fattn_bias_indexed{nullptr, nullptr, 0, 0, 0}
+    );
+    CUDA_CHECK(cudaGetLastError());
+
+    if ((int)blocks_num.x % ntiles_dst == 0 && (int)blocks_num.x > ntiles_dst) {
+        const int nblocks_sk = (int)blocks_num.x;
+        const int bpt        = nblocks_sk / ntiles_dst;
+        const uint3 fd0 = init_fastdiv_values(ntiles_x * ntiles_z_gqa * K->ne[2]);
+        const uint3 fd1 = init_fastdiv_values(ntiles_x * ntiles_z_gqa);
+        const uint3 fd2 = init_fastdiv_values(ntiles_x);
+        const dim3 block_dim_combine(DV, 1, 1);
+        const dim3 blocks_num_combine = {(unsigned)ntiles_dst, ncols1, ncols2};
+        const ggml_cuda_kernel_launch_params fixup_params(blocks_num_combine, block_dim_combine, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>, fixup_params,
+            (float *) dst->data, dst_tmp_meta.ptr,
+            body_meta ? (float2 *) body_meta->data : nullptr,
+            Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
+            gqa_ratio, bpt, fd0, fd1, fd2);
+    } else if (ntiles_dst % blocks_num.x != 0) {
+        const int total_work = ntiles_KV * ntiles_dst;
+        const uint3 fd_k_j_z_ne12 = init_fastdiv_values(ntiles_KV * ntiles_x * ntiles_z_gqa * K->ne[2]);
+        const uint3 fd_k_j_z      = init_fastdiv_values(ntiles_KV * ntiles_x * ntiles_z_gqa);
+        const uint3 fd_k_j        = init_fastdiv_values(ntiles_KV * ntiles_x);
+        const uint3 fd_k          = init_fastdiv_values(ntiles_KV);
+        const dim3 block_dim_combine(DV, 1, 1);
+        const dim3 blocks_num_combine = {blocks_num.x, ncols1, ncols2};
+        const ggml_cuda_kernel_launch_params fixup_params(blocks_num_combine, block_dim_combine, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_general<DV, ncols1, ncols2>, fixup_params,
+            (float *) dst->data, dst_tmp_meta.ptr,
+            body_meta ? (float2 *) body_meta->data : nullptr,
+            Q->ne[1], Q->ne[2], gqa_ratio, total_work,
+            fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap>
 static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
         ggml_backend_cuda_context & ctx,
@@ -490,8 +655,6 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
         const int chunk_len = plan.n_kv;
         const dim3 dequant_grid((uint32_t) chunk_len, (uint32_t) plan.n_kv_heads, (uint32_t) plan.n_stream);
         ggml_cuda_kernel_launch_params dequant_params(dequant_grid, dequant_block, 0, stream);
-        ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
-            k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(), 0, chunk_len, plan.n_kv_heads);
 
         const char * mask_data = mask ? (const char *) mask->data : nullptr;
         if (Q->ne[1] >= 512) {
@@ -534,18 +697,35 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
                         aligned &= Q->nb[d] % 16 == 0 && mask->nb[d] % 16 == 0;
                     }
 
-                    // The unpacked window has ordinary F16 strides. Use the stock sparse
-                    // kernel only when the mask and sparse bound also satisfy its contract.
+                    // The unpacked window has ordinary F16 strides. Compact the sparse
+                    // mask first so dequant_kernel can skip fully masked KV rows.
                     ggml_tensor body = *dst;
                     body.src[1] = &k_win;
                     body.src[2] = &v_win;
                     if (aligned && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, &body, ncols1, ncols2)) {
-                        ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_F16, GGML_TYPE_F16>(
-                            ctx, &body);
+                        const int32_t n_kv_max_query = ggml_get_op_params_i32(dst, 4);
+                        const int32_t n_kv_max = (int32_t) std::min<int64_t>(chunk_len, int64_t(ncols1) * n_kv_max_query);
+                        const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
+                        const int active_words = (chunk_len + 31) / 32;
+                        ggml_cuda_pool_alloc<int32_t> kv_max_buf(pool, size_t(n_kv_max) * n_lists + n_lists);
+                        ggml_cuda_pool_alloc<uint32_t> active_row_bits(pool, size_t(mask->ne[3]) * active_words);
+                        ggml_cuda_flash_attn_ext_compact_mask_active(
+                            mask, kv_max_buf.get(), kv_max_buf.get() + size_t(n_kv_max) * n_lists,
+                            active_row_bits.get(), Q->ne[1], ncols1, n_kv_max, stream);
+                        ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
+                            k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
+                            0, chunk_len, plan.n_kv_heads,
+                            active_row_bits.get(), active_words, (int) mask->ne[3]);
+                        ggml_cuda_fattn_kvarn_launch_sparse_f16<DKQ, DV, ncols1, ncols2>(
+                            ctx, &body, kv_max_buf.get(), n_kv_max);
                         return true;
                     }
                 }
             }
+
+            ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
+                k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
+                0, chunk_len, plan.n_kv_heads, (const uint32_t *) nullptr, 0, 0);
 
             fattn_kernel_t f16_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, false,
                 GGML_TYPE_F16, GGML_TYPE_F16, false>;
@@ -565,6 +745,10 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
             dst->src[2] = orig_v;
             return true;
         }
+
+        ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
+            k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
+            0, chunk_len, plan.n_kv_heads, (const uint32_t *) nullptr, 0, 0);
 
         ggml_cuda_pool_alloc<float2> partial(pool, partial_fixup_f2);
         ggml_cuda_kernel_launch_params partial_params(partial_grid, partial_block, nbytes_shared_total, stream);
@@ -622,13 +806,18 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
             ggml_cuda_pool_alloc<float2> acc_meta_alloc(pool);
             float2 * const acc_meta_ptr = dst_meta != nullptr ? dst_meta : (acc_meta_alloc.alloc(n_rows), acc_meta_alloc.get());
 
+            const int32_t n_kv_max_query = ggml_get_op_params_i32(dst, 4);
+            const int32_t n_kv_max_cap = (int32_t) std::min<int64_t>(window_chunk, int64_t(ncols1) * n_kv_max_query);
+            const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
+            const int active_words_cap = (window_chunk + 31) / 32;
+            ggml_cuda_pool_alloc<int32_t> kv_max_buf(pool, size_t(n_kv_max_cap) * n_lists + n_lists);
+            ggml_cuda_pool_alloc<uint32_t> active_row_bits(pool, size_t(mask->ne[3]) * active_words_cap);
+
             bool init = true;
             for (int chunk_begin = 0; chunk_begin < plan.n_kv; chunk_begin += window_chunk) {
                 const int chunk_len = std::min(window_chunk, plan.n_kv - chunk_begin);
                 const dim3 dequant_grid((uint32_t) chunk_len, (uint32_t) plan.n_kv_heads, (uint32_t) plan.n_stream);
                 ggml_cuda_kernel_launch_params dequant_params(dequant_grid, dequant_block, 0, stream);
-                ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
-                    k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(), chunk_begin, chunk_len, plan.n_kv_heads);
 
                 CUDA_CHECK(cudaMemsetAsync(chunk_meta.get(), 0, (size_t) n_rows * sizeof(float2), stream));
 
@@ -697,8 +886,25 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
                 body.view_src = nullptr;
                 body.view_offs = 0;
 
-                ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_F16, GGML_TYPE_F16>(
-                    ctx, &body);
+                if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, &body, ncols1, ncols2)) {
+                    const int32_t n_kv_max_win = (int32_t) std::min<int64_t>(chunk_len, int64_t(ncols1) * n_kv_max_query);
+                    const int active_words_win = (chunk_len + 31) / 32;
+                    ggml_cuda_flash_attn_ext_compact_mask_active(
+                        &mask_win, kv_max_buf.get(), kv_max_buf.get() + size_t(n_kv_max_win) * n_lists,
+                        active_row_bits.get(), Q->ne[1], ncols1, n_kv_max_win, stream);
+                    ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
+                        k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
+                        chunk_begin, chunk_len, plan.n_kv_heads,
+                        active_row_bits.get(), active_words_win, (int) mask_win.ne[3]);
+                    ggml_cuda_fattn_kvarn_launch_sparse_f16<DKQ, DV, ncols1, ncols2>(
+                        ctx, &body, kv_max_buf.get(), n_kv_max_win);
+                } else {
+                    ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
+                        k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
+                        chunk_begin, chunk_len, plan.n_kv_heads, (const uint32_t *) nullptr, 0, 0);
+                    ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_F16, GGML_TYPE_F16>(
+                        ctx, &body);
+                }
 
                 const dim3 norm_merge_grid((uint32_t) n_rows, 1, 1);
                 ggml_cuda_kernel_launch_params norm_merge_params(norm_merge_grid, merge_block, 0, stream);
@@ -720,7 +926,8 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
         const dim3 dequant_grid((uint32_t) chunk_len, (uint32_t) plan.n_kv_heads, (uint32_t) plan.n_stream);
         ggml_cuda_kernel_launch_params dequant_params(dequant_grid, dequant_block, 0, stream);
         ggml_cuda_kernel_launch(dequant_kernel, dequant_params,
-            k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(), chunk_begin, chunk_len, plan.n_kv_heads);
+            k_desc.get(), v_desc.get(), k_f16.get(), v_f16.get(),
+            chunk_begin, chunk_len, plan.n_kv_heads, (const uint32_t *) nullptr, 0, 0);
 
         const char * mask_data = mask ? (const char *) mask->data + (size_t) chunk_begin * mask->nb[0] : nullptr;
         ggml_cuda_kernel_launch_params partial_params(partial_grid, partial_block, nbytes_shared_total, stream);
