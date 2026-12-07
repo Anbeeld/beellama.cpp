@@ -125,41 +125,45 @@ static __global__ void k_flash_attn_ext_tail_pack_q_mask(
         int mask_stride, int tail_stride, int q_max, int n_active,
         size_t q_nb1, size_t q_nb2, size_t q_nb3,
         size_t m_nb1, size_t m_nb3) {
-    const size_t n_q = size_t(d)*q_max*n_head*n_active;
-    for (size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
-            i < n_q; i += size_t(blockDim.x)*gridDim.x) {
-        size_t rem = i;
-        const int id = int(rem % d); rem /= d;
-        const int iq_packed = int(rem % q_max); rem /= q_max;
-        const int ih = int(rem % n_head); rem /= n_head;
-        const int ia = int(rem);
-        const int iq_global = query_order[ia*q_max + iq_packed];
-        float value = 0.0f;
-        if (iq_global >= 0 && iq_global < n_query*n_stream) {
-            const int is = iq_global/n_query;
-            const int iq = iq_global - is*n_query;
-            value = *reinterpret_cast<const float *>(reinterpret_cast<const char *>(q) +
-                size_t(id)*sizeof(float) + size_t(iq)*q_nb1 + size_t(ih)*q_nb2 + size_t(is)*q_nb3);
+    if (q_packed != nullptr) {
+        const size_t n_q = size_t(d)*q_max*n_head*n_active;
+        for (size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+                i < n_q; i += size_t(blockDim.x)*gridDim.x) {
+            size_t rem = i;
+            const int id = int(rem % d); rem /= d;
+            const int iq_packed = int(rem % q_max); rem /= q_max;
+            const int ih = int(rem % n_head); rem /= n_head;
+            const int ia = int(rem);
+            const int iq_global = query_order[ia*q_max + iq_packed];
+            float value = 0.0f;
+            if (iq_global >= 0 && iq_global < n_query*n_stream) {
+                const int is = iq_global/n_query;
+                const int iq = iq_global - is*n_query;
+                value = *reinterpret_cast<const float *>(reinterpret_cast<const char *>(q) +
+                    size_t(id)*sizeof(float) + size_t(iq)*q_nb1 + size_t(ih)*q_nb2 + size_t(is)*q_nb3);
+            }
+            q_packed[i] = value;
         }
-        q_packed[i] = value;
     }
 
-    const size_t n_m = size_t(tail_stride)*q_max*n_active;
-    for (size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
-            i < n_m; i += size_t(blockDim.x)*gridDim.x) {
-        size_t rem = i;
-        const int it = int(rem % tail_stride); rem /= tail_stride;
-        const int iq_packed = int(rem % q_max); rem /= q_max;
-        const int ia = int(rem);
-        const int iq_global = query_order[ia*q_max + iq_packed];
-        half value = __float2half(-INFINITY);
-        if (iq_global >= 0 && iq_global < n_query*n_stream && it < mask_stride) {
-            const int is = iq_global/n_query;
-            const int iq = iq_global - is*n_query;
-            value = *reinterpret_cast<const half *>(reinterpret_cast<const char *>(mask) +
-                size_t(it)*sizeof(half) + size_t(iq)*m_nb1 + size_t(is)*m_nb3);
+    if (mask_packed != nullptr) {
+        const size_t n_m = size_t(tail_stride)*q_max*n_active;
+        for (size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+                i < n_m; i += size_t(blockDim.x)*gridDim.x) {
+            size_t rem = i;
+            const int it = int(rem % tail_stride); rem /= tail_stride;
+            const int iq_packed = int(rem % q_max); rem /= q_max;
+            const int ia = int(rem);
+            const int iq_global = query_order[ia*q_max + iq_packed];
+            half value = __float2half(-INFINITY);
+            if (iq_global >= 0 && iq_global < n_query*n_stream && it < mask_stride) {
+                const int is = iq_global/n_query;
+                const int iq = iq_global - is*n_query;
+                value = *reinterpret_cast<const half *>(reinterpret_cast<const char *>(mask) +
+                    size_t(it)*sizeof(half) + size_t(iq)*m_nb1 + size_t(is)*m_nb3);
+            }
+            mask_packed[i] = value;
         }
-        mask_packed[i] = value;
     }
 }
 
@@ -576,10 +580,15 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
             indexed_small ? 1 : kt_elements*ggml_type_size(kt->type));
     ggml_cuda_pool_alloc<uint8_t> vt_alloc(pool,
             indexed_small ? 1 : vt_elements*ggml_type_size(vt->type));
+    const bool identity_q = (n_active == 1 && n_stream == 1 && q_max == n_query);
+    const bool alias_q = identity_q;
+    const bool alias_mask = identity_q && tail_stride == compute_stride &&
+            mt->type == GGML_TYPE_F16 && mt->ne[1] == q_max && mt->ne[2] == 1 && mt->ne[3] == 1 &&
+            mt->nb[0] == sizeof(half) && ggml_is_contiguous(mt);
     ggml_cuda_pool_alloc<float> q_alloc(pool,
-            indexed_small && !body_packed ? 1 : q_elements);
+            ((indexed_small && !body_packed) || alias_q) ? 1 : q_elements);
     ggml_cuda_pool_alloc<half> mask_alloc(pool,
-            indexed_small && !body_packed ? 1 : mask_elements);
+            (indexed_small || alias_mask) ? 1 : mask_elements);
     ggml_cuda_pool_alloc<uint8_t> kb_alloc(pool);
     ggml_cuda_pool_alloc<uint8_t> vb_alloc(pool);
     ggml_cuda_pool_alloc<half> body_mask_alloc(pool);
@@ -660,11 +669,17 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
             vt_current ? vt_current->nb[2] : 0);
     }
     if (!indexed_small || body_packed) {
-        k_flash_attn_ext_tail_pack_q_mask<<<blocks_for(std::max(q_elements, mask_elements)), threads, 0, ctx.stream()>>>(
-            (const float *) q->data, (const half *) mt->data, (const int32_t *) qo->data,
-            q_alloc.get(), mask_alloc.get(), d_k, n_query, n_head, n_stream,
-            tail_stride, compute_stride, q_max, n_active,
-            q->nb[1], q->nb[2], q->nb[3], mt->nb[1], mt->nb[3]);
+        const bool need_pack_q = !alias_q;
+        const bool need_pack_m = !indexed_small && !alias_mask;
+        if (need_pack_q || need_pack_m) {
+            const size_t pack_elements = std::max(need_pack_q ? q_elements : 0, need_pack_m ? mask_elements : 0);
+            k_flash_attn_ext_tail_pack_q_mask<<<blocks_for(pack_elements), threads, 0, ctx.stream()>>>(
+                (const float *) q->data, (const half *) mt->data, (const int32_t *) qo->data,
+                need_pack_q ? q_alloc.get() : nullptr, need_pack_m ? mask_alloc.get() : nullptr,
+                d_k, n_query, n_head, n_stream,
+                tail_stride, compute_stride, q_max, n_active,
+                q->nb[1], q->nb[2], q->nb[3], mt->nb[1], mt->nb[3]);
+        }
     }
     if (body_packed && !tail_bodyless) {
         k_flash_attn_ext_tail_pack_body_rows<<<blocks_for(kb_packed_bytes), threads, 0, ctx.stream()>>>(
@@ -683,8 +698,10 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
     CUDA_CHECK(cudaGetLastError());
 
     ggml_tensor q_packed = *q;
-    q_packed.data = q_alloc.get();
-    ggml_cuda_tail_make_contiguous(q_packed, d_k, q_max, n_head, n_active, sizeof(float));
+    if (!alias_q) {
+        q_packed.data = q_alloc.get();
+        ggml_cuda_tail_make_contiguous(q_packed, d_k, q_max, n_head, n_active, sizeof(float));
+    }
     ggml_tensor k_packed = *kt;
     k_packed.data = kt_alloc.get();
     ggml_cuda_tail_make_contiguous(k_packed, d_k, compute_stride, n_head_k, n_active, ggml_type_size(kt->type));
@@ -692,8 +709,10 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
     v_packed.data = vt_alloc.get();
     ggml_cuda_tail_make_contiguous(v_packed, d_v, compute_stride, n_head_v, n_active, ggml_type_size(vt->type));
     ggml_tensor mask_packed = *mt;
-    mask_packed.data = mask_alloc.get();
-    ggml_cuda_tail_make_contiguous(mask_packed, compute_stride, q_max, 1, n_active, sizeof(half));
+    if (!alias_mask) {
+        mask_packed.data = mask_alloc.get();
+        ggml_cuda_tail_make_contiguous(mask_packed, compute_stride, q_max, 1, n_active, sizeof(half));
+    }
 
     ggml_tensor body_meta = *qo;
     body_meta.type = GGML_TYPE_F32;
@@ -728,7 +747,17 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
     body_pass.view_src = nullptr;
     body_pass.view_offs = 0;
     ggml_cuda_pool_alloc<uint8_t> body_alloc(pool);
-    if (!tail_bodyless) {
+    bool body_in_place = !body_packed && !tail_bodyless &&
+            dst->view_src == nullptr && ggml_is_contiguous(dst);
+    if (body_in_place) {
+        body_pass.data = dst->data;
+        const size_t body_req = ggml_cuda_flash_attn_ext_get_alloc_size(ctx.device, &body_pass);
+        const size_t dst_cap  = ggml_cuda_flash_attn_ext_get_alloc_size(ctx.device, dst);
+        if (body_req > dst_cap) {
+            body_in_place = false;
+        }
+    }
+    if (!tail_bodyless && !body_in_place) {
         const size_t body_alloc_size = ggml_cuda_tail_pass_alloc_size(ctx, body_pass);
         body_alloc.alloc(body_alloc_size);
         body_pass.data = body_alloc.get();
