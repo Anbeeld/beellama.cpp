@@ -1007,10 +1007,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                         ggml_tensor * tail_args[] = {
                             raw_tail, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs, bias_read_idxs,
                         };
+                        static char tail_mask_op_id[] = "ggml_internal_qsa_tail_mask";
                         ggml_tensor * tail_cand = ggml_custom_4d(
                             ctx0, raw_tail->type,
                             raw_tail->ne[0], raw_tail->ne[1], raw_tail->ne[2], raw_tail->ne[3],
-                            tail_args, 6, nullptr, 0, (void *) "ggml_internal_qsa_tail_mask");
+                            tail_args, 6, nullptr, 0, tail_mask_op_id);
                         const int32_t n_kv_i32 = (int32_t) inp_kpool->n_kv;
                         std::memcpy(&tail_cand->op_params[GGML_INTERNAL_OP_PARAMS], &n_kv_i32, sizeof(n_kv_i32));
                         if (ggml_backend_dev_supports_op(model.dev_layer(il), tail_cand)) {
@@ -1018,9 +1019,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                             if (cparams.causal_attn && hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
                                     !hparams.use_alibi && kq_mask_body->ne[3] == 1 &&
                                     (kvarn_ctx == nullptr || !kvarn_ctx->uses_compact_read_indices())) {
+                                static char body_mask_op_id[] = "ggml_internal_qsa_body_mask";
                                 ggml_tensor * body_cand = ggml_custom_4d(
                                     ctx0, type_mask, inp_kpool->n_kv, n_tokens, 1, 1,
-                                    tail_args, 6, nullptr, 0, (void *) "ggml_internal_qsa_body_mask");
+                                    tail_args, 6, nullptr, 0, body_mask_op_id);
                                 if (ggml_backend_dev_supports_op(model.dev_layer(il), body_cand)) {
                                     *kq_mask_tail_out = tail_cand;
                                     *body_mask_merged_out = true;
