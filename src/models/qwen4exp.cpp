@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1620,13 +1621,36 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    // Vulkan prefill otherwise materializes four copies of the input with im2col
+    // and launches a tiled matmul for a single output row per channel.
+    const auto dev = w->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) : nullptr;
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    ggml_tensor * conv_out = nullptr;
+    if (n_seq_tokens > 1 && kern == 4 && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) &&
+            reg && std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0) {
+        for (int64_t k = 0; k < kern; ++k) {
+            ggml_tensor * shifted = ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
+                    padded->nb[1], padded->nb[2], k * dil * padded->nb[0]);
+            shifted = ggml_cont(ctx0, ggml_transpose(ctx0, shifted));
+
+            // Weights are [kern, 1, hc_dim]. Broadcast one tap over tokens and sequences.
+            ggml_tensor * wk = ggml_view_2d(ctx0, w, 1, hc_dim, w->nb[2], k * w->nb[0]);
+            wk = ggml_reshape_1d(ctx0, ggml_cont(ctx0, wk), hc_dim);
+            if (wk->type != GGML_TYPE_F32) {
+                wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);
+            }
+            ggml_tensor * term = ggml_mul(ctx0, shifted, wk);
+            conv_out = conv_out ? ggml_add(ctx0, conv_out, term) : term;
+        }
+    } else {
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    }
 
     conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
