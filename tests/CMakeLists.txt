@@ -728,7 +728,7 @@ if (LLAMA_BUILD_SERVER)
 
     llama_build_and_test(test-server-prompt-checkpoint.cpp)
     target_include_directories(test-server-prompt-checkpoint PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
-    target_link_libraries(test-server-prompt-checkpoint PRIVATE server-context)
+    target_link_libraries(test-server-prompt-checkpoint PRIVATE server-context cpp-httplib)
 
     # input-marking-aware prompt tokenization (prompt_parts) regression tests;
     # needs a vocab-only GGUF (the qwen2 vocab provides the control special

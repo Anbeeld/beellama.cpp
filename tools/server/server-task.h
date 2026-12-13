@@ -29,6 +29,24 @@ static inline bool server_speculative_rollback_requires_checkpoint(
           (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && proposed_rollback > max_rollback);
 }
 
+// An oversized verification batch can leave no recurrent snapshots, even
+// when just one token was rejected. Full acceptance includes a bonus token.
+static inline bool server_speculative_needs_replay(
+        bool checkpoint_required, size_t n_draft, size_t n_returned) {
+    return checkpoint_required && n_returned <= n_draft;
+}
+
+// A guard can end acceptance on the final replay token. Decode only the
+// prefix and accept that exact token as the bonus to avoid replaying forever.
+static inline llama_token server_speculative_take_guard_token(llama_tokens & accepted, bool guard_fired) {
+    if (!guard_fired || accepted.size() <= 1) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const llama_token token = accepted.back();
+    accepted.pop_back();
+    return token;
+}
+
 static inline llama_pos server_speculative_draft_rollback_p0(
         llama_pos checkpoint_position, llama_pos target_pos_max) {
     return checkpoint_position > 0 ? checkpoint_position : target_pos_max + 1;

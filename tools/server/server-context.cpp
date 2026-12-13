@@ -108,6 +108,7 @@ static std::vector<llama_token> server_accept_replay(
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
         const llama_tokens & draft,
+        llama_token guard_token,
         const common_sampler_accept_callback & on_accept) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
 
@@ -124,7 +125,8 @@ static std::vector<llama_token> server_accept_replay(
         }
     }
 
-    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    const llama_token sampled = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    const llama_token id = guard_token == LLAMA_TOKEN_NULL ? sampled : guard_token;
     const auto info = common_sampler_accept_with_info(smpl, id, true);
     result.push_back(id);
     if (on_accept) {
@@ -144,6 +146,7 @@ static std::vector<llama_token> server_sample_and_accept_synth(
         const std::vector<double> & synth_probs,
         std::mt19937 & rng,
         bool is_replay,
+        llama_token guard_token,
         const common_sampler_accept_callback & on_accept) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
     GGML_ASSERT(synth_probs.size() >= draft.size());
@@ -167,7 +170,7 @@ static std::vector<llama_token> server_sample_and_accept_synth(
         if (accept && (is_replay || !llama_vocab_is_eog(vocab, draft[i]))) {
             // synthetic draft tokens do not advance grammar or reasoning state
             // the last replay token is from the target and must advance both
-            const bool is_replay_target = is_replay && i + 1 == draft.size();
+            const bool is_replay_target = is_replay && guard_token == LLAMA_TOKEN_NULL && i + 1 == draft.size();
             if (is_replay_target) {
                 if (!accept_target(draft[i])) {
                     return result;
@@ -184,7 +187,7 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
-    (void) accept_target(id);
+    (void) accept_target(guard_token == LLAMA_TOKEN_NULL ? id : guard_token);
 
     return result;
 }
@@ -380,6 +383,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    llama_token spec_guard_token = LLAMA_TOKEN_NULL;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -590,6 +594,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_guard_token = LLAMA_TOKEN_NULL;
         adaptive_cycle_start_us = 0;
 
         n_prompt_tokens_cache = 0;
@@ -5804,9 +5809,10 @@ private:
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay, on_accept);
+                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay, slot.spec_guard_token, on_accept);
                 } else if (slot.spec_is_replay) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, on_accept);
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                            slot.spec_guard_token, on_accept);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, on_accept);
                 } else {
@@ -5817,51 +5823,46 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+                if (server_speculative_needs_replay(may_restore_target, n_draft, accepted.size())) {
+                    const bool use_ckpt_dft = slot.draft_owns_state && server_speculative_rollback_requires_checkpoint(
+                            ctx_dft_seq_rm_type, common_context_seq_rm_max_rollback(ctx_dft), n_draft);
+                    if (trace > 0) {
+                        SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
+                    }
 
-                const bool use_ckpt_tgt = server_speculative_rollback_requires_checkpoint(
-                        ctx_tgt_seq_rm_type, target_rollback_limit, n_rollback);
-                const bool use_ckpt_dft = slot.draft_owns_state && server_speculative_rollback_requires_checkpoint(
-                        ctx_dft_seq_rm_type, common_context_seq_rm_max_rollback(ctx_dft), n_rollback);
+                    // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                    const bool guard_fired = slot.loop_guard_interventions != loop_guard_interventions_save ||
+                            (has_next_token_save && !slot.has_next_token);
+                    slot.spec_guard_token = server_speculative_take_guard_token(accepted, guard_fired);
+                    slot.spec_is_replay = true;
+                    slot.spec_draft = std::move(accepted);
 
-                // check for partial draft acceptance
-                if (n_rollback > 0) {
-                    if (use_ckpt_tgt) {
-                        if (trace > 0) {
-                            SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
-                        }
+                    const auto & ckpt = slot.spec_ckpt;
 
-                        // partial acceptance is not supported by the context -> truncate the draft and restore the state
-                        slot.spec_is_replay = true;
-                        slot.spec_draft = std::move(accepted);
+                    SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        const auto & ckpt = slot.spec_ckpt;
-
-                        SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
-
-                        if (!restore_checkpoint_transaction(
-                                    slot, ckpt, slot.ctx_tgt, slot.draft_owns_state ? slot.ctx_dft : nullptr,
-                                    true, use_ckpt_dft, true)) {
-                            SLT_ERR(slot, "%s", "failed to restore speculative checkpoint transaction\n");
-                            slot.release();
-                            return;
-                        }
-
-                        slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
-
-                        slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
-                        slot.loop_guard = loop_guard_save;
-                        slot.loop_guard_interventions = loop_guard_interventions_save;
-                        slot.loop_guard_event = loop_guard_event_save;
-                        slot.reasoning_output_tokens = reasoning_output_tokens_save;
-                        slot.visible_output_tokens = visible_output_tokens_save;
-                        slot.has_next_token = has_next_token_save;
-                        slot.stop = stop_save;
-                        slot.stop_detail = stop_detail_save;
-
+                    if (!restore_checkpoint_transaction(
+                                slot, ckpt, slot.ctx_tgt, slot.draft_owns_state ? slot.ctx_dft : nullptr,
+                                true, use_ckpt_dft, true)) {
+                        SLT_ERR(slot, "%s", "failed to restore speculative checkpoint transaction\n");
+                        slot.release();
                         return;
                     }
+
+                    slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+
+                    slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                    common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                    slot.loop_guard = loop_guard_save;
+                    slot.loop_guard_interventions = loop_guard_interventions_save;
+                    slot.loop_guard_event = loop_guard_event_save;
+                    slot.reasoning_output_tokens = reasoning_output_tokens_save;
+                    slot.visible_output_tokens = visible_output_tokens_save;
+                    slot.has_next_token = has_next_token_save;
+                    slot.stop = stop_save;
+                    slot.stop_detail = stop_detail_save;
+
+                    return;
                 }
 
                 if (trace > 0) {
@@ -5886,10 +5887,11 @@ private:
             const float verify_ms = (float) (t_now - t_verify_start) / 1000.0f;
 
             size_t n_accepted = ids.size() - 1;
-            if (slot.spec_is_replay && n_accepted > 0) {
+            if (slot.spec_is_replay && slot.spec_guard_token == LLAMA_TOKEN_NULL && n_accepted > 0) {
                 n_accepted--;
             }
             slot.spec_is_replay = false;
+            slot.spec_guard_token = LLAMA_TOKEN_NULL;
 
             slot.stats.update_gen_last();
 
