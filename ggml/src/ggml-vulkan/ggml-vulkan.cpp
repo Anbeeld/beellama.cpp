@@ -2862,6 +2862,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             const bool bf16_kv = fa.first.k_type == GGML_TYPE_BF16;
             const bool flip = (fa.first.flags & 64) != 0;
+            // Keep row-cache barriers and per-thread row arrays out of ordinary CM1 pipelines.
+            const bool kv_rows = (fa.first.flags & 512) != 0;
 
             const void * spv_data;
             size_t spv_size;
@@ -2874,8 +2876,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     spv_size = flash_attn_f32_f16_bf16_flip_cm1_len;
                     name = aligned ? "flash_attn_f32_bf16_aligned_flip_cm1" : "flash_attn_f32_bf16_flip_cm1";
                 } else {
-                    spv_data = flash_attn_f32_f16_bf16_cm1_data;
-                    spv_size = flash_attn_f32_f16_bf16_cm1_len;
+                    spv_data = kv_rows ? flash_attn_f32_f16_bf16_cm1_rows_data : flash_attn_f32_f16_bf16_cm1_data;
+                    spv_size = kv_rows ? flash_attn_f32_f16_bf16_cm1_rows_len  : flash_attn_f32_f16_bf16_cm1_len;
                     name = aligned ? "flash_attn_f32_bf16_aligned_cm1" : "flash_attn_f32_bf16_cm1";
                 }
 #else
@@ -2886,8 +2888,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 else        { spv_data = flash_attn_f32_f16_flip_f16acc_cm1_data; spv_size = flash_attn_f32_f16_flip_f16acc_cm1_len; }
                 name = aligned ? "flash_attn_f32_f16_aligned_flip_cm1" : "flash_attn_f32_f16_flip_cm1";
             } else {
-                if (f32acc) { spv_data = flash_attn_f32_f16_cm1_data;        spv_size = flash_attn_f32_f16_cm1_len; }
-                else        { spv_data = flash_attn_f32_f16_f16acc_cm1_data; spv_size = flash_attn_f32_f16_f16acc_cm1_len; }
+                if (f32acc) {
+                    spv_data = kv_rows ? flash_attn_f32_f16_cm1_rows_data : flash_attn_f32_f16_cm1_data;
+                    spv_size = kv_rows ? flash_attn_f32_f16_cm1_rows_len  : flash_attn_f32_f16_cm1_len;
+                } else {
+                    spv_data = kv_rows ? flash_attn_f32_f16_f16acc_cm1_rows_data : flash_attn_f32_f16_f16acc_cm1_data;
+                    spv_size = kv_rows ? flash_attn_f32_f16_f16acc_cm1_rows_len  : flash_attn_f32_f16_f16acc_cm1_len;
+                }
                 name = aligned ? "flash_attn_f32_f16_aligned_cm1" : "flash_attn_f32_f16_cm1";
             }
             ggml_vk_create_pipeline(device, fa.second, name, spv_size, spv_data, "main", 10,
@@ -10257,7 +10264,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
         pvsh = Br * osh_stride * pvsh_elem_size;
     }
 
-    const uint32_t kv_rows_sh = (params.kv_rows ? std::max(Bc, 128u) : 4u) * (uint32_t)sizeof(uint32_t);
+    const uint32_t kv_rows_sh = params.kv_rows ? std::max(Bc, 128u) * (uint32_t)sizeof(uint32_t) : 0;
 
     uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + kv_rows_sh + params.limit_occupancy_shmem * 16;
 

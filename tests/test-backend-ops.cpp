@@ -15992,6 +15992,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 256, 2, true, false, 0, 0,
             GGML_PREC_F32, type_KV.first, type_KV.second));
     }
+    // Qwen4 dense prefill with a mixed cache and a mask large enough for Vulkan's mask optimization.
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 1024, 64, true, false, 0, 0,
+        GGML_PREC_F32, GGML_TYPE_Q6_0, GGML_TYPE_Q4_0));
     // Query-specific exact tails: isolate the tail partial, then exercise the
     // FP32 global-softmax merge with a quantized body partial.
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {2, 1}, 256, 2, true, false, 0, 0,
