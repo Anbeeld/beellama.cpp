@@ -19,7 +19,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
-#include "../../src/llama-ext.h"
+#include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -108,6 +108,7 @@ static std::vector<llama_token> server_accept_replay(
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
         const llama_tokens & draft,
+        llama_token guard_token,
         const common_sampler_accept_callback & on_accept) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
 
@@ -124,7 +125,8 @@ static std::vector<llama_token> server_accept_replay(
         }
     }
 
-    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    const llama_token sampled = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    const llama_token id = guard_token == LLAMA_TOKEN_NULL ? sampled : guard_token;
     const auto info = common_sampler_accept_with_info(smpl, id, true);
     result.push_back(id);
     if (on_accept) {
@@ -144,6 +146,7 @@ static std::vector<llama_token> server_sample_and_accept_synth(
         const std::vector<double> & synth_probs,
         std::mt19937 & rng,
         bool is_replay,
+        llama_token guard_token,
         const common_sampler_accept_callback & on_accept) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
     GGML_ASSERT(synth_probs.size() >= draft.size());
@@ -167,7 +170,7 @@ static std::vector<llama_token> server_sample_and_accept_synth(
         if (accept && (is_replay || !llama_vocab_is_eog(vocab, draft[i]))) {
             // synthetic draft tokens do not advance grammar or reasoning state
             // the last replay token is from the target and must advance both
-            const bool is_replay_target = is_replay && i + 1 == draft.size();
+            const bool is_replay_target = is_replay && guard_token == LLAMA_TOKEN_NULL && i + 1 == draft.size();
             if (is_replay_target) {
                 if (!accept_target(draft[i])) {
                     return result;
@@ -184,7 +187,7 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
-    (void) accept_target(id);
+    (void) accept_target(guard_token == LLAMA_TOKEN_NULL ? id : guard_token);
 
     return result;
 }
@@ -226,8 +229,9 @@ struct server_batch {
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
         bool output;
         bool is_prompt; // for stats tracking
-        int32_t decision_order = 0;
-        int32_t decision_group = 0;
+        int32_t span = 0;
+        int32_t span_type = 0;
+        int32_t attn_scope = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
     };
     std::vector<token> tokens;
@@ -303,14 +307,15 @@ struct server_batch {
         tokens[idx].output = output;
     }
 
-    void set_decision_order(int32_t idx, int32_t order) {
+    void set_span(int32_t idx, int32_t span, int32_t type) {
         GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
-        tokens[idx].decision_order = order;
+        tokens[idx].span      = span;
+        tokens[idx].span_type = type;
     }
 
-    void set_decision_group(int32_t idx, int32_t group) {
+    void set_attn_scope(int32_t idx, int32_t scope) {
         GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
-        tokens[idx].decision_group = group;
+        tokens[idx].attn_scope = scope;
     }
 
     // render the sub-batch [off, off + n_tokens) into view, index i in view is index off + i here
@@ -326,8 +331,9 @@ struct server_batch {
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
             }
-            view.tokens.back().decision_order = t.decision_order;
-            view.tokens.back().decision_group = t.decision_group;
+            view.tokens.back().span       = t.span;
+            view.tokens.back().span_type  = t.span_type;
+            view.tokens.back().attn_scope = t.attn_scope;
         }
     }
 };
@@ -377,6 +383,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    llama_token spec_guard_token = LLAMA_TOKEN_NULL;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -587,6 +594,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_guard_token = LLAMA_TOKEN_NULL;
         adaptive_cycle_start_us = 0;
 
         n_prompt_tokens_cache = 0;
@@ -702,11 +710,22 @@ struct server_slot {
         return false;
     }
 
+    // set the span and attn scope of the last entry from prompt token i
+    void set_batch_decision(server_batch & batch, int32_t i) const {
+        const auto & decision = task->decision;
+        if (!decision.span.empty() && decision.span[i] != 0) {
+            batch.set_span(batch.size() - 1, decision.span[i], decision.span_types[decision.span[i] - 1]);
+        }
+        if (!decision.attn_scope.empty()) {
+            batch.set_attn_scope(batch.size() - 1, decision.attn_scope[i]);
+        }
+    }
+
     bool can_batch_with(server_slot & other_slot) const {
         GGML_ASSERT(task);
 
         // a joint decision head reads the whole batch
-        if (!task->decision.order.empty() || !other_slot.task->decision.order.empty()) {
+        if (!task->decision.span.empty() || !other_slot.task->decision.span.empty()) {
             return false;
         }
 
@@ -1984,7 +2003,8 @@ private:
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
-                /* force_pure_content    */ params_base.force_pure_content_parser
+                /* force_pure_content    */ params_base.force_pure_content_parser,
+                /* json_schema           */ params_base.sampling.json_schema
             };
 
             {
@@ -2944,9 +2964,12 @@ private:
                 return i >= 0 && i < (int32_t) idx.size() ? llama_get_embeddings_ith(slot.ctx_tgt, idx[i]) : nullptr;
             };
 
-            // joint head (decision model): the scores are the first rows
-            for (int32_t i = 0; i < decision.n_scores; i++) {
-                const float * embd = i < (int32_t) idx.size() ? llama_get_embeddings_ith(slot.ctx_tgt, idx[i]) : nullptr;
+            // joint head (decision model): one score per option span
+            for (size_t i = 0; i < decision.span_types.size(); i++) {
+                if (decision.span_types[i] != LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
+                    continue;
+                }
+                const float * embd = llama_get_embeddings_pool_span(slot.ctx_tgt, i + 1);
                 if (embd == nullptr) {
                     send_error(slot, "failed to get embeddings", ERROR_TYPE_SERVER);
                     return;
@@ -5076,7 +5099,8 @@ private:
                     // Structured chats already checkpoint user boundaries. Add
                     // periodic anchors only for raw/unstructured prompts, where
                     // no semantic edit boundary is available.
-                    const int64_t checkpoint_interval = spans.spans.empty() ?
+                    const int64_t checkpoint_interval =
+                            (spans.spans.empty() && slot.task->params.cache_prompt && !slot.task->is_stateless()) ?
                             server_prompt_checkpoint_interval(
                                     slot.n_ctx, params_base.n_ctx_checkpoints, checkpoint_min_step,
                                     prompt_reuse_alignment()) : 0;
@@ -5184,12 +5208,7 @@ private:
                             /* pos       = */ slot.prompt.tokens.pos_next(),
                             /* output    = */ slot.need_embd(),
                             /* is_prompt = */ true);
-                        if (!slot.task->decision.order.empty()) {
-                            batch.set_decision_order(batch.size() - 1, slot.task->decision.order[slot.prompt.n_tokens()]);
-                        }
-                        if (!slot.task->decision.group.empty()) {
-                            batch.set_decision_group(batch.size() - 1, slot.task->decision.group[slot.prompt.n_tokens()]);
-                        }
+                        slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
@@ -5362,12 +5381,7 @@ private:
                     /* output    = */ slot.need_embd(),
                     /* is_prompt = */ true);
                 GGML_ASSERT(add_ok);
-                if (!slot.task->decision.order.empty()) {
-                    batch.set_decision_order(batch.size() - 1, slot.task->decision.order[cur_token_idx]);
-                }
-                if (!slot.task->decision.group.empty()) {
-                    batch.set_decision_group(batch.size() - 1, slot.task->decision.group[cur_token_idx]);
-                }
+                slot.set_batch_decision(batch, cur_token_idx);
                 slot.prompt.tokens.push_back(cur_tok);
                 continue;
             }
@@ -5795,9 +5809,10 @@ private:
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay, on_accept);
-                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, on_accept);
+                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay, slot.spec_guard_token, on_accept);
+                } else if (slot.spec_is_replay) {
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                            slot.spec_guard_token, on_accept);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, on_accept);
                 } else {
@@ -5808,51 +5823,46 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+                if (server_speculative_needs_replay(may_restore_target, n_draft, accepted.size())) {
+                    const bool use_ckpt_dft = slot.draft_owns_state && server_speculative_rollback_requires_checkpoint(
+                            ctx_dft_seq_rm_type, common_context_seq_rm_max_rollback(ctx_dft), n_draft);
+                    if (trace > 0) {
+                        SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
+                    }
 
-                const bool use_ckpt_tgt = server_speculative_rollback_requires_checkpoint(
-                        ctx_tgt_seq_rm_type, target_rollback_limit, n_rollback);
-                const bool use_ckpt_dft = slot.draft_owns_state && server_speculative_rollback_requires_checkpoint(
-                        ctx_dft_seq_rm_type, common_context_seq_rm_max_rollback(ctx_dft), n_rollback);
+                    // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                    const bool guard_fired = slot.loop_guard_interventions != loop_guard_interventions_save ||
+                            (has_next_token_save && !slot.has_next_token);
+                    slot.spec_guard_token = server_speculative_take_guard_token(accepted, guard_fired);
+                    slot.spec_is_replay = true;
+                    slot.spec_draft = std::move(accepted);
 
-                // check for partial draft acceptance
-                if (n_rollback > 0) {
-                    if (use_ckpt_tgt) {
-                        if (trace > 0) {
-                            SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
-                        }
+                    const auto & ckpt = slot.spec_ckpt;
 
-                        // partial acceptance is not supported by the context -> truncate the draft and restore the state
-                        slot.spec_is_replay = true;
-                        slot.spec_draft = std::move(accepted);
+                    SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        const auto & ckpt = slot.spec_ckpt;
-
-                        SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
-
-                        if (!restore_checkpoint_transaction(
-                                    slot, ckpt, slot.ctx_tgt, slot.draft_owns_state ? slot.ctx_dft : nullptr,
-                                    true, use_ckpt_dft, true)) {
-                            SLT_ERR(slot, "%s", "failed to restore speculative checkpoint transaction\n");
-                            slot.release();
-                            return;
-                        }
-
-                        slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
-
-                        slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
-                        slot.loop_guard = loop_guard_save;
-                        slot.loop_guard_interventions = loop_guard_interventions_save;
-                        slot.loop_guard_event = loop_guard_event_save;
-                        slot.reasoning_output_tokens = reasoning_output_tokens_save;
-                        slot.visible_output_tokens = visible_output_tokens_save;
-                        slot.has_next_token = has_next_token_save;
-                        slot.stop = stop_save;
-                        slot.stop_detail = stop_detail_save;
-
+                    if (!restore_checkpoint_transaction(
+                                slot, ckpt, slot.ctx_tgt, slot.draft_owns_state ? slot.ctx_dft : nullptr,
+                                true, use_ckpt_dft, true)) {
+                        SLT_ERR(slot, "%s", "failed to restore speculative checkpoint transaction\n");
+                        slot.release();
                         return;
                     }
+
+                    slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+
+                    slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                    common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                    slot.loop_guard = loop_guard_save;
+                    slot.loop_guard_interventions = loop_guard_interventions_save;
+                    slot.loop_guard_event = loop_guard_event_save;
+                    slot.reasoning_output_tokens = reasoning_output_tokens_save;
+                    slot.visible_output_tokens = visible_output_tokens_save;
+                    slot.has_next_token = has_next_token_save;
+                    slot.stop = stop_save;
+                    slot.stop_detail = stop_detail_save;
+
+                    return;
                 }
 
                 if (trace > 0) {
@@ -5877,10 +5887,11 @@ private:
             const float verify_ms = (float) (t_now - t_verify_start) / 1000.0f;
 
             size_t n_accepted = ids.size() - 1;
-            if (slot.spec_is_replay && n_accepted > 0) {
+            if (slot.spec_is_replay && slot.spec_guard_token == LLAMA_TOKEN_NULL && n_accepted > 0) {
                 n_accepted--;
             }
             slot.spec_is_replay = false;
+            slot.spec_guard_token = LLAMA_TOKEN_NULL;
 
             slot.stats.update_gen_last();
 
@@ -6081,6 +6092,7 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->queue_tasks.terminate();
+    impl->queue_results.terminate();
 }
 
 llama_context * server_context::get_llama_context() const {
@@ -6630,7 +6642,7 @@ static json parse_tts_body(const server_http_req & req) {
             body[k] = std::stoll(body[k].get<std::string>());
         }
     }
-    for (const char * k : { "top_p", "temperature", "repeat_penalty", "speed", "loudness", "cfg_scale" }) {
+    for (const char * k : { "top_p", "temperature", "repeat_penalty", "repetition_penalty", "speed", "loudness", "cfg_scale" }) {
         if (body.contains(k) && body[k].is_string()) {
             body[k] = std::stof(body[k].get<std::string>());
         }

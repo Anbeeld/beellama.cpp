@@ -49,7 +49,11 @@ if (Test-Path $vcvarsPath) {
     Write-Host "[ENV] Activating MSVC via vcvarsall.bat x64"
     cmd /c "`"$vcvarsPath`" x64 > nul && set" | ForEach-Object {
         if ($_ -match "^(.*?)=(.*)$") {
-            Set-Item -Path "env:$($matches[1])" -Value $matches[2]
+            # Windows PowerShell removes an existing variable when assigned an empty string.
+            # Leave unchanged values alone, including empty Git config overrides.
+            if ([Environment]::GetEnvironmentVariable($matches[1]) -cne $matches[2]) {
+                Set-Item -LiteralPath "env:$($matches[1])" -Value $matches[2]
+            }
         }
     }
 } else {

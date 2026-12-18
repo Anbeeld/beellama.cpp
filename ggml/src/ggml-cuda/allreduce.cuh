@@ -27,3 +27,9 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+#if defined(_WIN32) && defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+bool ggml_cuda_ar_graph_eligible(const ggml_cuda_ar_pipeline * pipeline, const ggml_tensor * lhs, const ggml_tensor * rhs);
+bool ggml_cuda_ar_graph_prepare(ggml_cuda_ar_pipeline * pipeline, ggml_backend_t * backends);
+void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline * pipeline, int rank, uint32_t n_reductions);
+void ggml_cuda_ar_graph_reduce(ggml_cuda_ar_pipeline * pipeline, int rank, ggml_tensor * tensor, uint32_t remaining);
+#endif

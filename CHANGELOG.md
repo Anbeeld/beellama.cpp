@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.2
+
+- Updated the llama.cpp base to `a4e5552db` and ggml to 1.2.0. Inherited changes include Qwen4, MiniCPM5 MoE, and Apertus v1.5 model support, a fix for corrupted expert weights when converting GPT-OSS, and less repeated verification when the server replays a greedy checkpoint.
+- The RPC wire protocol is now 13.0.0. Use matching BeeLlama builds on the RPC client and server.
+- Qwen4 skips unnecessary ranking during short-context decoding. For long prompts, CUDA KVarN can skip fully masked KV rows across multiple attention windows. Vulkan avoids extra input copies during Qwen4 prompt processing.
+- CUDA tensor splitting reduces CPU waits and batches checkpoint reads. On Windows with two CUDA GPUs, set `GGML_CUDA_TENSOR_RANK_GRAPHS=1` to enable per-GPU graph capture on supported configurations. With an even split, `LLAMA_QWEN4_SHARD_OUTPUT=1` also lets Qwen4Exp split eligible Q8_0 output weights across both GPUs.
+- Fixed server replay when a partially accepted draft exceeds the recurrent rollback limit, including when mixing MTP with longer n-gram drafts. The server now skips periodic mid-prompt checkpoints for stateless requests and requests with `cache_prompt` disabled.
+- Fixed possible memory corruption and crashes when graph inputs outgrew their allocated buffers.
+- Fixed linker overflow when building HIP for multiple GPU architectures on Linux.
+
 ## v0.5.1
 
 - Updated the llama.cpp base to `918fe468d` and ggml to 1.1.1. Inherited changes include Inkling 2 and Inkling 2 Mini support with speculative drafting, indexed FlashAttention bias, `llama-quantize --target-size` and `--target-bpw`, and server prompt-cache fixes. `llama-perplexity` now honors `--chunks` with `--kl-divergence`.

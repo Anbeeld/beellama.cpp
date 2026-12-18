@@ -678,6 +678,7 @@ add_executable(test-meta-graph-reuse test-meta-graph-reuse.cpp)
 target_link_libraries(test-meta-graph-reuse PRIVATE ggml)
 llama_test(test-meta-graph-reuse)
 llama_test(test-meta-graph-reuse NAME test-meta-kvarn-graph-reuse ARGS kvarn)
+llama_test(test-meta-graph-reuse NAME test-meta-adjacent-arena-limit ARGS arena-cap)
 llama_test(test-meta-graph-reuse NAME test-meta-cuda-graph-reuse LABEL cuda ARGS cuda)
 llama_test(test-meta-graph-reuse NAME test-meta-kvarn-cuda-graph-reuse LABEL cuda ARGS kvarn-cuda)
 llama_build_and_test(test-kv-cache-placement.cpp ../src/llama-kv-cache-placement.cpp)
@@ -727,7 +728,7 @@ if (LLAMA_BUILD_SERVER)
 
     llama_build_and_test(test-server-prompt-checkpoint.cpp)
     target_include_directories(test-server-prompt-checkpoint PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
-    target_link_libraries(test-server-prompt-checkpoint PRIVATE server-context)
+    target_link_libraries(test-server-prompt-checkpoint PRIVATE server-context cpp-httplib)
 
     # input-marking-aware prompt tokenization (prompt_parts) regression tests;
     # needs a vocab-only GGUF (the qwen2 vocab provides the control special
@@ -916,7 +917,7 @@ add_test(NAME test-sinq-activation COMMAND test-sinq-activation)
 
 # Offline HF/native parity uses a tiny locally initialized Qwen3.5, never a downloaded model.
 if (GGML_CPU)
-    llama_build(test-sinq-activation-parity.cpp LINK llama ggml ggml-cpu)
+    llama_build(test-sinq-activation-parity.cpp LINK llama ggml)
     if (Python3_Interpreter_FOUND)
         add_test(NAME test-sinq-activation-parity COMMAND ${Python3_EXECUTABLE}
             ${PROJECT_SOURCE_DIR}/tests/test-sinq-activation-parity.py

@@ -535,55 +535,6 @@ static void print_usage(int /* argc */, char ** argv) {
         "'first-last' or 'first-last+step' or 'first-last*mult'.\n");
 }
 
-static ggml_type ggml_type_from_name(const std::string & s) {
-    if (s == "f16") {
-        return GGML_TYPE_F16;
-    }
-    if (s == "bf16") {
-        return GGML_TYPE_BF16;
-    }
-    if (s == "f8_e4m3") {
-        return GGML_TYPE_F8_E4M3;
-    }
-    if (s == "q8_0") {
-        return GGML_TYPE_Q8_0;
-    }
-    if (s == "q4_0") {
-        return GGML_TYPE_Q4_0;
-    }
-    if (s == "q4_1") {
-        return GGML_TYPE_Q4_1;
-    }
-    if (s == "q5_0") {
-        return GGML_TYPE_Q5_0;
-    }
-    if (s == "q5_1") {
-        return GGML_TYPE_Q5_1;
-    }
-    if (s == "q6_0") {
-        return GGML_TYPE_Q6_0;
-    }
-    if (s == "q6_1") {
-        return GGML_TYPE_Q6_1;
-    }
-    if (s == "q3_0") {
-        return GGML_TYPE_Q3_0;
-    }
-    if (s == "q3_1") {
-        return GGML_TYPE_Q3_1;
-    }
-    if (s == "q2_0") {
-        return GGML_TYPE_Q2_0S;
-    }
-    if (s == "q2_1") {
-        return GGML_TYPE_Q2_1;
-    }
-    if (s == "iq4_nl") {
-        return GGML_TYPE_IQ4_NL;
-    }
-    return GGML_TYPE_COUNT;
-}
-
 static int32_t kvarn_bits_from_cache_type(const std::string & value) {
     if (value == "kvarn2") {
         return 2;
@@ -655,7 +606,7 @@ static bench_cache_type bench_cache_type_from_name(const std::string & s) {
         return { kvarn_fallback_cache_type(kvarn_bits), kvarn_bits };
     }
 
-    return { ggml_type_from_name(s), 0 };
+    return { common_parse_kv_cache_type(s), 0 };
 }
 
 static void normalize_kvarn_cache_pair(bench_cache_type & key, bench_cache_type & value) {

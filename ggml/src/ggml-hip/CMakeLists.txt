@@ -132,6 +132,10 @@ if (CXX_IS_HIPCC)
     target_link_libraries(ggml-hip PRIVATE hip::device)
 else()
     set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE HIP)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Keep multi-architecture device bundles from pushing host relocations out of range.
+        target_compile_options(ggml-hip PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--offload-compress>)
+    endif()
 endif()
 
 if (GGML_STATIC)

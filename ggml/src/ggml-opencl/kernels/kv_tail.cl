@@ -27,27 +27,27 @@ constant char kv_iq4nl[16] = {
        1,   13,  25,  38,  53,  69,  89, 113,
 };
 
-inline float kv_load_half(global const uchar * p, ulong off) {
+static inline float kv_load_half(global const uchar * p, ulong off) {
     return (float) vload_half(0, (global const half *) (p + off));
 }
 
-inline void kv_store_half(global uchar * p, ulong off, float v) {
+static inline void kv_store_half(global uchar * p, ulong off, float v) {
     vstore_half_rte(v, 0, (global half *) (p + off));
 }
 
-inline uint kv_load_u32(global const uchar * p, ulong off) {
+static inline uint kv_load_u32(global const uchar * p, ulong off) {
     return (uint) p[off] | ((uint) p[off + 1] << 8) |
            ((uint) p[off + 2] << 16) | ((uint) p[off + 3] << 24);
 }
 
-inline void kv_store_u32(global uchar * p, ulong off, uint v) {
+static inline void kv_store_u32(global uchar * p, ulong off, uint v) {
     p[off] = (uchar) v;
     p[off + 1] = (uchar) (v >> 8);
     p[off + 2] = (uchar) (v >> 16);
     p[off + 3] = (uchar) (v >> 24);
 }
 
-inline int kv_block_size(int type) {
+static inline int kv_block_size(int type) {
     switch (type) {
         case KV_Q8_0:   return 34;
         case KV_Q4_0:   return 18;
@@ -65,7 +65,7 @@ inline int kv_block_size(int type) {
     }
 }
 
-inline float kv_dequant(
+static inline float kv_dequant(
         global const uchar * raw,
         global const uchar * q,
         global const uchar * qh,
@@ -149,7 +149,7 @@ inline float kv_dequant(
     }
 }
 
-inline uint kv_nearest_iq4(float x) {
+static inline uint kv_nearest_iq4(float x) {
     uint best = 0;
     float error = fabs(x - (float) kv_iq4nl[0]);
     for (uint i = 1; i < 16; ++i) {
@@ -162,7 +162,7 @@ inline uint kv_nearest_iq4(float x) {
     return best;
 }
 
-inline void kv_quantize_block(
+static inline void kv_quantize_block(
         global const float * x,
         global uchar * raw,
         global uchar * q,
@@ -327,16 +327,15 @@ kernel void kernel_kv_get_rows(
                                          i10*nb10 + i11*nb11 + i12*nb12);
     global uchar * dst_row = dst + dst_off + i10*nb1 + i11*nb2 + i12*nb3;
     global const uchar * src_row = raw + raw_off + r*nb01 + i11*nb02 + i12*nb03;
-    const ulong soa_row = ((ulong) i12*ne02 + i11)*ne01 + r;
-    const int nblk = ne00/32;
     for (int e = get_local_id(0); e < ne00; e += get_local_size(0)) {
         float value;
         if (src_type == KV_F32) value = *(global const float *) (src_row + 4*(ulong)e);
         else if (src_type == KV_F16 || src_type == KV_BF16) value = kv_load_half(src_row, 2*(ulong)e);
-        else if (layout) value = kv_dequant(raw, q, qh, d, m, raw_off, soa_row*nblk + e/32, e%32, src_type, layout);
-        else value = kv_dequant(raw, q, qh, d, m,
-                                raw_off + r*nb01 + i11*nb02 + i12*nb03,
-                                e/32, e%32, src_type, layout);
+        else {
+            const ulong row_off = raw_off + r*nb01 + i11*nb02 + i12*nb03;
+            const ulong block = e/32 + (layout ? row_off/kv_block_size(src_type) : 0);
+            value = kv_dequant(raw, q, qh, d, m, layout ? 0 : row_off, block, e%32, src_type, layout);
+        }
         if (dst_type == KV_F32) *(global float *) (dst_row + 4*(ulong)e) = value;
         else kv_store_half(dst_row, 2*(ulong)e, value);
     }
@@ -361,14 +360,12 @@ kernel void kernel_kv_set_rows(
     const long row = index_i64 ? *(global const long *) ip : (long) *(global const int *) ip;
     global const float * x = (global const float *) ((global const uchar *) src + src_off +
                                                      i01*nb01 + i02*nb02 + i03*nb03) + 32*blk;
-    const ulong soa_block = (((ulong) i03*dne2 + i02)*dne1 + (ulong) row)*nblk + blk;
+    const ulong row_off = raw_off + row*dnb1 + i02*dnb2 + i03*dnb3;
     if (dst_type >= KV_Q8_0) {
-        if (layout) kv_quantize_block(x, raw, q, qh, d, m, raw_off, soa_block, dst_type, layout);
-        else kv_quantize_block(x, raw, q, qh, d, m,
-                               raw_off + row*dnb1 + i02*dnb2 + i03*dnb3,
-                               blk, dst_type, layout);
+        const ulong block = blk + (layout ? row_off/kv_block_size(dst_type) : 0);
+        kv_quantize_block(x, raw, q, qh, d, m, layout ? 0 : row_off, block, dst_type, layout);
     } else {
-        global uchar * dst_row = raw + raw_off + row*dnb1 + i02*dnb2 + i03*dnb3;
+        global uchar * dst_row = raw + row_off;
         for (int j = 0; j < 32 && 32*blk + j < dne0; ++j) {
             if (dst_type == KV_F32) *(global float *) (dst_row + 4*(ulong)(32*blk + j)) = x[j];
             else kv_store_half(dst_row, 2*(ulong)(32*blk + j), x[j]);
@@ -394,14 +391,11 @@ kernel void kernel_kv_out_prod(
     const int dps3 = ne23/ne03;
     const int a2 = i2/dps2;
     const int a3 = i3/dps3;
-    const int nblk = ne00/32;
     float sum = 0.0f;
     for (int k = 0; k < ne01; ++k) {
-        const ulong soa_block = (((ulong) a3*ne02 + a2)*ne01 + k)*nblk + i0/32;
-        const float av = layout ?
-            kv_dequant(raw, q, qh, d, m, raw_off, soa_block, i0%32, src_type, layout) :
-            kv_dequant(raw, q, qh, d, m, raw_off + k*nb01 + a2*nb02 + a3*nb03,
-                       i0/32, i0%32, src_type, layout);
+        const ulong row_off = raw_off + k*nb01 + a2*nb02 + a3*nb03;
+        const ulong block = i0/32 + (layout ? row_off/kv_block_size(src_type) : 0);
+        const float av = kv_dequant(raw, q, qh, d, m, layout ? 0 : row_off, block, i0%32, src_type, layout);
         const float bv = *(global const float *) ((global const uchar *) src1 + src1_off +
                                                   i1*nb10 + k*nb11 + i2*nb12 + i3*nb13);
         sum = fma(av, bv, sum);
@@ -415,7 +409,8 @@ kernel void kernel_kv_dequant_copy(
         global uchar * dst, ulong dst_off, ulong ne, int src_type, int dst_type, int layout) {
     const ulong e = get_global_id(0);
     if (e >= ne) return;
-    const float value = kv_dequant(raw, q, qh, d, m, raw_off, e/32, e%32, src_type, layout);
+    const ulong block = e/32 + (layout ? raw_off/kv_block_size(src_type) : 0);
+    const float value = kv_dequant(raw, q, qh, d, m, layout ? 0 : raw_off, block, e%32, src_type, layout);
     if (dst_type == KV_F32) *(global float *) (dst + dst_off + 4*e) = value;
     else kv_store_half(dst, dst_off + 2*e, value);
 }

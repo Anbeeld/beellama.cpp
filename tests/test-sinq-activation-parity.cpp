@@ -3,7 +3,6 @@
 #include "test-model-load-mode.h"
 #include "ggml.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 
 #include <array>
 #include <cstdio>
@@ -82,8 +81,12 @@ int main(int argc, char ** argv) {
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     try {
+        auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (!cpu) {
+            throw std::runtime_error("CPU backend is unavailable");
+        }
         ggml_backend_dev_t devices[] = {nullptr};
-        llama_model_tensor_buft_override overrides[] = {{".*", ggml_backend_cpu_buffer_type()}, {nullptr, nullptr}};
+        llama_model_tensor_buft_override overrides[] = {{".*", ggml_backend_dev_buffer_type(cpu)}, {nullptr, nullptr}};
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = 0;
         mp.devices = devices;

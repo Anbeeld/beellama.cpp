@@ -5,6 +5,8 @@
 #define DECL_FATTN_KVARN_WINDOW_COMMON(D) \
     template ggml_cuda_fattn_kvarn_window_dequant_kernel_t \
         ggml_cuda_fattn_kvarn_window_dequant_get_kernel<D>(); \
+    template ggml_cuda_fattn_kvarn_window_dequant_kernel_t \
+        ggml_cuda_fattn_kvarn_window_dequant_tiled_get_kernel<D>(); \
     template ggml_cuda_fattn_kvarn_window_finalize_kernel_t \
         ggml_cuda_fattn_kvarn_window_finalize_get_kernel<D>()
 
