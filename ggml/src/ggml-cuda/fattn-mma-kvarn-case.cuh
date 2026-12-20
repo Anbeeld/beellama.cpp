@@ -46,16 +46,16 @@ static inline fattn_kernel_t ggml_cuda_flash_attn_ext_mma_kvarn_select_kernel(
 
     if (k_original_domain) {
         GGML_ASSERT(v_original_domain);
-        return flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, false,
+        return flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, V_is_K_view, false,
             GGML_CUDA_FATTN_KVARN_ORIGINAL_TYPE, GGML_CUDA_FATTN_KVARN_ORIGINAL_TYPE>;
     }
 
     if (v_original_domain) {
-        return flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, false,
+        return flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, V_is_K_view, false,
             GGML_CUDA_FATTN_KVARN_TYPE, GGML_CUDA_FATTN_KVARN_ORIGINAL_TYPE>;
     }
 
-    return flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, false,
+    return flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, V_is_K_view, false,
         GGML_CUDA_FATTN_KVARN_TYPE, GGML_CUDA_FATTN_KVARN_TYPE>;
 }
 
@@ -112,11 +112,11 @@ static __global__ void ggml_cuda_fattn_kvarn_window_f16_partial_kernel(
     constexpr bool V_is_K_view = false;
     constexpr bool needs_fixup = false;
     constexpr bool is_fixup = true;
-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, false, needs_fixup, is_fixup>
+    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, false, V_is_K_view, false, needs_fixup, is_fixup>
         (Q_f2, K_h2, V_h2, mask_h, nullptr, sinks_f, dstk, partial_ptr, nullptr, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, nb01 / (int32_t) sizeof(float2), nb02 / (int32_t) sizeof(float2),
          nb11 / (int32_t) sizeof(half2), nb21 / (int32_t) sizeof(half2), nb31 / (int32_t) sizeof(half),
-         jt, zt_gqa, 0, iter_k, iter_k);
+         fattn_bias_indexed{}, jt, zt_gqa, 0, iter_k, iter_k);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, partial_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -179,11 +179,11 @@ static __global__ void ggml_cuda_fattn_kvarn_window_f16_direct_kernel(
     constexpr bool V_is_K_view = false;
     constexpr bool needs_fixup = false;
     constexpr bool is_fixup = false;
-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, false, needs_fixup, is_fixup>
+    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, false, V_is_K_view, false, needs_fixup, is_fixup>
         (Q_f2, K_h2, V_h2, mask_h, nullptr, sinks_f, dstk, nullptr, nullptr, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, nb01 / (int32_t) sizeof(float2), nb02 / (int32_t) sizeof(float2),
          nb11 / (int32_t) sizeof(half2), nb21 / (int32_t) sizeof(half2), nb31 / (int32_t) sizeof(half),
-         jt, zt_gqa, 0, iter_k, iter_k);
+         fattn_bias_indexed{}, jt, zt_gqa, 0, iter_k, iter_k);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, dst_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -413,7 +413,7 @@ static void ggml_cuda_fattn_kvarn_launch_sparse_f16(
         std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask) :
                  nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask);
 
-    fattn_kernel_t fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, true, GGML_TYPE_F16, GGML_TYPE_F16>;
+    fattn_kernel_t fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, false, false, true, GGML_TYPE_F16, GGML_TYPE_F16>;
 #if !defined(GGML_USE_MUSA)
     static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
     if (!shared_memory_limit_raised[id]) {
@@ -748,7 +748,7 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
 
             launch_dequant(0, chunk_len, (const uint32_t *) nullptr, 0, 0);
 
-            fattn_kernel_t f16_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, false,
+            fattn_kernel_t f16_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, false, false, false,
                 GGML_TYPE_F16, GGML_TYPE_F16, false>;
 #if !defined(GGML_USE_MUSA)
             CUDA_CHECK(cudaFuncSetAttribute(

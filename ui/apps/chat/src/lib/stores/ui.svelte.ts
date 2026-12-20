@@ -6,17 +6,20 @@
  * controls and the chat tab bar reacts to).
  */
 import {
+	MODELS_MANAGER_ENABLED,
 	ROUTES,
 	SETTINGS_KEYS,
 	SIDEBAR_COLLAPSED_SECTIONS_LOCALSTORAGE_KEY,
 	SIDEBAR_EXPANDED_LOCALSTORAGE_KEY,
 	SIDEBAR_MAX_WIDTH,
 	SIDEBAR_MIN_WIDTH,
+	SIDEBAR_ROW_FADE_MS,
 	SIDEBAR_SECTION_ORDER_LOCALSTORAGE_KEY,
 	SIDEBAR_WIDTH_LOCALSTORAGE_KEY
 } from '#lib/constants/index.ts';
 import { SidebarAction } from '#lib/enums/index.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
+import { isHuggingFaceModelSearchOn } from '#lib/stores/huggingface.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
 import { remToPx } from '#lib/utils/css.ts';
@@ -81,6 +84,9 @@ class UiStore {
 	/** Set when a flow outside the chat wants the composer focused once it can take it. */
 	composerFocusRequested = $state(false);
 
+	/** Conversation the archive dialog asks about, `null` while closed. */
+	conversationArchiveId = $state<string | null>(null);
+
 	/** Conversation the delete dialog asks about, `null` while closed. */
 	conversationDeleteId = $state<string | null>(null);
 
@@ -89,6 +95,9 @@ class UiStore {
 
 	/** The share the share dialog is open for, `null` while closed. */
 	conversationShare = $state<ConversationShareOptions | null>(null);
+
+	/** A `?q=` link's prompt until its conversation shows it, so the page opens on that conversation. */
+	deepLinkPrompt = $state<string | null>(null);
 
 	/** Repo the Discover dialog selects when it opens, set by a model row. */
 	discoverModelFocus = $state<string | null>(null);
@@ -110,9 +119,6 @@ class UiStore {
 	/** Set while the user drags the sidebar edge, so width transitions can step aside. */
 	isSidebarResizing = $state(false);
 
-	/** Open state of the MCP servers dialog. */
-	mcpServersOpen = $state(false);
-
 	/** Model the details drawer shows, a qualified id or a raw model name. */
 	modelDetailsFocus = $state<string | null>(null);
 
@@ -120,6 +126,7 @@ class UiStore {
 	modelsReturnRoute: ResolvedPathname = resolve(ROUTES.START);
 	/** Bumped to close every open models selector; a counter, so no selector has to reset it. */
 	modelsSelectorCloseSignal = $state(0);
+	settingsSectionRequest = $state<string | null>(null);
 	/** Section ids in the order the user dragged them into, kept across reloads. */
 	sidebarSectionOrder = $state<string[]>(loadSidebarSectionOrder());
 	/** Expanded desktop sidebar width in px; null keeps the stylesheet default. */
@@ -127,9 +134,16 @@ class UiStore {
 
 	#isSidebarExpanded = $state(this.loadSidebarExpanded());
 
-	/** Whether Discover is turned on; every Discover entry point hides without it. */
+	/** The section whose "Show more" was just pressed, while the rows it reveals fade in. */
+	private revealedSidebarSection = $state<string | null>(null);
+	private revealTimer: ReturnType<typeof setTimeout> | undefined;
+
+	/**
+	 * Whether Discover is available: the Search Hugging Face models setting asks for the models on
+	 * the Hub. Every Discover entry point hides without it.
+	 */
 	get isDiscoverEnabled(): boolean {
-		return Boolean(settingsStore.getConfig(SETTINGS_KEYS.ENABLE_DISCOVER_MODELS));
+		return isHuggingFaceModelSearchOn();
 	}
 
 	/** Whether the model details drawer is open. */
@@ -143,7 +157,9 @@ class UiStore {
 	 * already picks and loads models. The page itself stays reachable by its URL.
 	 */
 	get isModelsManagerShown(): boolean {
-		return Boolean(settingsStore.getConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER));
+		return (
+			MODELS_MANAGER_ENABLED && Boolean(settingsStore.getConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER))
+		);
 	}
 
 	/** Whether the models manager route is the current page. */
@@ -208,6 +224,11 @@ class UiStore {
 		return !this.collapsedSidebarSections.has(id);
 	}
 
+	/** Ask to file a conversation away, from any of its menus. */
+	openConversationArchive(conversationId: string): void {
+		this.conversationArchiveId = conversationId;
+	}
+
 	/** Ask to delete a conversation, from any of its menus. */
 	openConversationDelete(conversationId: string): void {
 		this.conversationDeleteId = conversationId;
@@ -233,11 +254,6 @@ class UiStore {
 		this.groupPicker = options;
 	}
 
-	/** Open the MCP servers dialog. */
-	openMcpServers(): void {
-		this.mcpServersOpen = true;
-	}
-
 	/** Open the model details drawer over the current page, without leaving it. */
 	openModelDetails(focus: string): void {
 		this.modelDetailsFocus = focus;
@@ -256,6 +272,11 @@ class UiStore {
 		if (!this.isModelsManagerShown || this.isModelsPageOpen) return;
 
 		void goto(resolve(ROUTES.MODELS));
+	}
+
+	/** Asks for the settings dialog open on a section; the sidebar, which owns the dialog, takes it. */
+	openSettingsSection(slug: string): void {
+		this.settingsSectionRequest = slug;
 	}
 
 	/**
@@ -334,6 +355,11 @@ class UiStore {
 		}
 	}
 
+	/** How a sidebar chat row comes and goes: a fade in, for the section whose "Show more" was just pressed; otherwise at once. */
+	sidebarRowTransition(sectionId: string): { duration: number } {
+		return { duration: this.revealedSidebarSection === sectionId ? SIDEBAR_ROW_FADE_MS : 0 };
+	}
+
 	/** Fold or unfold a sidebar conversation section and remember it. */
 	toggleSidebarSection(id: string): void {
 		if (this.collapsedSidebarSections.has(id)) {
@@ -356,15 +382,26 @@ class UiStore {
 	toggleSidebarSectionExpanded(id: string): void {
 		if (this.expandedSidebarSections.has(id)) {
 			this.expandedSidebarSections.delete(id);
-		} else {
-			this.expandedSidebarSections.add(id);
+			this.revealedSidebarSection = null;
+
+			return;
 		}
+
+		this.expandedSidebarSections.add(id);
+		this.revealedSidebarSection = id;
+		clearTimeout(this.revealTimer);
+		this.revealTimer = setTimeout(() => (this.revealedSidebarSection = null), SIDEBAR_ROW_FADE_MS);
 	}
 
 	private loadSidebarExpanded(): boolean {
 		if (!browser || deviceStore.isMobile) return false;
 
-		return localStorage.getItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY) === 'true';
+		const saved = localStorage.getItem(SIDEBAR_EXPANDED_LOCALSTORAGE_KEY);
+
+		// an installed desktop app opens with its sidebar shown until the user closes it
+		if (saved === null) return deviceStore.isDesktopWebApp;
+
+		return saved === 'true';
 	}
 
 	private loadSidebarWidth(): number | null {

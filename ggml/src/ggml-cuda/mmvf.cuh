@@ -1,4 +1,5 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "mm.cuh"
 
 #define MMVF_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVF kernels.
 
@@ -13,4 +14,5 @@ void ggml_cuda_op_mul_mat_vec_f(
 
 bool ggml_cuda_mmvf_rhs_compatible(const ggml_tensor * src1);
 
-bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, const ggml_tensor * src1, int64_t ne11, bool mul_mat_id);
+bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, const ggml_tensor * src1, ggml_type type_dst, int cc, int warp_size, int64_t ne11,
+    bool mul_mat_id, int64_t nchannels_y = 1);

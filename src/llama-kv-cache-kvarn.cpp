@@ -2341,6 +2341,21 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
     io.write(&tail_groups, sizeof(tail_groups));
     const uint32_t has_exact_tail = exact_tail_tokens > 0 ? 1u : 0u;
     const int32_t state_exact_type = int32_t(exact_tail_type);
+    if (io.layout_only()) {
+        io.write(&params.key_bits, sizeof(params.key_bits));
+        io.write(&params.value_bits, sizeof(params.value_bits));
+        io.write(&params.sink_tokens, sizeof(params.sink_tokens));
+        io.write(&exact_tail_tokens, sizeof(exact_tail_tokens));
+        io.write(&state_exact_type, sizeof(state_exact_type));
+        for (const auto & layer : layers) {
+            io.write(&layer.il, sizeof(layer.il));
+            io.write(&layer.n_head_kv, sizeof(layer.n_head_kv));
+            io.write(&layer.head_dim_k, sizeof(layer.head_dim_k));
+            io.write(&layer.head_dim_v, sizeof(layer.head_dim_v));
+        }
+        return;
+    }
+
     const std::vector<int32_t> exact_payload_slots = has_exact_tail && !body_only ?
         metadata->state_tail_payload_slots(seq_id) : std::vector<int32_t>{};
     if (exact_payload_slots.size() > std::numeric_limits<uint32_t>::max()) {

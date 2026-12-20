@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
+#include "common-fastdiv.cuh"
+#include "quantize-types.cuh"
+#include "mm.cuh"
 
 // Prototype: dequantize-to-float matvec for K-quant weights (decode, n=1).
 // Skips the q8_1 activation quantization pass that mul_mat_vec_q requires.

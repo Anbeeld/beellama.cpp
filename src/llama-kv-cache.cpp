@@ -4410,6 +4410,27 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     }
 }
 
+void llama_kv_cache::get_cells_in_pos_range(
+        llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const {
+    res.clear();
+    if (p0 >= p1) {
+        return;
+    }
+
+    const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+    const uint32_t lim = std::min<uint32_t>(n_kv, cells.size());
+
+    for (uint32_t c = 0; c < lim; ++c) {
+        if (cells.is_empty(c) || !cells.seq_has(c, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(c);
+        if (p >= p0 && p < p1) {
+            res.push_back(c);
+        }
+    }
+}
+
 size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
@@ -5735,6 +5756,33 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    if (io.layout_only()) {
+        // Hash the storage contract, never the current slot manifest or its payload sizes.
+        io.write(&LLAMA_KV_TAIL_STATE_MAGIC, sizeof(LLAMA_KV_TAIL_STATE_MAGIC));
+        io.write(&LLAMA_KV_TAIL_STATE_VERSION, sizeof(LLAMA_KV_TAIL_STATE_VERSION));
+        io.write(&tail_plan.effective_tokens, sizeof(tail_plan.effective_tokens));
+        io.write(&tail_type, sizeof(tail_type));
+        io.write(&tail_plan.kind, sizeof(tail_plan.kind));
+        io.write(&tail_plan.compact_layout.rollback_tokens, sizeof(tail_plan.compact_layout.rollback_tokens));
+        io.write(&n_stream, sizeof(n_stream));
+        io.write(&n_swa, sizeof(n_swa));
+        io.write(&swa_type, sizeof(swa_type));
+        io.write(&n_rot_k, sizeof(n_rot_k));
+        io.write(&n_rot_v, sizeof(n_rot_v));
+        io.write(&v_trans, sizeof(v_trans));
+        for (const auto & layer : layers) {
+            io.write(&layer.il, sizeof(layer.il));
+            for (const auto * tensor : { layer.k, layer.v, layer.k_tail, layer.v_tail }) {
+                const auto type = tensor ? tensor->type : GGML_TYPE_COUNT;
+                io.write(&type, sizeof(type));
+                if (tensor) {
+                    io.write(&tensor->ne[0], sizeof(tensor->ne[0]));
+                }
+            }
+        }
+        return;
+    }
+
     const auto manifest = state_v2_collect(seq_id, body_only);
     const bool skip_tensors = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0;
     // Partial checkpoints need the exact tail as canonical state, but the
@@ -6057,6 +6105,13 @@ void llama_kv_cache::state_read_impl(
 
 void llama_kv_cache::state_write_body(llama_io_write_i & io, llama_seq_id seq_id) const {
     io.write(&n_stream, sizeof(n_stream));
+
+    if (io.layout_only()) {
+        io.write(&n_swa, sizeof(n_swa));
+        io.write(&swa_type, sizeof(swa_type));
+        state_write_data(io, { 0, {} });
+        return;
+    }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         cell_ranges_t cr { s, {} };

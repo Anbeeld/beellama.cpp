@@ -81,7 +81,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
         }
 
         for (const auto & part : gen_parts) {
-            data.prompt.append(part.text, part.is_input);
+            data.prompt.append(part.text, part.mark);
         }
     }
 

@@ -114,6 +114,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
 //   ggml_metallib_<name>_{start,end} embed-symbol stem.
 #define GGML_METAL_LIBS \
     X(FA_AUX,          fa_aux)         \
+    X(FA_F8_E4M3,      fa_f8_e4m3)     \
     X(FA_F16,          fa_f16)         \
     X(FA_F32,          fa_f32)         \
     X(FA_Q4_0,         fa_q4_0)        \
@@ -122,6 +123,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q5_1,         fa_q5_1)        \
     X(FA_Q8_0,         fa_q8_0)        \
     X(FA_TENSOR,       fa_tensor)      \
+    X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
     X(FA_VEC_F16,      fa_vec_f16)     \
     X(FA_VEC_F32,      fa_vec_f32)     \
     X(FA_VEC_Q4_0,     fa_vec_q4_0)    \
@@ -1539,7 +1541,7 @@ static bool ggml_metal_is_std_cache_quant(enum ggml_type type) {
 
 static bool ggml_metal_is_set_rows_type(enum ggml_type type, bool has_bfloat) {
     return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 ||
-           type == GGML_TYPE_TQ2_0 ||
+           type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_F8_E4M3 ||
            (type == GGML_TYPE_BF16 && has_bfloat) || ggml_metal_is_std_cache_quant(type);
 }
 
@@ -1575,9 +1577,12 @@ static bool ggml_metal_supports_mul_mat_op(
         bool src0_f16_has_mv,
         bool mm_path) {
     if (!has_simdgroup_reduction ||
-        op->src[0]->type == GGML_TYPE_F8_E4M3 ||
-        op->src[0]->type == GGML_TYPE_TQ1_0) {
+        op->src[0]->type == GGML_TYPE_PTQ1_0) {
         return false;
+    }
+
+    if (op->src[0]->type == GGML_TYPE_F8_E4M3) {
+        return true;
     }
 
     // BF16 src1 kernels: mul_mv for F32 and BF16 src0, mul_mm for BF16 src0
@@ -1598,6 +1603,83 @@ static bool ggml_metal_supports_mul_mat_op(
     }
 
     return mm_path;
+}
+
+static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tdst) {
+    if ((tsrc == GGML_TYPE_F32 && ggml_metal_is_std_cache_quant(tdst)) ||
+        (ggml_metal_is_std_cache_quant(tsrc) && (tdst == GGML_TYPE_F16 || tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_BF16))) {
+        return true;
+    }
+    if (tsrc == GGML_TYPE_F8_E4M3) {
+        return tdst == GGML_TYPE_F8_E4M3 ||
+            tdst == GGML_TYPE_F32 ||
+            tdst == GGML_TYPE_F16 ||
+            tdst == GGML_TYPE_BF16;
+    }
+    if (tdst == GGML_TYPE_F8_E4M3) {
+        return tsrc == GGML_TYPE_F32 ||
+            tsrc == GGML_TYPE_F16 ||
+            tsrc == GGML_TYPE_BF16;
+    }
+    switch (tsrc) {
+        case GGML_TYPE_F32:
+            switch (tdst) {
+                case GGML_TYPE_F32:
+                case GGML_TYPE_F16:
+                case GGML_TYPE_BF16:
+                case GGML_TYPE_Q8_0:
+                case GGML_TYPE_Q1_0:
+                case GGML_TYPE_Q2_0:
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_TQ2_0:
+                case GGML_TYPE_I32:
+                    return true;
+                default:
+                    return false;
+            }
+        case GGML_TYPE_F16:
+            switch (tdst) {
+                case GGML_TYPE_F32:
+                case GGML_TYPE_F16:
+                case GGML_TYPE_BF16:
+                    return true;
+                default:
+                    return false;
+            }
+        case GGML_TYPE_BF16:
+            switch (tdst) {
+                case GGML_TYPE_F32:
+                case GGML_TYPE_F16:
+                case GGML_TYPE_BF16:
+                    return true;
+                default:
+                    return false;
+            }
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_NVFP4:
+            switch (tdst) {
+                case GGML_TYPE_F32:
+                case GGML_TYPE_F16:
+                    return true;
+                default:
+                    return false;
+            }
+        case GGML_TYPE_I32:
+            return tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_I32;
+        default:
+            return false;
+    }
 }
 
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
@@ -1622,12 +1704,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
         case GGML_OP_FILL:
         case GGML_OP_CLAMP:
+            return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_SIN:
         case GGML_OP_COS:
         case GGML_OP_LOG:
-            return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+            return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_TANH:
@@ -1651,8 +1734,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_UNARY_OP_CEIL:
                 case GGML_UNARY_OP_ROUND:
                 case GGML_UNARY_OP_TRUNC:
+                    return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
                 case GGML_UNARY_OP_XIELU:
-                    return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+                    return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
                 default:
                     return false;
             }
@@ -1673,7 +1757,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
-                    return ggml_is_contiguous_1(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+                    if (op->src[0]->type == GGML_TYPE_BF16 &&
+                            (ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU_OAI || ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU_CLAMP)) {
+                        return false;
+                    }
+                    return ggml_is_contiguous_1(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
                default:
                     return false;
             }
@@ -1714,13 +1802,38 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
+            if (!ggml_is_contiguous_rows(op->src[0]) || !ggml_is_contiguous_rows(op->src[1])) {
+                return false;
+            }
+            if (op->src[0]->type == GGML_TYPE_F8_E4M3) {
+                return op->type == GGML_TYPE_F8_E4M3 &&
+                    (op->src[1]->type == GGML_TYPE_F32 ||
+                     op->src[1]->type == GGML_TYPE_F16 ||
+                     (op->src[1]->type == GGML_TYPE_BF16 && has_bfloat));
+            }
+            if (op->src[0]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_BF16) {
+                return op->src[0]->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16 &&
+                    (op->src[1]->type == GGML_TYPE_BF16 || op->src[1]->type == GGML_TYPE_F32);
+            }
+            return op->src[0]->type == op->src[1]->type &&
+                op->src[0]->type == op->type &&
+                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
         case GGML_OP_ADD_ID:
-            return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) && (op->src[0]->type == op->src[1]->type);
+            return ggml_is_contiguous_rows(op->src[0]) &&
+                ggml_is_contiguous_rows(op->src[1]) &&
+                op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[1]->type == GGML_TYPE_F32 &&
+                op->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_I32;
         case GGML_OP_ACC:
             return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_REPEAT:
-        case GGML_OP_CONV_TRANSPOSE_1D:
             return true;
+        case GGML_OP_CONV_TRANSPOSE_1D:
+            return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
+                op->src[1]->type == GGML_TYPE_F32 &&
+                op->type == GGML_TYPE_F32;
         case GGML_OP_CONV_TRANSPOSE_2D:
             return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
                 (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
@@ -1737,7 +1850,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                    (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
                    op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_SUM:
-            return has_simdgroup_reduction && ggml_is_contiguous(op->src[0]);
+            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_TRI:
             return ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_SUM_ROWS:
@@ -1750,7 +1863,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[1] == NULL || op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32) &&
                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32);
         case GGML_OP_L2_NORM:
-            return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]);
+            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_GROUP_NORM:
             return has_simdgroup_reduction &&
                 op->src[0]->type == GGML_TYPE_F32 &&
@@ -1762,16 +1875,19 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[1]->type == GGML_TYPE_I32 &&
                 op->type == GGML_TYPE_I64;
         case GGML_OP_ARGMAX:
-            return has_simdgroup_reduction;
+            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_NORM:
-            return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
-        case GGML_OP_RMS_NORM:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && (ggml_is_contiguous_rows(op->src[0]));
+        case GGML_OP_RMS_NORM:
+            return has_simdgroup_reduction && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) &&
+                   op->type == op->src[0]->type && (ggml_is_contiguous_rows(op->src[0]));
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
-            return ggml_rope_get_truncate(op) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+            return ggml_rope_get_truncate(op) &&
+                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16) &&
+                op->type == op->src[0]->type;
         case GGML_OP_IM2COL:
-            return ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32 && (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+            return ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32 && (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16);
         case GGML_OP_CONV_2D:
             return ggml_is_contiguous(op->src[0]) &&
                    op->src[1]->type == GGML_TYPE_F32 &&
@@ -1780,7 +1896,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_CONV_2D_DW:
             return op->src[1]->type == GGML_TYPE_F32 &&
                    op->type == GGML_TYPE_F32 &&
-                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
+                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 || op->src[0]->type == GGML_TYPE_F32);
         case GGML_OP_UPSCALE:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_POOL_1D:
@@ -1794,11 +1910,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_LEAKY_RELU:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_ARGSORT:
+            return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_TOP_K:
+            return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_ARANGE:
             return true;
         case GGML_OP_ROLL:
-            return ggml_is_contiguous(op->src[0]);
+            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
             if (ggml_flash_attn_ext_has_bias(op)) {
                 return false;
@@ -1816,11 +1934,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 }
 
                 // the non-vec kernels attend over a contiguous copy of the referenced rows:
-                // - F16/BF16 K/V is gathered directly in the K/V cache type
+                // - F16/BF16/F8_E4M3 K/V is gathered directly in the K/V cache type
                 // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
                 // - other types keep attending to the whole cache (dense mask)
                 switch (op->src[1]->type) {
                     case GGML_TYPE_F16:
+                    case GGML_TYPE_F8_E4M3:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -1886,6 +2005,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
                     break;
+                case GGML_TYPE_F8_E4M3:
+                    if (op->src[1]->ne[0] % 32 != 0 || op->src[2]->ne[0] % 32 != 0) {
+                        return false;
+                    }
+                    break;
                 case GGML_TYPE_BF16:
                     if (!has_bfloat) {
                         return false;
@@ -1918,6 +2042,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
                 case GGML_TYPE_Q8_0:
+                case GGML_TYPE_F8_E4M3:
                     return true;
                 case GGML_TYPE_BF16:
                     return has_bfloat;
@@ -1969,16 +2094,22 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:
-            return has_simdgroup_reduction;
+            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
             return true;
         case GGML_OP_GATED_DELTA_NET:
-            return has_simdgroup_reduction && op->src[2]->ne[0] % 32 == 0;
+            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && op->src[2]->ne[0] % 32 == 0;
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:
+            if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
+                return false;
+            }
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
+                return false;
+            }
+            if (op->src[0]->type == GGML_TYPE_F8_E4M3 && op->src[0]->ne[0] % 32 != 0) {
                 return false;
             }
             // the FWHT kernels read an F16 source directly; every other F16 src1 path
@@ -1991,89 +2122,25 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     has_simdgroup_reduction, op, true,
                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
         case GGML_OP_MUL_MAT_ID:
+            if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
+                return false;
+            }
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
+                return false;
+            }
+            if (op->src[0]->type == GGML_TYPE_F8_E4M3 && op->src[0]->ne[0] % 32 != 0) {
                 return false;
             }
             return ggml_metal_supports_mul_mat_op(
                     has_simdgroup_reduction, op, false,
                     ggml_metal_op_mul_mat_id_use_mm(op, has_simdgroup_mm));
-        case GGML_OP_SET:
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT:
-            {
-                switch (op->src[0]->type) {
-                    case GGML_TYPE_F32:
-                        switch (op->type) {
-                           case GGML_TYPE_F32:
-                           case GGML_TYPE_F16:
-                           case GGML_TYPE_BF16:
-                           case GGML_TYPE_Q8_0:
-                           case GGML_TYPE_Q1_0:
-                           case GGML_TYPE_Q2_0:
-                           case GGML_TYPE_Q4_0:
-                           case GGML_TYPE_Q4_1:
-                           case GGML_TYPE_Q5_0:
-                           case GGML_TYPE_Q5_1:
-                           case GGML_TYPE_Q6_0:
-                           case GGML_TYPE_Q6_1:
-                           case GGML_TYPE_Q3_0:
-                           case GGML_TYPE_Q3_1:
-                           case GGML_TYPE_Q2_0S:
-                           case GGML_TYPE_Q2_1:
-                           case GGML_TYPE_IQ4_NL:
-                           case GGML_TYPE_TQ2_0:
-                           case GGML_TYPE_I32:
-                                return true;
-                           default:
-                                return false;
-                        }
-                    case GGML_TYPE_F16:
-                        switch (op->type) {
-                            case GGML_TYPE_F32:
-                            case GGML_TYPE_F16:
-                                return true;
-                            default:
-                                return false;
-                        }
-                    case GGML_TYPE_BF16:
-                        switch (op->type) {
-                            case GGML_TYPE_F32:
-                            case GGML_TYPE_BF16:
-                                return true;
-                            default:
-                                return false;
-                        }
-                    case GGML_TYPE_Q1_0:
-                    case GGML_TYPE_Q2_0:
-                    case GGML_TYPE_Q4_0:
-                    case GGML_TYPE_Q4_1:
-                    case GGML_TYPE_Q5_0:
-                    case GGML_TYPE_Q5_1:
-                    case GGML_TYPE_Q6_0:
-                    case GGML_TYPE_Q6_1:
-                    case GGML_TYPE_Q3_0:
-                    case GGML_TYPE_Q3_1:
-                    case GGML_TYPE_Q2_0S:
-                    case GGML_TYPE_Q2_1:
-                    case GGML_TYPE_IQ4_NL:
-                    case GGML_TYPE_Q8_0:
-                    case GGML_TYPE_TQ2_0:
-                    case GGML_TYPE_NVFP4:
-                        switch (op->type) {
-                            case GGML_TYPE_F32:
-                            case GGML_TYPE_F16:
-                            case GGML_TYPE_BF16:
-                                return true;
-                            default:
-                                return false;
-                        }
-                    case GGML_TYPE_I32:
-                        return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_I32;
-                    default:
-                        return false;
-                };
-            }
+            return ggml_metal_supports_cpy_type(op->src[0]->type, op->type);
+        case GGML_OP_SET:
+            return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
+                   ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
         case GGML_OP_GET_ROWS:
             if (op->src[0] == NULL || op->src[1] == NULL || op->src[1]->type != GGML_TYPE_I32 ||
                 !ggml_is_contiguous_rows(op->src[0]) || !ggml_is_contiguous_rows(op)) {
@@ -2088,7 +2155,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             }
             return op->type == GGML_TYPE_F32 &&
                    op->src[0]->type != GGML_TYPE_TQ1_0 &&
-                   op->src[0]->type != GGML_TYPE_F8_E4M3;
+                   op->src[0]->type != GGML_TYPE_PTQ1_0;
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0] == NULL || op->src[1] == NULL ||
@@ -2098,8 +2165,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 if (op->src[3] == NULL) {
                     const bool types_supported =
                         (op->src[0]->type == GGML_TYPE_F32 && ggml_metal_is_set_rows_type(op->type, has_bfloat)) ||
-                        (op->src[0]->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F16) ||
-                        (op->src[0]->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16 && has_bfloat);
+                        (op->src[0]->type == GGML_TYPE_F16 && (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F8_E4M3)) ||
+                        (op->src[0]->type == GGML_TYPE_BF16 && has_bfloat &&
+                            (op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 ||
+                             op->type == GGML_TYPE_F8_E4M3 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_Q4_0 ||
+                             op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 || op->type == GGML_TYPE_Q5_1 ||
+                             op->type == GGML_TYPE_IQ4_NL));
                     return types_supported &&
                         ggml_metal_set_rows_shapes_supported(op, op->src[0], op->src[1]);
                 }
@@ -2126,7 +2197,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
-            return has_simdgroup_reduction;
+            {
+                for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
+                    if (op->src[i]->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                }
+                return has_simdgroup_reduction;
+            }
         default:
             return false;
     }

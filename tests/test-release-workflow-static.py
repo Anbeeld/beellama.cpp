@@ -37,19 +37,19 @@ def main() -> None:
     )
 
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    for component, value in (("MAJOR", 0), ("MINOR", 5), ("PATCH", 2)):
+    for component, value in (("MAJOR", 0), ("MINOR", 5), ("PATCH", 3)):
         require(
             f"set(LLAMA_VERSION_{component} {value})" in cmake,
-            f"v0.5.2 metadata has the wrong {component.lower()} version",
+            f"v0.5.3 metadata has the wrong {component.lower()} version",
         )
 
     require(
         'option(LLAMA_BUILD_IS_DEV "llama: dev build" OFF)' in cmake,
-        "v0.5.2 must default to non-development build metadata",
+        "v0.5.3 must default to non-development build metadata",
     )
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    require(changelog.startswith("# Changelog\n\n## v0.5.2\n"),
-            "the v0.5.2 entry must lead the changelog")
+    require(changelog.startswith("# Changelog\n\n## v0.5.3\n"),
+            "the v0.5.3 entry must lead the changelog")
     require("\n## v0.5.1\n" in changelog,
             "the prior v0.5.1 entry must remain in the changelog")
     require("\n## v0.5.0\n" in changelog,

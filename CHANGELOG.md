@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.3
+
+- Merged upstream llama.cpp through `f8437be4f`, adding disk-backed prompt caching and automatic MoE cache sizing.
+- RPC protocol 14 adds single-operation capability checks. Upgrade clients and servers together.
+
 ## v0.5.2
 
 - Updated the llama.cpp base to `a4e5552db` and ggml to 1.2.0. Inherited changes include Qwen4, MiniCPM5 MoE, and Apertus v1.5 model support, a fix for corrupted expert weights when converting GPT-OSS, and less repeated verification when the server replays a greedy checkpoint.

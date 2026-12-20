@@ -61,7 +61,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
         }
 
         for (const auto & part : gen_parts) {
-            data.prompt.append(part.text, part.is_input);
+            data.prompt.append(part.text, part.mark);
         }
     }
 

@@ -268,11 +268,20 @@ def main() -> None:
     null_memory_arches = create_memory.split("case LLM_ARCH_DEEPSEEK32:", 1)[0]
     if "case LLM_ARCH_DFLASH:" in null_memory_arches:
         raise AssertionError("DFlash requires its own KV cache; routing it to null memory crashes graph reservation")
-    mtp_hybrid_qwen = create_memory.split("const bool mtp_on_hybrid_qwen", 1)[1].split(";", 1)[0]
-    if "arch == LLM_ARCH_QWEN4EXP" in mtp_hybrid_qwen:
+    for name in ("qwen35", "qwen35moe", "qwen3next", "bailingmoe3", "nemotron-h-moe"):
+        arch = (ROOT / f"src/models/{name}.cpp").read_text(encoding="utf-8")
+        mtp = arch.split("if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP)", 1)[1].split("\n    }", 1)[0]
+        require(mtp, "return create_memory_attn(params, cparams, layers);",
+                f"{name} MTP requires a dense attention cache")
+    if "create_memory_attn(" in qwen4exp:
         raise AssertionError("Qwen4Exp MTP requires its owned hybrid/QSA indexer, not a plain dense cache")
-    require(create_memory, "arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP",
-            "Qwen4Exp MTP must select only its draft attention/indexer layer")
+    qwen_layers = qwen4exp.split("llama_model_qwen4exp::get_memory_layers(", 1)[1].split("return res;", 1)[0]
+    qwen_mtp = qwen_layers.split("if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP)", 1)[1].split("\n    }", 1)[0]
+    for field in ("attn", "idx"):
+        require(qwen_mtp, "res." + field + " = [this](uint32_t il) { return il >= hparams.n_layer(); };",
+                "Qwen4Exp MTP must select only its draft attention/indexer layer")
+    require(qwen_mtp, "return false;", "the draft must exclude recurrent layers")
+    require(qwen_layers, "res.use_idx = true;", "the QSA indexer must remain enabled")
     require(qwen4exp, 'qwen4exp_shared_model(cparams, model, "token_embd")',
             "shared Qwen4Exp MTP must borrow the target embedding")
     require(qwen4exp, 'qwen4exp_shared_model(cparams, model, "output")',

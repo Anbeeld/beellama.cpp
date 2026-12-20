@@ -46,7 +46,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         }
 
         for (const auto & part : gen_parts) {
-            data.prompt.append(part.text, part.is_input);
+            data.prompt.append(part.text, part.mark);
         }
     }
 

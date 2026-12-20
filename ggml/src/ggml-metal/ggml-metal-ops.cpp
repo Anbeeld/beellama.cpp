@@ -1460,7 +1460,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                 k->type == GGML_TYPE_Q4_1 ||
                 k->type == GGML_TYPE_Q5_0 ||
                 k->type == GGML_TYPE_Q5_1 ||
-                k->type == GGML_TYPE_Q8_0);
+                k->type == GGML_TYPE_Q8_0 ||
+                k->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(w->type == GGML_TYPE_F32);
     GGML_ASSERT(m->type == GGML_TYPE_F16);
     GGML_ASSERT(op->type == GGML_TYPE_F32);
@@ -2451,7 +2452,21 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_cpy(lib, op->src[0]->type, op->type);
+    const ggml_type tsrc = op->src[0]->type;
+    const ggml_type tdst = op->type;
+
+    // source contiguous along dim 1 (e.g. ggml_cont(ggml_transpose(x))): copy in 32x32 tiles, so reads and writes are both coalesced
+    // only when the tiles are at least a quarter full, smaller matrices are faster with the regular kernel
+    const bool use_transpose =
+        (tsrc == GGML_TYPE_F32 || tsrc == GGML_TYPE_F16 || tsrc == GGML_TYPE_BF16) &&
+        (tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16 || tdst == GGML_TYPE_BF16) &&
+        ggml_are_same_shape(op->src[0], op) &&
+        std::min<int64_t>(ne00, 32)*std::min<int64_t>(ne01, 32) >= 256 &&
+        nb01 == ggml_type_size(tsrc) && nb00 >= ne01*nb01 && nb0 == ggml_type_size(tdst);
+
+    auto pipeline = use_transpose ?
+        ggml_metal_library_get_pipeline_cpy_transpose(lib, tsrc, tdst) :
+        ggml_metal_library_get_pipeline_cpy(lib, tsrc, tdst);
 
     GGML_ASSERT(ne00 % ggml_blck_size(op->src[0]->type) == 0);
 
@@ -2508,7 +2523,12 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
+    if (use_transpose) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*33*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne00 + 31)/32, (ne01 + 31)/32, ne02*ne03, 32, 8, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
+    }
 
     return 1;
 }
@@ -2810,7 +2830,8 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     if (op->src[0]->type == GGML_TYPE_F32 ||
         op->src[0]->type == GGML_TYPE_F16 ||
         op->src[0]->type == GGML_TYPE_BF16 ||
-        op->src[0]->type == GGML_TYPE_Q8_0) {
+        op->src[0]->type == GGML_TYPE_Q8_0 ||
+        op->src[0]->type == GGML_TYPE_F8_E4M3) {
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0 - 1)/(nr0)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
     } else {
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
@@ -3297,7 +3318,8 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         if (op->src[0]->type == GGML_TYPE_F32 ||
             op->src[0]->type == GGML_TYPE_F16 ||
             op->src[0]->type == GGML_TYPE_BF16 ||
-            op->src[0]->type == GGML_TYPE_Q8_0) {
+            op->src[0]->type == GGML_TYPE_Q8_0 ||
+            op->src[0]->type == GGML_TYPE_F8_E4M3) {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 - 1)/(nr0), (_ne1 + nr1 - 1)/nr1, ne123, 32, nsg, 1);
         } else {
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), (_ne1 + nr1 - 1)/nr1, ne123, 32, nsg, 1);
@@ -3475,6 +3497,7 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_F32:
+        case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -3587,8 +3610,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
     uint64_t nb21_pad = nb21;
 
     if (rows_gather || dequant_kv) {
-        nb11_pad = ggml_type_size(kv_type)*ne10;
-        nb21_pad = ggml_type_size(kv_type)*(v_is_view_of_k ? ne10 : ne20);
+        nb11_pad = ggml_row_size(kv_type, ne10);
+        nb21_pad = ggml_row_size(kv_type, v_is_view_of_k ? ne10 : ne20);
     }
 
     const int64_t n_kv_pad = has_rows ? ne03 : ne13;
@@ -3693,7 +3716,16 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
-    // note: always reserve the temp buffer to avoid graph reallocations
+    if (!ggml_is_quantized(op->src[1]->type)) {
+        return 0;
+    }
+
+    // the sparse path dequantizes the KV inline for all batch sizes
+    if (ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
+        return 0;
+    }
+
+    // note: always reserve the temp buffer for quantized KV on the dense path to avoid graph reallocations
 
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 
@@ -3734,7 +3766,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const ggml_tensor * kv_rows = op->src[5];
 
-    if (!kv_rows) {
+    if (!kv_rows || ggml_metal_op_flash_attn_ext_use_vec(op)) {
         return 0;
     }
 
@@ -3749,8 +3781,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const ggml_type kv_type = ggml_metal_op_flash_attn_ext_kv_type(op);
 
-    const size_t k_size = GGML_PAD(ggml_type_size(kv_type)*(size_t) ne10*n_rows*ne12*n_slices, 16);
-    const size_t v_size = v_is_view_of_k ? 0 : GGML_PAD(ggml_type_size(kv_type)*(size_t) ne20*n_rows*ne22*n_slices, 16);
+    const size_t k_size = GGML_PAD(ggml_row_size(kv_type, ne10)*(size_t) n_rows*ne12*n_slices, 16);
+    const size_t v_size = v_is_view_of_k ? 0 : GGML_PAD(ggml_row_size(kv_type, ne20)*(size_t) n_rows*ne22*n_slices, 16);
 
     return k_size + v_size;
 }
@@ -3981,7 +4013,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         GGML_ASSERT(ne20 % 4 == 0);
 
-        const size_t k_size = GGML_PAD(ggml_type_size(kv_type)*(size_t) ne10*ne11_attn*ne12*ne03, 16);
+        const size_t k_size = GGML_PAD(ggml_row_size(kv_type, ne10)*(size_t) ne11_attn*ne12*ne03, 16);
 
         ggml_metal_kargs_flash_attn_ext_rows args0 = {
             /*.ne11    =*/ (int32_t) ne11_attn,
@@ -4219,20 +4251,25 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_concurrency_reset(ctx);
         }
 
-        const int is_q = ggml_is_quantized(kv_type) ? 1 : 0;
+        const int need_scratch = (ggml_is_quantized(kv_type) || kv_type == GGML_TYPE_F8_E4M3) ? 1 : 0;
 
         // shared memory layout (halfs unless noted):
         //   queries/attn/result: Q*(DK + 2*PAD2(DV,64) + 4*C)
-        //   quantized KV scratch: 16*32*NSG (only when is_q)
+        //   quantized KV scratch: 16*32*NSG (only when need_scratch)
         const int64_t dv_pad = GGML_PAD(ne20, 64);
 
         auto fa_smem = [&](int32_t nsg) -> size_t {
-            const size_t smem_half = nqptg*(ne00 + 2*dv_pad + 4*ncpsg) + is_q*(16*32*nsg);
+            const size_t smem_half = nqptg*(ne00 + 2*dv_pad + 4*ncpsg) + need_scratch*(16*32*nsg);
             return GGML_PAD(smem_half*sizeof(ggml_fp16_t), 16);
         };
 
         // simdgroups per threadgroup (a.k.a. warps)
         int32_t nsg = ne00 >= 512 ? 8 : 4;
+
+        // the quantized KV scratch can exceed the threadgroup limit for large heads
+        if (fa_smem(nsg) > props_dev->max_theadgroup_memory_size) {
+            nsg = 4;
+        }
 
         const size_t smem = fa_smem(nsg);
 
@@ -4399,12 +4436,17 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         //   attn + mask:  NSG*4*Q*C
         //   results:      2*NSG*Q*PAD2(ne20, 128)
         //   sparse idx:   NSG*C ints (when use_sparse, or when gathering K/V rows)
+        //   f8_e4m3 lut:  256 halfs (when kv_type == GGML_TYPE_F8_E4M3)
         const int64_t dk_pad = GGML_PAD(ne00, 128);
         const int64_t dv_pad = GGML_PAD(ne20, 128);
 
         auto fa_vec_smem = [&](int64_t nsg, int32_t nqptg) -> size_t {
             const size_t smem_half = (size_t) (dk_pad + 4*ncpsg + 2*dv_pad)*nqptg*nsg;
-            return GGML_PAD(smem_half*sizeof(ggml_fp16_t) + ((use_sparse || has_rows) ? (size_t) nsg*ncpsg*sizeof(int) : 0), 16);
+            return GGML_PAD(
+                smem_half*sizeof(ggml_fp16_t) +
+                ((use_sparse || has_rows) ? (size_t) nsg*ncpsg*sizeof(int) : 0) +
+                (kv_type == GGML_TYPE_F8_E4M3 ? 256*sizeof(ggml_fp16_t) : 0),
+                16);
         };
 
         int64_t nsg = 1;
@@ -4883,6 +4925,7 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
 
     int n_fuse = 1;
     bool fused_norm_scale = false;
+    ggml_type add_type = GGML_TYPE_COUNT;
 
     ggml_metal_buffer_id bid_fuse[2] = { bid_src0, bid_src0 };
 
@@ -4911,6 +4954,10 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
                 args.nbf1[i] = fs->nb[1];
                 args.nbf2[i] = fs->nb[2];
                 args.nbf3[i] = fs->nb[3];
+
+                if (fn->op == GGML_OP_ADD) {
+                    add_type = fs->type;
+                }
             }
 
             if (debug_fusion > 1) {
@@ -4952,7 +4999,7 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = fused_norm_scale ?
         ggml_metal_library_get_pipeline_norm_scale(lib, op) :
-        ggml_metal_library_get_pipeline_norm(lib, op, n_fuse);
+        ggml_metal_library_get_pipeline_norm(lib, op, n_fuse, add_type);
 
     int nth = 32; // SIMD width
 
@@ -5346,7 +5393,7 @@ int ggml_metal_op_conv_2d_dw(ggml_metal_op_t ctx, int idx) {
 
     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
     GGML_ASSERT(op->type == GGML_TYPE_F32);
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 || op->src[0]->type == GGML_TYPE_F32);
 
     const int32_t s0 = ((const int32_t *) op->op_params)[0];
     const int32_t s1 = ((const int32_t *) op->op_params)[1];

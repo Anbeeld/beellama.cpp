@@ -12,7 +12,7 @@ assert "constexpr size_t compute_headroom_min = 256;" in src, "small meta buffer
 assert "std::max(compute_headroom * n_tensors, compute_headroom_min) * ggml_tensor_overhead() + ggml_tensor_overhead()" in src, (
     "rotating tensor containers must reserve compute views plus alignment headroom"
 )
-assert "for (size_t i = 0; i < backend_ctx->max_subgraphs; i++)" in src, (
+assert "for (size_t i = 0; i < projection.max_subgraphs; i++)" in src, (
     "resetting the meta graph context must recreate every reserved main-graph slot; "
     "otherwise a later topology can reactivate a pointer freed by ctx.reset"
 )

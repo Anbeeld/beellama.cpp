@@ -189,7 +189,7 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         }
 
         for (const auto & part : gen_parts) {
-            data.prompt.append(part.text, part.is_input);
+            data.prompt.append(part.text, part.mark);
         }
     }
 

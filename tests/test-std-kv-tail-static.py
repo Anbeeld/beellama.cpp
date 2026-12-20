@@ -32,7 +32,10 @@ def main() -> None:
 
     cuda_out_prod = (ROOT / "ggml/src/ggml-cuda/out-prod.cu").read_text(encoding="utf-8")
     cpu_out_prod = (ROOT / "ggml/src/ggml-cpu/ops.cpp").read_text(encoding="utf-8")
-    backend_tests = (ROOT / "tests/test-backend-ops.cpp").read_text(encoding="utf-8")
+    backend_tests = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted((ROOT / "tests/test-backend-ops").glob("*"))
+        if path.suffix in {".cpp", ".h"}
+    )
     missing = {
         cache_type: [
             name

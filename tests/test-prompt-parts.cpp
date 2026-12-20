@@ -105,7 +105,7 @@ bool has_part(const std::vector<common_chat_prompt_part> & parts, const std::str
     // append() coalesces adjacent same-provenance text. The complete expected
     // span must still belong to one part with the required provenance.
     return std::any_of(parts.begin(), parts.end(), [&](const auto & part) {
-        return part.text.find(val) != std::string::npos && part.is_input == is_input;
+        return part.text.find(val) != std::string::npos && part.is_input() == is_input;
     });
 }
 
@@ -203,8 +203,8 @@ void test_normal_prompt_token_ids_unchanged(const test_ctx & c) {
         if (part.text.empty()) {
             continue;
         }
-        has_template_part = has_template_part || !part.is_input;
-        has_input_part    = has_input_part    ||  part.is_input;
+        has_template_part = has_template_part || !part.is_input();
+        has_input_part    = has_input_part    ||  part.is_input();
     }
     CHECK(has_template_part);
     CHECK(has_input_part);
@@ -345,7 +345,7 @@ void test_gpt_oss_return_replacement(const test_ctx & c) {
     CHECK(concat_parts(p.prompt.parts).find("<|return|>") == std::string::npos);
     if (!p.prompt.parts.empty()) {
         CHECK(ends_with(p.prompt.parts.back().text, "<|end|>"));
-        CHECK(!p.prompt.parts.back().is_input);
+        CHECK(!p.prompt.parts.back().is_input());
     }
 }
 
@@ -404,8 +404,8 @@ void test_qwen3_coder_continuation_provenance(const test_ctx & c) {
     // part right before the continued content
     bool prefix_before_content = false;
     for (size_t i = 1; i < p.prompt.parts.size(); i++) {
-        if (p.prompt.parts[i].text == last.content && p.prompt.parts[i].is_input &&
-            ends_with(p.prompt.parts[i - 1].text, "<|im_start|>assistant\n") && !p.prompt.parts[i - 1].is_input) {
+        if (p.prompt.parts[i].text == last.content && p.prompt.parts[i].is_input() &&
+            ends_with(p.prompt.parts[i - 1].text, "<|im_start|>assistant\n") && !p.prompt.parts[i - 1].is_input()) {
             prefix_before_content = true;
         }
     }
@@ -458,8 +458,8 @@ void test_gemma4_continuation_provenance(const test_ctx & c) {
 void test_completion_and_count_consistency(const test_ctx & c) {
     // Serialize the OAI chat request the same way the server does, then run
     // the shared tokenization path the way both endpoints do:
-    // - completion route: server_tokenize_prompt_parts(..., is_placeholder=false)
-    // - count route:      server_tokenize_prompt_parts(..., is_placeholder=true)
+    // - completion route: tokenize_chat_prompt(..., is_placeholder=false)
+    // - count route:      tokenize_chat_prompt(..., is_placeholder=true)
     server_chat_params opt;
     opt.use_jinja            = true;
     opt.prefill_assistant    = false;
@@ -482,25 +482,20 @@ void test_completion_and_count_consistency(const test_ctx & c) {
     };
     std::vector<raw_buffer> files;
     common_chat_session session;
-    const json llama_params = oaicompat_chat_params_parse(c.vocab, body, opt, files, session);
+    oaicompat_chat_params_parse(c.vocab, body, opt, files, session);
 
-    CHECK(llama_params.contains("prompt_parts"));
-    CHECK(llama_params.at("prompt_parts").is_array());
-    CHECK(!llama_params.at("prompt_parts").empty());
-
-    // parse prompt_parts exactly like handle_completions_impl / handle_count_tokens
-    std::vector<common_chat_prompt_part> parts;
-    for (const auto & p : llama_params.at("prompt_parts")) {
-        parts.push_back({p.at("text").get<std::string>(), p.at("is_input").get<bool>()});
-    }
+    const auto & parts = session.prompt().parts;
+    CHECK(!parts.empty());
+    CHECK(concat_parts(parts) == session.prompt().str());
+    CHECK(has_part(parts, "<|im_start|>injected", true));
 
     const auto init_opt = mtmd_helper_init_opt_default();
     const auto completion_tokens =
-        server_tokenize_prompt_parts(c.vocab, nullptr, parts, files, init_opt, /*add_special=*/true,
-                                     /*is_placeholder=*/false).get_tokens();
+        tokenize_chat_prompt(c.vocab, nullptr, session, files, /*chat_input_special=*/false, init_opt,
+                             /*is_placeholder=*/false).get_tokens();
     const auto count_tokens =
-        server_tokenize_prompt_parts(c.vocab, nullptr, parts, files, init_opt, /*add_special=*/true,
-                                     /*is_placeholder=*/true).get_tokens();
+        tokenize_chat_prompt(c.vocab, nullptr, session, files, /*chat_input_special=*/false, init_opt,
+                             /*is_placeholder=*/true).get_tokens();
 
     CHECK_MSG(count_tokens.size() == completion_tokens.size(),
               "completion (%zu) and count (%zu) token paths disagree",
@@ -510,7 +505,7 @@ void test_completion_and_count_consistency(const test_ctx & c) {
 
     // and the protection must hold through the shared path
     const size_t n_tokens  = count_token(completion_tokens, c.im_start);
-    const size_t n_legacy  = count_token(common_tokenize(c.vocab, llama_params.at("prompt").get<std::string>(),
+    const size_t n_legacy  = count_token(common_tokenize(c.vocab, session.prompt().str(),
                                                         /*add_special=*/true, /*parse_special=*/true), c.im_start);
     CHECK_MSG(n_tokens == n_legacy - 1,
               "shared tokenization path lost the special-token protection (parts: %zu, legacy: %zu)",

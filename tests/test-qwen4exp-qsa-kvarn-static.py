@@ -44,8 +44,8 @@ def main() -> None:
         "the Qwen4Exp QSA attention cache must be marked as an indexer mirror"
     )
     mirror_guard = create_memory.split("set_indexer_mirror(true)", 1)[0].rsplit("if (", 1)[1]
-    assert "needs_mem_idx" in mirror_guard and "filter_idx" in mirror_guard, (
-        "only a model with an index cache may mirror: the mark must require both needs_mem_idx and filter_idx"
+    assert "layers.use_idx && layers.idx" in mirror_guard, (
+        "only a model with an index cache may mirror: the mark must require both layers.use_idx and layers.idx"
     )
 
     # The QSA path validates the cell-for-cell mirror; keep the invariant and the

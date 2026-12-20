@@ -7,7 +7,7 @@ extern "C" {
 #endif
 
 // Bee operation IDs and attention parameters differ across wire versions. Reject incompatible peers at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    13
+#define RPC_PROTO_MAJOR_VERSION    14
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    0
 

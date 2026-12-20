@@ -1,6 +1,12 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
+#include "common-fastdiv.cuh"
+#include "quantize-types.cuh"
 
 constexpr uint32_t GGML_CUDA_KVARN_STORE_ROUTE_STATS_ABI_VERSION = 2;
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml-backend-impl.h"
 
 #include <cstddef>

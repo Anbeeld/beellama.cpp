@@ -7,7 +7,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main() -> None:
-    source = (ROOT / "tests/test-backend-ops.cpp").read_text(encoding="utf-8")
+    source = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted((ROOT / "tests/test-backend-ops").glob("*"))
+        if path.suffix in {".cpp", ".h"}
+    )
 
     required = (
         'strcmp(argv[i], "--seed")',
