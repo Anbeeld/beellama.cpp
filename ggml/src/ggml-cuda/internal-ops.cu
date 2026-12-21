@@ -316,6 +316,93 @@ static __global__ void qsa_body_mask_kernel(
     }
 }
 
+static bool ggml_cuda_internal_qsa_body_mask_supported(const ggml_tensor * op) {
+    const ggml_tensor * src_tail       = op->src[0];
+    const ggml_tensor * top_k          = op->src[1];
+    const ggml_tensor * score          = op->src[2];
+    const ggml_tensor * blocks         = op->src[3];
+    const ggml_tensor * extra          = op->src[4];
+    const ggml_tensor * bias_read_idxs = op->src[5];
+
+    if (!src_tail || !top_k || !score || !blocks || !extra || !bias_read_idxs) {
+        return false;
+    }
+    if ((op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) ||
+            src_tail->type != op->type ||
+            src_tail->ne[2] != 1 || op->ne[2] != 1 || op->ne[3] != 1 ||
+            op->ne[0] <= 0 ||
+            src_tail->ne[1] * src_tail->ne[3] != op->ne[1] ||
+            src_tail->nb[0] != ggml_type_size(op->type) ||
+            op->nb[0] != ggml_type_size(op->type) ||
+            op->nb[1] % ggml_type_size(op->type) != 0) {
+        return false;
+    }
+    const int64_t n_tokens = op->ne[1];
+    return n_tokens > 0 &&
+        top_k->type == GGML_TYPE_I32          && top_k->ne[1] == n_tokens                 && top_k->ne[2] == 1 && top_k->ne[3] == 1 &&
+        score->type == GGML_TYPE_F32          && score->ne[1] == n_tokens                 && score->ne[2] == 1 && score->ne[3] == 1 &&
+        blocks->type == GGML_TYPE_I32         && blocks->ne[1] == score->ne[0]            && blocks->ne[2] == 1 && blocks->ne[3] == 1 &&
+        extra->type == GGML_TYPE_I32          && extra->ne[1] == n_tokens                 && extra->ne[2] == 1 && extra->ne[3] == 1 &&
+        bias_read_idxs->type == GGML_TYPE_I32 && bias_read_idxs->ne[0] == src_tail->ne[0] &&
+        bias_read_idxs->ne[1] == n_tokens     && bias_read_idxs->ne[2] == 1               && bias_read_idxs->ne[3] == 1;
+}
+
+template <typename T>
+static void ggml_cuda_internal_qsa_body_mask_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src_tail       = dst->src[0];
+    const ggml_tensor * top_k          = dst->src[1];
+    const ggml_tensor * score          = dst->src[2];
+    const ggml_tensor * blocks         = dst->src[3];
+    const ggml_tensor * extra          = dst->src[4];
+    const ggml_tensor * bias_read_idxs = dst->src[5];
+
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    const size_t  ts       = sizeof(T);
+    const size_t  si       = sizeof(int32_t);
+    const size_t  sf       = sizeof(float);
+    const bool vec = (n_kv * ts) % sizeof(int4) == 0 &&
+        dst->nb[1] % sizeof(int4) == 0 &&
+        (uintptr_t) dst->data % sizeof(int4) == 0;
+
+    qsa_body_mask_kernel<T><<<dim3((uint32_t) n_tokens, 1, 1), CUDA_QSA_TAIL_MASK_BLOCK_SIZE, 0, ctx.stream()>>>(
+        (const T *) src_tail->data,
+        (const int32_t *) top_k->data,
+        (const float *) score->data,
+        (const int32_t *) blocks->data,
+        (const int32_t *) extra->data,
+        (const int32_t *) bias_read_idxs->data,
+        (T *) dst->data,
+        n_kv,
+        src_tail->ne[0],
+        src_tail->ne[1],
+        top_k->ne[0],
+        blocks->ne[1],
+        blocks->ne[0],
+        extra->ne[0],
+        src_tail->nb[1] / ts, src_tail->nb[3] / ts,
+        dst->nb[1] / ts,
+        top_k->nb[0] / si, top_k->nb[1] / si,
+        score->nb[0] / sf, score->nb[1] / sf,
+        blocks->nb[0] / si, blocks->nb[1] / si,
+        extra->nb[0] / si, extra->nb[1] / si,
+        bias_read_idxs->nb[0] / si, bias_read_idxs->nb[1] / si,
+        vec);
+}
+
+static void ggml_cuda_internal_qsa_body_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    switch (dst->type) {
+        case GGML_TYPE_F16:
+            ggml_cuda_internal_qsa_body_mask_launch<half>(ctx, dst);
+            break;
+        case GGML_TYPE_F32:
+            ggml_cuda_internal_qsa_body_mask_launch<float>(ctx, dst);
+            break;
+        default:
+            GGML_ABORT("unsupported type");
+    }
+}
+
 // the MoE expert cache: the experts of a group of layers share its slots, with one LRU list per frequency class
 // its state is in tensors that the ops update in place:
 //   map      I32 [n_expert, n_layer]: slot of each expert, -1 if not cached
@@ -805,93 +892,6 @@ static __global__ void cache_fill(
         for (int64_t i = 16*n_vec + i0; i < row_size; i += di) {
             d[i] = s[i];
         }
-    }
-}
-
-static bool ggml_cuda_internal_qsa_body_mask_supported(const ggml_tensor * op) {
-    const ggml_tensor * src_tail       = op->src[0];
-    const ggml_tensor * top_k          = op->src[1];
-    const ggml_tensor * score          = op->src[2];
-    const ggml_tensor * blocks         = op->src[3];
-    const ggml_tensor * extra          = op->src[4];
-    const ggml_tensor * bias_read_idxs = op->src[5];
-
-    if (!src_tail || !top_k || !score || !blocks || !extra || !bias_read_idxs) {
-        return false;
-    }
-    if ((op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) ||
-            src_tail->type != op->type ||
-            src_tail->ne[2] != 1 || op->ne[2] != 1 || op->ne[3] != 1 ||
-            op->ne[0] <= 0 ||
-            src_tail->ne[1] * src_tail->ne[3] != op->ne[1] ||
-            src_tail->nb[0] != ggml_type_size(op->type) ||
-            op->nb[0] != ggml_type_size(op->type) ||
-            op->nb[1] % ggml_type_size(op->type) != 0) {
-        return false;
-    }
-    const int64_t n_tokens = op->ne[1];
-    return n_tokens > 0 &&
-        top_k->type == GGML_TYPE_I32          && top_k->ne[1] == n_tokens                 && top_k->ne[2] == 1 && top_k->ne[3] == 1 &&
-        score->type == GGML_TYPE_F32          && score->ne[1] == n_tokens                 && score->ne[2] == 1 && score->ne[3] == 1 &&
-        blocks->type == GGML_TYPE_I32         && blocks->ne[1] == score->ne[0]            && blocks->ne[2] == 1 && blocks->ne[3] == 1 &&
-        extra->type == GGML_TYPE_I32          && extra->ne[1] == n_tokens                 && extra->ne[2] == 1 && extra->ne[3] == 1 &&
-        bias_read_idxs->type == GGML_TYPE_I32 && bias_read_idxs->ne[0] == src_tail->ne[0] &&
-        bias_read_idxs->ne[1] == n_tokens     && bias_read_idxs->ne[2] == 1               && bias_read_idxs->ne[3] == 1;
-}
-
-template <typename T>
-static void ggml_cuda_internal_qsa_body_mask_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * src_tail       = dst->src[0];
-    const ggml_tensor * top_k          = dst->src[1];
-    const ggml_tensor * score          = dst->src[2];
-    const ggml_tensor * blocks         = dst->src[3];
-    const ggml_tensor * extra          = dst->src[4];
-    const ggml_tensor * bias_read_idxs = dst->src[5];
-
-    const int64_t n_kv     = dst->ne[0];
-    const int64_t n_tokens = dst->ne[1];
-    const size_t  ts       = sizeof(T);
-    const size_t  si       = sizeof(int32_t);
-    const size_t  sf       = sizeof(float);
-    const bool vec = (n_kv * ts) % sizeof(int4) == 0 &&
-        dst->nb[1] % sizeof(int4) == 0 &&
-        (uintptr_t) dst->data % sizeof(int4) == 0;
-
-    qsa_body_mask_kernel<T><<<dim3((uint32_t) n_tokens, 1, 1), CUDA_QSA_TAIL_MASK_BLOCK_SIZE, 0, ctx.stream()>>>(
-        (const T *) src_tail->data,
-        (const int32_t *) top_k->data,
-        (const float *) score->data,
-        (const int32_t *) blocks->data,
-        (const int32_t *) extra->data,
-        (const int32_t *) bias_read_idxs->data,
-        (T *) dst->data,
-        n_kv,
-        src_tail->ne[0],
-        src_tail->ne[1],
-        top_k->ne[0],
-        blocks->ne[1],
-        blocks->ne[0],
-        extra->ne[0],
-        src_tail->nb[1] / ts, src_tail->nb[3] / ts,
-        dst->nb[1] / ts,
-        top_k->nb[0] / si, top_k->nb[1] / si,
-        score->nb[0] / sf, score->nb[1] / sf,
-        blocks->nb[0] / si, blocks->nb[1] / si,
-        extra->nb[0] / si, extra->nb[1] / si,
-        bias_read_idxs->nb[0] / si, bias_read_idxs->nb[1] / si,
-        vec);
-}
-
-static void ggml_cuda_internal_qsa_body_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    switch (dst->type) {
-        case GGML_TYPE_F16:
-            ggml_cuda_internal_qsa_body_mask_launch<half>(ctx, dst);
-            break;
-        case GGML_TYPE_F32:
-            ggml_cuda_internal_qsa_body_mask_launch<float>(ctx, dst);
-            break;
-        default:
-            GGML_ABORT("unsupported type");
     }
 }
 

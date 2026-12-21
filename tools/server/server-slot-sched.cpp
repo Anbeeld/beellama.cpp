@@ -1103,7 +1103,7 @@ bool server_prompt_cache::load(
         const auto & tokens = from_disk.prompt.tokens;
         const auto rollback = tokens.pos_next() - tokens.pos_next(plan.lexical_tokens);
         const size_t usable = rollback <= int64_t(native_rollback_limit) ? plan.lexical_tokens : plan.restorable_tokens;
-        if (usable > restorable && usable - restorable > disk->min_tokens) {
+        if (usable > restorable && usable - restorable > (size_t) disk->min_tokens) {
             best = &from_disk;
             lexical_tokens = plan.lexical_tokens;
         }
