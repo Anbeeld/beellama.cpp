@@ -45,7 +45,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                  uint32_t   tail_tokens,
                 ggml_type   tail_type,
                  uint32_t   tail_tokens_requested,
-                 uint32_t   tail_rollback_tokens) :
+                 uint32_t   tail_rollback_tokens,
+               const char * attn_mmap_dir,
+    const layer_filter_cb & filter_attn_mmap) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -53,7 +55,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
         filter_attn, filter_recr, n_ubatch,
-        tail_tokens, tail_type, tail_tokens_requested, tail_rollback_tokens),
+        tail_tokens, tail_type, tail_tokens_requested, tail_rollback_tokens,
+        attn_mmap_dir, filter_attn_mmap),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own

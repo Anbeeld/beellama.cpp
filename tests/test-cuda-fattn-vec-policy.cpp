@@ -85,7 +85,8 @@ int main(int argc, char ** argv) {
         "the compiled default and ALL modes must use the validated CMake pair lists");
     const std::string vec_gate = slice_between(fattn, "#define FATTN_VEC_CASE(", "#define FATTN_VEC_CASES_ALL_D(");
     ok &= expect(instances.find("IN_LIST FA_COMBINATIONS") != std::string::npos &&
-                 instances.find("add_compile_definitions(${COMBINATION_DEF}=${COMPILED})") != std::string::npos &&
+                 instances.find(R"(set_property(SOURCE "${DIR}/fattn.cu" "${DIR}/fattn-tile.cu" APPEND PROPERTY )"
+                                R"(COMPILE_DEFINITIONS ${COMBINATION_DEF}=${COMPILED}))") != std::string::npos &&
                  vec_gate.find("if constexpr (GGML_CUDA_FA_##type_K_case##_##type_V_case)") != std::string::npos &&
                  fattn.find("return ggml_cuda_get_fattn_vec_case(128, type_K, type_V) != nullptr;") != std::string::npos,
         "vector dispatch must honor the compiled-pair definition from the same CMake list that selects the sources");

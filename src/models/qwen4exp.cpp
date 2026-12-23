@@ -1415,7 +1415,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // Route the selection through the generic builder to retain KVarN/exact tails.
         cb(sel, "kq_mask_qsa", il);
         return build_attn(inp, nullptr, nullptr, q_cur, k_cur, v_cur,
-                nullptr, nullptr, nullptr, kq_scale, il, sel, n_sel,
+                nullptr, nullptr, nullptr, kq_scale, il, sel, nullptr, n_sel,
                 kq_mask_tail_override, kq_mask_override_has_body_mask);
     }
 
@@ -1436,6 +1436,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_build_forward_expand(gf, q_cur);
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
+
+    // finish the selection on the device before cpy_k/cpy_v so store + host gather stay in one CPU split
+    if (sel_rows) {
+        ggml_build_forward_expand(gf, sel_rows);
+        ggml_build_forward_expand(gf, sel);
+    }
 
     const auto * mctx_cur = inp->mctx;
 

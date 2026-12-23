@@ -1,20 +1,46 @@
 #include "parsers.h"
 
-// An assistant turn is rendered as one or more messages, each
-// "<|start|>assistant to=<recipient><|message|>{content}{END}" where END is
-// <|eom|> (more messages follow) or <|eot|> (end of turn):
-//   - chain-of-thought: to=self, terminated by <|eom|>
-//   - final answer:     to=user, terminated by <|eot|>
-// The generation prompt is just "<|start|>assistant"; the model emits its own
-// " to=...<|message|>".
-common_chat_params common_chat_params_init_muse_glimmer(const common_chat_template &          tmpl,
-                                                               const autoparser::generation_params & inputs) {
+namespace {
+
+struct muse_dialect final : common_chat_dialect {
+    bool is_freeform_reasoning;
+
+    explicit muse_dialect(bool is_freeform_reasoning)
+        : is_freeform_reasoning(is_freeform_reasoning) {}
+
+    const char * name() const override { return "Muse"; }
+
+    void adjust_caps(chat_template_caps & caps) const override {
+        // Muse Glimmer interpolates reasoning_strength verbatim without validating it;
+        // Muse Spark and Muse Glimmer 1.5 define reasoning_effort_map, which caps_get infers directly.
+        if (is_freeform_reasoning) {
+            jinja::caps_set_reasoning_effort_levels(caps, { "low", "medium", "high", "xhigh" });
+        }
+    }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+// Muse Glimmer and Muse Spark parser.
+// The assistant turn is a list of messages:
+//   <|start|>assistant to=self<|message|>REASONING<|eom|>
+//   <|start|>assistant to=commentary<|message|>CONTENT<|eom|>
+//   <|start|>assistant to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eom|>
+//   <|start|>assistant to=user<|message|>CONTENT<|eom|>
+common_chat_params muse_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
+
+    data.thinking_start_tag = "<|start|>assistant to=self<|message|>";
+    data.thinking_end_tags  = {"<|eom|>"};
 
     data.preserved_tokens = {
         "<|start|>", "<|message|>", "<|eom|>",
@@ -74,6 +100,10 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         }
         auto analysis = p.ref("analysis");
 
+        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
+
+        auto aside = p.rule("aside", analysis | preamble);
+
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
 
@@ -129,18 +159,20 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
             auto tool_calls = p.rule("tool-calls", tool_choice + more);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + analysis) + tool_calls;
+                // Limit to a single analysis channel before a tool call.
+                return p.optional(start + analysis) + tool_calls;
             }
+
             auto trailing_calls = p.optional(eom + tool_calls);
-            return p.zero_or_more(start + analysis) + (tool_calls | (start + final_msg + trailing_calls));
+            return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + analysis) + start + final_msg;
+        return p.zero_or_more(start + aside) + start + final_msg;
     });
 
     if (include_grammar) {
         // Every message starts with a recipient header, so the grammar is not lazy.
-        // The model cannot generate a recipient that is not self, user, or a tool.
+        // The model cannot generate a recipient that is not self, commentary, user, or a tool.
         data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder);
@@ -148,4 +180,18 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_muse(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // Muse Glimmer and Muse Spark format using " to=<recipient>" recipients and <|eom|>/<|eot|> message terminators.
+    if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
+        const bool is_freeform_reasoning =
+            src.find("reasoning_strength") != std::string::npos &&
+            src.find("reasoning_effort_map") == std::string::npos;
+        return std::make_unique<muse_dialect>(is_freeform_reasoning);
+    }
+    return nullptr;
 }

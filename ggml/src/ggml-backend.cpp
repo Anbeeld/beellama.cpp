@@ -1266,6 +1266,7 @@ struct ggml_backend_sched {
     int n_splits;
     int splits_capacity;
     bool adjacent_meta_decode;
+    struct ggml_tensor ** meta_scratch;
 
     // pipeline parallelism support
     int n_copies;
@@ -1857,9 +1858,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                     // Start a new split when the current dynamically allocated input
                     // block is full and this source would add another cross-backend copy.
-                    // This preserves upstream's weight-lifetime behavior without treating
-                    // the initial capacity as a hard limit.
-                    if (split->n_inputs >= split->inputs_capacity) {
+                    // Zero capacity means the first input has yet to allocate the block.
+                    if (split->inputs_capacity > 0 && split->n_inputs >= split->inputs_capacity) {
                         const size_t id = hash_id(src);
                         int src_backend_id = sched->hv_tensor_backend_ids[id];
                         bool supported = ggml_backend_sched_buffer_supported(sched, src, cur_backend_id);
@@ -1953,7 +1953,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             for (int c = 0; c < sched->n_copies; c++) {
                                 struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, input);
                                 if (is_split_host_copy) {
-                                    ggml_format_name(tensor_copy, "s%d#%s#%s", i_split, ggml_backend_name(backend), input->name);
+                                    ggml_format_name(tensor_copy, "%s#%s#s%d", ggml_backend_name(backend), input->name, i_split);
                                 } else {
                                     ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), input->name, c);
                                 }
@@ -2139,6 +2139,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     struct ggml_cgraph * graph_copy = &sched->graph;
 
     int n_dep_nodes_added = 0;
+    int n_meta_scratch = 0;
 
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
@@ -2172,6 +2173,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
                         graph_copy->nodes[graph_copy->n_nodes++] = t;
                         scratch_pending.erase(t);
+                        // Scratch belongs to the allocation graph only. Expose it to Meta as a split
+                        // leaf so projection rebuilds can remap backend-specific extra pointers.
+                        if (ggml_backend_is_meta(sched->backends[split->backend_id])) {
+                            if (n_meta_scratch == 0) {
+                                sched->meta_scratch = (ggml_tensor **) realloc(sched->meta_scratch, n_scratch_nodes * sizeof(ggml_tensor *));
+                                GGML_ASSERT(sched->meta_scratch != nullptr);
+                            }
+                            if (split->graph.n_leafs == 0) {
+                                split->graph.leafs = sched->meta_scratch + n_meta_scratch;
+                            }
+                            sched->meta_scratch[n_meta_scratch++] = t;
+                            ++split->graph.n_leafs;
+                        }
                     }
                 }
             }
@@ -2639,6 +2653,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+                gv.leafs = split->graph.leafs;
+                gv.n_leafs = split->graph.n_leafs;
 
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                 if (ec != GGML_STATUS_SUCCESS) {
@@ -2819,6 +2835,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         free(sched->splits[i].inputs);
     }
     free(sched->splits);
+    free(sched->meta_scratch);
     free(sched->graph_inputs);
     free(sched->hv_tensor_backend_ids);
     free(sched->hv_tensor_copies);

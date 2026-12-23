@@ -29,6 +29,8 @@ public:
         const layer_filter_cb & filter_mla,
         const layer_filter_cb & filter_lid,
         const  layer_reuse_cb & reuse,
+                 const char *   mmap_dir = nullptr,
+        const layer_filter_cb & filter_mmap = nullptr,
                      uint32_t   n_ubatch = 0,
                      uint32_t   tail_tokens = 0,
                     ggml_type   tail_type = GGML_TYPE_F16,
@@ -75,6 +77,8 @@ public:
             llama_kv_tail_coverage_info & out) const override;
     void reset_kv_tail_planner_timing() override;
     uint64_t get_kv_tail_planner_timing_ns() const override;
+
+    uint32_t n_layers_in_file() const override;
 
     // state write/load
 

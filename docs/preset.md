@@ -92,6 +92,26 @@ from preset serialization and public router metadata. Supply `HF_TOKEN` in the
 router environment (or `--hf-token` at startup); child model processes receive
 only the environment value, never a token-bearing argv entry.
 
+## Startup configuration
+
+Tools load existing configuration files in order. Later files override earlier ones.
+
+1. System defaults come from `/etc/llama/config.ini` or
+   `%PROGRAMDATA%\llama\config.ini` on Windows. Tools read the corresponding
+   file in the old `llama.cpp` directory first.
+2. User defaults come from `$XDG_CONFIG_HOME/llama/config.ini` (normally
+   `~/.config/llama/config.ini`) or `%APPDATA%\llama\config.ini` on Windows.
+   If this file is missing, the tool tries to move the old user configuration
+   from the `llama.cpp` directory and reads it there if the move fails.
+
+Each file supplies shared `[*]` settings followed by the default section,
+which includes options before the first section header. Tools ignore named
+model sections and unsupported options. Environment variables, command-line
+arguments and router model presets can override these defaults.
+
+Keep model selection out of system defaults. A configured `hf-repo` can
+still select a remote model when you pass a local path with `-m`.
+
 ## BeeLlama migration rules
 
 New presets must use `draft-dflash`, standard q cache names, or `kvarnN` target

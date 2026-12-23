@@ -348,6 +348,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_lfm2moe(params);
         case LLM_ARCH_LFM3:
             return new llama_model_lfm3(params);
+        case LLM_ARCH_QUARK:
+            return new llama_model_quark(params);
         case LLM_ARCH_ZAYA1:
             return new llama_model_zaya1(params);
         case LLM_ARCH_SMALLTHINKER:
@@ -3535,6 +3537,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     }
 
     if (layers.use_idx) {
+        llama_memory_i::layer_filter_cb filter_attn_mmap = nullptr;
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            filter_attn_mmap = [&](int32_t il) {
+                return il >= 0 && (size_t) il < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0;
+            };
+        }
+
         // sparse attention over a per-token indexer cache, in its own memory type
         return new llama_memory_hybrid_idx(
             /* model             */ *this,
@@ -3558,7 +3567,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* filter_recr       */ std::move(layers.recr),
             /* filter_idx        */ std::move(layers.idx),
             params.kv_tail_tokens, params.kv_tail_type, params.kv_tail_tokens_requested,
-            params.kv_tail_rollback_tokens);
+            params.kv_tail_rollback_tokens,
+            /* attn_mmap_dir     */ cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(),
+            /* filter_attn_mmap  */ std::move(filter_attn_mmap));
     }
 
     return new llama_memory_hybrid(
@@ -4014,6 +4025,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LFM2:
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LFM3:
+        case LLM_ARCH_QUARK:
         case LLM_ARCH_ZAYA1:
         case LLM_ARCH_SMALLTHINKER:
         case LLM_ARCH_SEED_OSS:

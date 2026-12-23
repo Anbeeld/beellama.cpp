@@ -27,6 +27,8 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     const layer_filter_cb & filter_mla,
     const layer_filter_cb & filter_lid,
     const  layer_reuse_cb & reuse,
+               const char * mmap_dir,
+    const layer_filter_cb & filter_mmap,
                  uint32_t   n_ubatch,
                  uint32_t   tail_tokens,
                 ggml_type   tail_type,
@@ -40,7 +42,8 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
             model, no_alloc, model.hparams, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
             n_swa, swa_type, nullptr, filter_mla, reuse, nullptr,
-            n_ubatch, tail_tokens, tail_type, tail_tokens_requested, false, tail_rollback_tokens);
+            n_ubatch, tail_tokens, tail_type, tail_tokens_requested, false, tail_rollback_tokens,
+            0, "", false, false, mmap_dir, filter_mmap);
 
     // we use llama_kv_cache for caching indexer keys
     // by hand-tweaking some hparams we fool it to create
@@ -130,6 +133,10 @@ llama_pos llama_kv_cache_dsa::seq_pos_min(llama_seq_id seq_id) const {
 
 llama_pos llama_kv_cache_dsa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_mla->seq_pos_max(seq_id);
+}
+
+uint32_t llama_kv_cache_dsa::n_layers_in_file() const {
+    return get_mla()->n_layers_in_file();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa::memory_breakdown() const {

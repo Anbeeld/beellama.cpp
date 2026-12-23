@@ -1506,9 +1506,9 @@ static bool test_tensor_wire_types() {
     helper_write(file, uint64_t(0)); // metadata
     helper_write(file, uint64_t(3));
     helper_write(file, "fp8", 3);
+    const long dims_offset = ftell(file);
     helper_write(file, uint32_t(1)); // dimensions
     helper_write(file, uint64_t(sizeof(fp8_data)));
-    const long type_offset = ftell(file);
     helper_write(file, uint32_t(43)); // upstream wire ID, NOT Bee's Q6_0 enum
     helper_write(file, uint64_t(0));
     while (ftell(file) % GGUF_DEFAULT_ALIGNMENT != 0) {
@@ -1540,7 +1540,7 @@ static bool test_tensor_wire_types() {
         GGML_ASSERT(original);
         ggml_tensor * tensor = ggml_new_tensor_1d(original, type,
             type == GGML_TYPE_F8_E4M3 ? sizeof(fp8_data) : ggml_blck_size(type));
-        ggml_set_name(tensor, "fp8"); // same descriptor length as the external fixture
+        ggml_set_name(tensor, "fp8"); // same name length as the external fixture
         std::vector<uint8_t> bytes(ggml_nbytes(tensor));
         if (type == GGML_TYPE_F8_E4M3) {
             memcpy(bytes.data(), fp8_data, sizeof(fp8_data));
@@ -1554,7 +1554,16 @@ static bool test_tensor_wire_types() {
         gguf_add_tensor(output, tensor);
         file = tmpfile();
         GGML_ASSERT(file && gguf_write_to_file_ptr(output, file, false));
-        GGML_ASSERT(fseek(file, type_offset, SEEK_SET) == 0);
+        // The writer includes trailing singleton dimensions, unlike the external fixture.
+        GGML_ASSERT(fseek(file, dims_offset, SEEK_SET) == 0);
+        uint32_t n_dims = 0;
+        GGML_ASSERT(fread(&n_dims, sizeof(n_dims), 1, file) == 1);
+        GGML_ASSERT(n_dims == GGML_MAX_DIMS);
+        for (uint32_t i = 0; i < n_dims; ++i) {
+            uint64_t extent = 0;
+            GGML_ASSERT(fread(&extent, sizeof(extent), 1, file) == 1);
+            GGML_ASSERT(extent == uint64_t(tensor->ne[i]));
+        }
         uint32_t wire_type = 0;
         GGML_ASSERT(fread(&wire_type, sizeof(wire_type), 1, file) == 1);
         GGML_ASSERT(wire_type == (type == GGML_TYPE_F8_E4M3 ? 43u : 144u));

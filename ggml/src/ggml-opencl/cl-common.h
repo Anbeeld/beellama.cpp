@@ -454,6 +454,10 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_fa_q8_rows_f32 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8_dk512 = nullptr;
+    // sparse FA (n_kv_max): compact the visible cells, gather them into dense K/V/mask
+    bool sparse_kernels_attempted = false;
+    cl_kernel kernel_flash_attn_sparse_compact = nullptr;
+    cl_kernel kernel_flash_attn_sparse_gather = nullptr;
     // prefill in on-chip global memory, key is (dk, dv, gqa)
     std::map<std::tuple<int, int, int>, cl_kernel> gmem_kernels;
     // the same for a few query rows, key is (dk, dv, rows per job)
@@ -546,6 +550,10 @@ struct ggml_backend_opencl_context {
     bool fp16_support;
     bool has_vector_subgroup_broadcast;
     bool has_khr_subgroup_shuffle = false;
+    // Some Adreno compilers fail (build error -6, or a crash) on a program that defines any kernel
+    // after one that calls a subgroup builtin (sub_group_reduce_*, _scan_*, _shuffle_*). Such a
+    // device gets one program per kernel (see cl_create_kernel_for).
+    bool split_kernel_programs = false;
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
     // The dp4a MoE GEMM paths (and the load-time layouts they read) gate on the
@@ -612,6 +620,8 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
+    // sparse FA: count + idx[cap] + K/V/mask gathered over cap cells
+    ggml_cl_buffer prealloc_flash_attn_sparse;
     // q8_1-quantized reordered MoE activations for the dp4a prefill GEMM.
     ggml_cl_buffer prealloc_moe_qa;   // int8 quants  [tok_slots * ne00]
     ggml_cl_buffer prealloc_moe_da;   // per-block d  [tok_slots * ne00/32] (half)
@@ -701,6 +711,8 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffers for MoE router table preprocess
     bool toggle_reorder = false;
+    // the routing table the post-router tables were last built from; cleared per graph
+    const ggml_tensor * moe_reorder_ids = nullptr;
     ggml_cl_buffer prealloc_post_router;
     ggml_cl_buffer prealloc_emap;
     ggml_cl_buffer prealloc_hist;
@@ -751,6 +763,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_solve_tri_kernels solve_tri = {};
     ggml_opencl_im2col_kernels im2col = {};
     ggml_opencl_im2col_3d_kernels im2col_3d = {};
+    ggml_opencl_col2im_1d_kernels col2im_1d = {};
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};
@@ -965,6 +978,9 @@ struct ggml_backend_opencl_context {
                 fill.kernel_fill_f16,
                 xielu.kernel_xielu_f32,
                 xielu.kernel_xielu_f16,
+                relu.kernel_leaky_relu,
+                col2im_1d.kernel_f32,
+                col2im_1d.kernel_f16,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
                 fa.kernel_mul_mm_q8_f32_kqv,
                 fa.kernel_fa_p8_fixup,
@@ -2559,13 +2575,22 @@ struct ggml_backend_opencl_buffer_context {
 };
 
 std::string read_file(const std::string & path);
-cl_program build_program_from_source_ex(
-        cl_context ctx, cl_device_id dev, const char * program_buffer,
-        const std::string & compile_opts, bool fatal,
-        const char * tag = nullptr, cl_command_queue retry_queue = nullptr);
 cl_program build_program_from_source(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
-        const std::string & compile_opts, bool fatal = true);
+        const std::string & compile_opts, bool fatal = true,
+        const char * tag = nullptr, cl_command_queue retry_queue = nullptr);
+// Creates kernel `name` from `kernel_src`. Normally the file is built once into `shared` (on first
+// use; the caller releases it). Where a program may hold only one kernel (split_kernel_programs),
+// the kernel is built alone with -DGGML_CL_ONLY=<idx>, idx being its guard in the .cl source, and
+// that program is released once the kernel holds it.
+cl_kernel cl_create_kernel_for(
+        ggml_backend_opencl_context * backend_ctx, const std::string & kernel_src,
+        const std::string & compile_opts, cl_program & shared, int idx,
+        const char * name, cl_int * err);
+cl_program build_program_from_source_cached_ex(
+        ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
+        const std::string & compile_opts, bool fatal,
+        const char * tag, cl_command_queue retry_queue);
 cl_program build_program_from_binary(
         cl_context ctx, cl_device_id dev, const char * program_buffer,
         const std::string & compile_opts, size_t bin_size = 0);
@@ -2602,6 +2627,7 @@ bool ggml_cl_iq3_xxs_use_noshuffle(const ggml_backend_opencl_context * backend_c
 bool ggml_cl_iq1_m_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_iq1_s_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_iq4_xs_use_noshuffle(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
+bool ggml_cl_iq_moe_aos(const ggml_tensor * tensor);
 bool adreno_e17_compiler_quirks(const ggml_backend_opencl_context * backend_ctx);
 bool use_adreno_moe_kernels(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool enable_adreno_trans_weight(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);

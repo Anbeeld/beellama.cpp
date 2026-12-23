@@ -247,6 +247,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--service-sock PATH` | for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)<br/>(env: LLAMA_ARG_SERVICE_SOCK) |
 | `--models-autoload, --no-models-autoload` | for router server, whether to automatically load models (default: enabled)<br/>(env: LLAMA_ARG_MODELS_AUTOLOAD) |
 | `--jinja, --no-jinja` | whether to use jinja template engine for chat (default: enabled)<br/>(env: LLAMA_ARG_JINJA) |
+| `--prompt-hints [on\|off]` | add tool-choice hints to chat prompts ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_PROMPT_HINTS) |
 | `--reasoning-format FORMAT` | controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:<br/>- none: leaves thoughts unparsed in `message.content`<br/>- deepseek: puts thoughts in `message.reasoning_content`<br/>- deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content`<br/>(default: auto)<br/>(env: LLAMA_ARG_THINK) |
 | `-rea, --reasoning [on\|off\|auto]` | Use reasoning/thinking in the chat ('on', 'off', or 'auto', default: 'auto' (detect from template))<br/>(env: LLAMA_ARG_REASONING) |
 | `--reasoning-effort LEVEL` | reasoning effort level given to the chat template: 'default' to keep the template default,<br/>or a level such as 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max' (default: default)<br/>(env: LLAMA_ARG_REASONING_EFFORT) |
@@ -444,6 +445,15 @@ The child process runs with the same privileges as the server, so only declare c
 Note: `--ui-mcp-proxy` is unrelated, it only lets Llama Chat reach public MCP servers that do not send CORS headers. By default it refuses local and private addresses (loopback, LAN, link-local); either connect to those from Llama Chat directly (the MCP server must send CORS headers), or add `--ui-mcp-proxy-allow-private-urls`.
 
 Any server written against the [MCP specification](https://modelcontextprotocol.io) works as is, whether it uses an official SDK or not: the transport is one JSON-RPC message per line on stdio, so a script wrapping an existing program is a valid server too.
+
+### Llama Chat's settings in ui.json
+
+Llama Chat keeps its settings in `${XDG_CONFIG_HOME:-~/.config}/llama/ui.json` (`%APPDATA%\llama\ui.json` on Windows), so every browser that opens the server starts with the same ones. The file is a flat object of the settings that differ from their defaults, the shape `--ui-config-file` takes, and never holds the API key or the MCP servers. Sending with Enter and the MCP switch also stay in each browser, as their defaults depend on it.
+
+- `GET /storage/settings`: `{"writable", "path", "settings"}`, with `settings` null until the file exists.
+- `POST /storage/settings` with the settings object: replaces the file.
+
+The file is read and written only with `--cors-origins` other than `*` and on a loopback address or with `--api-key`. Elsewhere `GET` answers `{"writable": false}` and the settings stay in each browser.
 
 ### CORS
 
@@ -1524,7 +1534,9 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `chat_template_kwargs`: Allows sending additional parameters to the json templating system. For example: `{"enable_thinking": false}`
 
-`reasoning_effort`: If set to `none`, reasoning will be disabled for this request. Other values (e.g., `low`, `max`) have no effect on reasoning.
+`prompt_hints`: Overrides `--prompt-hints` for this request. When enabled (the default), the server can append a tool-choice hint to the last user message. Plain `auto` and `required` leave the prompt unchanged.
+
+`reasoning_effort`: Set to `none` or `off` to disable reasoning. Other nonempty values are passed to the chat template unless the template rejects the requested level.
 
 `reasoning_format`: The reasoning format to be parsed. If set to `none`, it will output the raw generated text.
 
@@ -2752,12 +2764,12 @@ For systemd or launchd, use `llama service run` to keep the router in the foregr
 
 ### Service socket and endpoints
 
-`llama service` talks to the router over a UNIX socket. Run `llama service status` to see its path. By default, `service.sock` is in `~/.config/llama.cpp` on Linux and macOS or `%APPDATA%\llama.cpp` on Windows. The same directory contains `service.json` (PID, address and startup arguments) and `service.log` (background output).
+`llama service` talks to the router over a UNIX socket. Run `llama service status` to see its path. By default, `service.sock` is in `~/.llama` on Linux and macOS or `%LOCALAPPDATA%\llama` on Windows, or in `$LLAMA_HOME` when it is set. The same directory contains `service.json` (PID, address and startup arguments) and `service.log` (background output). A service started by an older build keeps its files in `~/.config/llama.cpp` (`%APPDATA%\llama.cpp` on Windows), where `llama service` finds it until it stops.
 
 **Anyone with access to the socket can use the entire router API without an API key**, even when `--api-key` is set on the HTTP listener. Keep the socket and its directory private.
 
 ```sh
-curl --unix-socket "$HOME/.config/llama.cpp/service.sock" http://localhost/service/status
+curl --unix-socket "$HOME/.llama/service.sock" http://localhost/service/status
 ```
 
 To expose the same API on a standalone router, run `llama-server --service-sock PATH` without a model. The path must end in `.sock`. Unlike `--host PATH.sock`, `--service-sock` adds these endpoints, available only on the service socket:

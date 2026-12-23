@@ -45,7 +45,10 @@ public:
                  uint32_t   tail_tokens = 0,
                 ggml_type   tail_type = GGML_TYPE_F16,
                  uint32_t   tail_tokens_requested = UINT32_MAX,
-                 uint32_t   tail_rollback_tokens = 0);
+                 uint32_t   tail_rollback_tokens = 0,
+                            /* K/V of the sparse attention layers in a mapped file in this dir */
+               const char * attn_mmap_dir = nullptr,
+    const layer_filter_cb & filter_attn_mmap = nullptr);
 
     llama_memory_hybrid(
         const llama_model & model,
@@ -97,6 +100,8 @@ public:
             llama_kv_tail_coverage_info & out) const override;
     void reset_kv_tail_planner_timing() override;
     uint64_t get_kv_tail_planner_timing_ns() const override;
+
+    uint32_t n_layers_in_file() const override;
 
     // state write/load
 

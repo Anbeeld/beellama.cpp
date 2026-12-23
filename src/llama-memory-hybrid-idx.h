@@ -45,7 +45,10 @@ public:
                  uint32_t   tail_tokens = 0,
                 ggml_type   tail_type = GGML_TYPE_F16,
                  uint32_t   tail_tokens_requested = UINT32_MAX,
-                 uint32_t   tail_rollback_tokens = 0);
+                 uint32_t   tail_rollback_tokens = 0,
+                            /* K/V of the sparse attention layers in a mapped file in this dir */
+               const char * attn_mmap_dir = nullptr,
+    const layer_filter_cb & filter_attn_mmap = nullptr);
 
     llama_memory_hybrid_idx(
         const llama_model & model,

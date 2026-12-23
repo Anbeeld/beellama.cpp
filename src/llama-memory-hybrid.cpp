@@ -35,7 +35,9 @@ llama_memory_hybrid::llama_memory_hybrid(
                  uint32_t   tail_tokens,
                 ggml_type   tail_type,
                  uint32_t   tail_tokens_requested,
-                 uint32_t   tail_rollback_tokens) :
+                 uint32_t   tail_rollback_tokens,
+               const char * attn_mmap_dir,
+    const layer_filter_cb & filter_attn_mmap) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -61,7 +63,13 @@ llama_memory_hybrid::llama_memory_hybrid(
         tail_type,
         tail_tokens_requested,
         false,
-        tail_rollback_tokens
+        tail_rollback_tokens,
+        0,
+        "",
+        false,
+        false,
+        attn_mmap_dir,
+        filter_attn_mmap
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -228,6 +236,10 @@ llama_pos llama_memory_hybrid::seq_pos_min(llama_seq_id seq_id) const {
 llama_pos llama_memory_hybrid::seq_pos_max(llama_seq_id seq_id) const {
     // the max of the total cache is the min of the two caches' max values
     return std::min(mem_attn->seq_pos_max(seq_id), mem_recr->seq_pos_max(seq_id));
+}
+
+uint32_t llama_memory_hybrid::n_layers_in_file() const {
+    return mem_attn->n_layers_in_file();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdown() const {

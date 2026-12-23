@@ -18,14 +18,15 @@ static void test_cublas_zero_dim_guard_present(const char * source_file) {
 
     const std::string source((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
 
-    const auto impl = source.find("static void ggml_cuda_mul_mat_cublas_impl");
+    const auto impl = source.find("static bool ggml_cuda_mul_mat_cublas_impl");
+    const auto end = source.find("\n}", impl);
     const auto guard = source.find(
-        "ggml_is_empty(src0) || ggml_is_empty(src1) || ggml_is_empty(dst)", impl);
+        "if (ggml_is_empty(src0) || ggml_is_empty(src1) || ggml_is_empty(dst))", impl);
+    const auto early_return = source.find("return false;", guard);
+    const auto guard_end = source.find('}', guard);
     const auto first_dispatch = source.find("CUBLAS_CHECK", impl);
-    const bool has_guard = impl != std::string::npos &&
-        guard != std::string::npos &&
-        first_dispatch != std::string::npos &&
-        guard < first_dispatch;
+    const bool has_guard = end != std::string::npos && early_return < guard_end &&
+        guard_end < first_dispatch && first_dispatch < end;
 
     if (!has_guard) {
         fprintf(stderr, "missing zero-dimension cuBLAS guard in %s\n", source_file);
@@ -77,7 +78,7 @@ static void test_zero_column_mul_mat_is_noop(ggml_backend_t backend) {
 
 int main(int argc, char ** argv) {
     if (argc != 2) {
-        fprintf(stderr, "Usage: %s <ggml-cuda.cu>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <mm.cu>\n", argv[0]);
         return 1;
     }
 

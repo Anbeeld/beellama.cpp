@@ -709,7 +709,7 @@ if (TARGET ggml-cuda AND NOT BUILD_SHARED_LIBS)
         target_compile_definitions(test-cuda-fattn-vec-policy PRIVATE TEST_CUDA_ALL_PAIRS)
     endif()
 endif()
-llama_build_and_test(test-cuda-zero-dim-gemm.cpp ARGS ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda/ggml-cuda.cu)
+llama_build_and_test(test-cuda-zero-dim-gemm.cpp ARGS ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda/mm.cu)
 llama_build_and_test(test-cpu-out-prod.cpp)
 llama_build_and_test(test-cpu-fattn-support.cpp)
 

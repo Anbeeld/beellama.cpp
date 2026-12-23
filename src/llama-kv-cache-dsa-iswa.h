@@ -26,7 +26,9 @@ public:
                      uint32_t   n_ubatch,
         const layer_filter_cb & filter_mla,
         const layer_filter_cb & filter_lid,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+                 const char *   mmap_dir = nullptr,
+        const layer_filter_cb & filter_mmap = nullptr);
 
     ~llama_kv_cache_dsa_iswa() = default;
 
@@ -73,6 +75,8 @@ public:
             llama_kv_tail_coverage_info & out) const override;
     void reset_kv_tail_planner_timing() override;
     uint64_t get_kv_tail_planner_timing_ns() const override;
+
+    uint32_t n_layers_in_file() const override;
 
     // state write/load
 

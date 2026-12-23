@@ -38,6 +38,55 @@ static ggml_backend_meta_split_state mirrored(const ggml_tensor * tensor, void *
     return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1 };
 }
 
+// Model a backend that links a producer and scheduler scratch through extra.
+// The allocator sees the scratch, but the compute graph has no src edge to it.
+static void test_scratch_projection(ggml_backend_t backend, ggml_backend_t host, ggml_tensor * input) {
+    const auto optimize = [](ggml_backend_t, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+        CHECK(graph->n_nodes == 1);
+        auto producer = graph->nodes[0];
+        auto scratch = params->add_scratch(params->user_data, 128, producer, producer);
+        producer->extra = scratch;
+        scratch->extra = producer;
+    };
+    auto rank0 = ggml_backend_meta_simple_backend(backend, 0);
+    auto rank1 = ggml_backend_meta_simple_backend(backend, 1);
+    auto original0 = rank0->iface.graph_optimize;
+    auto original1 = rank1->iface.graph_optimize;
+    rank0->iface.graph_optimize = rank1->iface.graph_optimize = optimize;
+
+    ggml_context_ptr ctx(ggml_init({4*1024*1024, nullptr, true}));
+    auto out = ggml_scale(ctx.get(), input, 2.0f);
+    auto graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_t backends[] = {backend, host};
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, 2048, false, true));
+    ggml_backend_sched_set_tensor_backend(sched.get(), out, backend);
+    CHECK(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    CHECK(out->extra != nullptr);
+    rank0->iface.graph_optimize = original0;
+    rank1->iface.graph_optimize = original1;
+
+    const auto run = [&]() {
+        projected.clear();
+        observed.clear();
+        CHECK(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+        CHECK(projected.size() == 2 && observed.size() == 2);
+        CHECK(projected[0]->extra != projected[1]->extra);
+        for (const auto * producer : projected) {
+            const auto * scratch = static_cast<const ggml_tensor *>(producer->extra);
+            CHECK(scratch && scratch != out->extra && scratch->extra == producer);
+            CHECK(scratch->type == GGML_TYPE_I8 && ggml_nbytes(scratch) == 128);
+            CHECK(scratch->data && scratch->buffer == producer->buffer);
+        }
+        return observed;
+    };
+    const auto first = run();
+    CHECK(run() == first);
+    float scale = 3.0f;
+    std::memcpy(out->op_params, &scale, sizeof(scale));
+    CHECK(run() != first);
+}
+
 static void test_kvarn_reuse(ggml_backend_t backend, ggml_backend_t host) {
     ggml_init_params params = {4*1024*1024, nullptr, true};
     auto storage = ggml_init(params);
@@ -668,6 +717,7 @@ int main(int argc, char ** argv) {
     CHECK(generation != scaled);
     CHECK(run(3.0f) == generation);
     ggml_backend_sched_free(sched);
+    test_scratch_projection(backend, host, a);
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
     ggml_free(storage);

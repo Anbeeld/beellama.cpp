@@ -406,6 +406,7 @@ static bool write_file(const std::filesystem::path & path, const std::vector<cha
         return false;
     }
     f.write(data.data(), (std::streamsize)data.size());
+    f.close();
     return f.good();
 }
 
@@ -446,7 +447,7 @@ static std::pair<long, std::vector<char>> gguf_http_get(
 // For split models, returns the first shard (the one containing "00001-of-")
 // split_prefix is set to the portion before "-00001-of-XXXXX.gguf" when a split file is found
 static std::string detect_gguf_filename(const std::string & repo, const std::string & quant,
-                                        std::string & split_prefix) {
+                                        std::string & split_prefix, std::string & revision) {
     split_prefix.clear();
     std::string api_url = "https://huggingface.co/api/models/" + repo;
 
@@ -467,6 +468,13 @@ static std::string detect_gguf_filename(const std::string & repo, const std::str
     if (!j.contains("siblings") || !j["siblings"].is_array()) {
         fprintf(stderr, "gguf_fetch: unexpected HF API response format\n");
         return "";
+    }
+
+    // Pin every shard to the same snapshot, even if main advances during the download.
+    revision = j.contains("sha") && j["sha"].is_string() ? j["sha"].get<std::string>() : "";
+    if (revision.size() != 40 || revision.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+        fprintf(stderr, "gguf_fetch: missing or invalid revision for %s, bypassing cached headers\n", repo.c_str());
+        revision = "main";
     }
 
     std::vector<std::string> matches;
@@ -515,10 +523,12 @@ static std::string detect_gguf_filename(const std::string & repo, const std::str
 
 static std::optional<gguf_remote_model> fetch_and_parse(
         const std::string & repo,
+        const std::string & revision,
         const std::string & filename,
         const std::filesystem::path & cache_path,
+        bool require_cache_file,
         bool verbose) {
-    std::string url = "https://huggingface.co/" + repo + "/resolve/main/" + filename;
+    std::string url = "https://huggingface.co/" + repo + "/resolve/" + revision + "/" + filename;
 
     // Progressive download inspired by RangeView.fetchChunk()
     // Start at 2MB, double each time, cap at 64MB
@@ -547,7 +557,13 @@ static std::optional<gguf_remote_model> fetch_and_parse(
 
         auto result = gguf_parse_meta(body);
         if (result.has_value()) {
-            write_file(cache_path, body);
+            // The context loader reopens this path after fetching the metadata.
+            if (!write_file(cache_path, body)) {
+                fprintf(stderr, "gguf_fetch: failed to write %s\n", cache_path.string().c_str());
+                if (require_cache_file) {
+                    return std::nullopt;
+                }
+            }
             return result;
         }
 
@@ -564,23 +580,25 @@ static std::optional<gguf_remote_model> fetch_and_parse(
     return std::nullopt;
 }
 
-static std::filesystem::path get_cache_file_path(const std::filesystem::path & cdir, const std::string & repo_part, const std::string & filename) {
+static std::filesystem::path get_cache_file_path(const std::filesystem::path & cdir, const std::string & repo,
+                                                const std::string & revision, const std::string & filename) {
     std::string fname_part = sanitize_for_path(filename);
-    return cdir / std::filesystem::path(repo_part + "--" + fname_part + ".partial");
+    return cdir / revision / std::filesystem::path(sanitize_for_path(repo) + "--" + fname_part + ".partial");
 }
 
 // Try cache first, then fetch and parse a single GGUF shard.
 static std::optional<gguf_remote_model> fetch_or_cached(
         const std::string & repo,
+        const std::string & revision,
         const std::string & filename,
         const std::filesystem::path & cdir,
-        const std::string & repo_part,
+        bool require_cache_file,
         bool verbose) {
-    std::filesystem::path cache_path = get_cache_file_path(cdir, repo_part, filename);
+    std::filesystem::path cache_path = get_cache_file_path(cdir, repo, revision, filename);
 
-    {
+    if (revision != "main") {
         std::vector<char> cached;
-        if (std::filesystem::exists(cache_path) && read_file(cache_path, cached)) {
+        if (read_file(cache_path, cached)) {
             auto result = gguf_parse_meta(cached);
             if (result.has_value()) {
                 if (verbose) {
@@ -592,8 +610,8 @@ static std::optional<gguf_remote_model> fetch_or_cached(
     }
 
     std::error_code ec;
-    std::filesystem::create_directories(cdir, ec);
-    return fetch_and_parse(repo, filename, cache_path, verbose);
+    std::filesystem::create_directories(cache_path.parent_path(), ec);
+    return fetch_and_parse(repo, revision, filename, cache_path, require_cache_file, verbose);
 }
 
 std::optional<gguf_remote_model> gguf_fetch_model_meta(
@@ -602,15 +620,13 @@ std::optional<gguf_remote_model> gguf_fetch_model_meta(
         const std::string & cache_dir,
         bool verbose) {
     const std::filesystem::path cdir = cache_dir.empty() ? get_default_cache_dir() : std::filesystem::path(cache_dir);
-    std::string repo_part = sanitize_for_path(repo);
-
-    std::string split_prefix;
-    std::string filename = detect_gguf_filename(repo, quant, split_prefix);
+    std::string split_prefix, revision;
+    std::string filename = detect_gguf_filename(repo, quant, split_prefix, revision);
     if (filename.empty()) {
         return std::nullopt;
     }
 
-    auto model_opt = fetch_or_cached(repo, filename, cdir, repo_part, verbose);
+    auto model_opt = fetch_or_cached(repo, revision, filename, cdir, /*require_cache_file=*/false, verbose);
     if (!model_opt.has_value()) {
         fprintf(stderr, "gguf_fetch: failed to fetch %s\n", filename.c_str());
         return std::nullopt;
@@ -637,7 +653,7 @@ std::optional<gguf_remote_model> gguf_fetch_model_meta(
             snprintf(buf_tot, sizeof(buf_tot), "%05d", (int)model.n_split);
             std::string shard_name = split_prefix + "-" + buf_num + "-of-" + buf_tot + ".gguf";
 
-            auto shard = fetch_or_cached(repo, shard_name, cdir, repo_part, verbose);
+            auto shard = fetch_or_cached(repo, revision, shard_name, cdir, /*require_cache_file=*/false, verbose);
             if (!shard.has_value()) {
                 fprintf(stderr, "gguf_fetch: failed to fetch shard %d: %s\n", i, shard_name.c_str());
                 return std::nullopt;
@@ -663,16 +679,14 @@ gguf_context_ptr gguf_fetch_gguf_ctx(
         const std::string & cache_dir,
         bool verbose) {
     const std::filesystem::path cdir = cache_dir.empty() ? get_default_cache_dir() : std::filesystem::path(cache_dir);
-    std::string repo_part = sanitize_for_path(repo);
-
-    std::string split_prefix;
-    std::string filename = detect_gguf_filename(repo, quant, split_prefix);
+    std::string split_prefix, revision;
+    std::string filename = detect_gguf_filename(repo, quant, split_prefix, revision);
 
     if (filename.empty()) {
         return nullptr;
     }
 
-    auto model_opt = fetch_or_cached(repo, filename, cdir, repo_part, verbose);
+    auto model_opt = fetch_or_cached(repo, revision, filename, cdir, /*require_cache_file=*/true, verbose);
     if (!model_opt.has_value()) {
         fprintf(stderr, "gguf_fetch: failed to fetch %s\n", filename.c_str());
         return nullptr;
@@ -680,7 +694,7 @@ gguf_context_ptr gguf_fetch_gguf_ctx(
 
     auto & model = model_opt.value();
 
-    const std::filesystem::path cache_path = get_cache_file_path(cdir, repo_part, filename);
+    const std::filesystem::path cache_path = get_cache_file_path(cdir, repo, revision, filename);
 
     ggml_context_ptr ggml_ctx_ptr;
     ggml_context * ggml_ctx{};
@@ -712,14 +726,14 @@ gguf_context_ptr gguf_fetch_gguf_ctx(
             snprintf(buf_tot, sizeof(buf_tot), "%05d", (int)model.n_split);
             std::string shard_name = split_prefix + "-" + buf_num + "-of-" + buf_tot + ".gguf";
 
-            auto shard = fetch_or_cached(repo, shard_name, cdir, repo_part, verbose);
+            auto shard = fetch_or_cached(repo, revision, shard_name, cdir, /*require_cache_file=*/true, verbose);
             if (!shard.has_value()) {
                 fprintf(stderr, "gguf_fetch: failed to fetch shard %d: %s\n", i, shard_name.c_str());
                 return nullptr;
             }
 
             // Load tensors from shard and add to main gguf_context
-            const std::filesystem::path shard_path = get_cache_file_path(cdir, repo_part, shard_name);
+            const std::filesystem::path shard_path = get_cache_file_path(cdir, repo, revision, shard_name);
             ggml_context_ptr shard_ggml_ctx_ptr;
             ggml_context * shard_ggml_ctx{};
             gguf_init_params shard_params{true, &shard_ggml_ctx};

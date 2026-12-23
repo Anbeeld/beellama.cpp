@@ -3721,6 +3721,77 @@ ggml_tensor * llm_graph_context::build_attn_bias_tail(
     return ggml_permute(ctx0, tail, 2, 0, 1, 3);
 }
 
+// sort top_k cells ascending for deterministic attention summation order
+static ggml_tensor * build_rows_in_cell_order(ggml_context * ctx, ggml_tensor * top_k, int64_t n_tokens) {
+    const int64_t n_top = top_k->ne[0];
+
+    ggml_tensor * rows  = ggml_reshape_2d(ctx, top_k, n_top, n_tokens);
+    ggml_tensor * order = ggml_argsort(ctx, ggml_cast(ctx, rows, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
+
+    return ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, rows, 1, n_top, n_tokens), order), n_top, n_tokens);
+}
+
+// gather listed rows from file-backed K/V on CPU when smaller than the window
+void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const {
+    if (kv_rows == nullptr || cparams.kv_offload_dir.empty() || ggml_backend_sched_get_n_backends(sched) <= 1 ||
+            k->ne[3] != 1 || v->ne[3] != 1) {
+        return;
+    }
+
+    const ggml_tensor * k_base = k->view_src ? k->view_src : k;
+    const ggml_tensor * v_base = v->view_src ? v->view_src : v;
+    const bool k_in_host = llama_kv_cache::tensor_in_file(k);
+    const bool v_in_k    = v_base == k_base && v->type == k->type && v->nb[2] == k->nb[2] &&
+                           v->view_offs >= k->view_offs && (v->view_offs - k->view_offs) < (size_t) k->nb[2];
+    const bool v_in_host = v_in_k || llama_kv_cache::tensor_in_file(v);
+    const size_t row_k   = ggml_row_size(k->type, k->ne[0]*k->ne[1]);
+    const size_t row_v   = ggml_row_size(v->type, v->ne[0]*v->ne[1]);
+
+    const bool rows_ok = row_k % sizeof(float) == 0 && (size_t) k->nb[2] == row_k &&
+                         (v_in_k || (row_v % sizeof(float) == 0 && (size_t) v->nb[2] == row_v));
+    if (!k_in_host || !v_in_host || !rows_ok || kv_rows->ne[0]*kv_rows->ne[1] >= k->ne[2]) {
+        return;
+    }
+
+    const int64_t n_sel    = kv_rows->ne[0];
+    const int64_t n_slices = kv_rows->ne[1];
+    const int64_t n_rows   = n_sel*n_slices;
+
+    // clamp -1 slots to 0 on CPU so store + gather stay in one split
+    ggml_tensor * rows_f32 = ggml_cast(ctx0, ggml_reshape_1d(ctx0, kv_rows, n_rows), GGML_TYPE_F32);
+    ggml_tensor * rows_clp = ggml_clamp(ctx0, rows_f32, 0.0f, (float) (k->ne[2] - 1));
+    ggml_tensor * rows_i32 = ggml_cast(ctx0, rows_clp, GGML_TYPE_I32);
+    ggml_backend_sched_set_tensor_backend(sched, rows_f32, backend_cpu);
+    ggml_backend_sched_set_tensor_backend(sched, rows_clp, backend_cpu);
+    ggml_backend_sched_set_tensor_backend(sched, rows_i32, backend_cpu);
+
+    auto view_as = [&](ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
+        ggml_tensor * r = ggml_new_tensor_2d(ctx0, type, ne0, ne1);
+        GGML_ASSERT(r->nb[1] == t->nb[1]);
+        r->view_src  = t->view_src ? t->view_src : t;
+        r->view_offs = t->view_src ? t->view_offs : 0;
+        r->op        = GGML_OP_VIEW;
+        r->src[0]    = t;
+        return r;
+    };
+    auto gather = [&](ggml_tensor * t, size_t row) {
+        ggml_tensor * t2d = ggml_view_2d(ctx0, t, t->ne[0]*t->ne[1], t->ne[2], row, 0);
+        ggml_tensor * g   = ggml_get_rows(ctx0, view_as(t2d, GGML_TYPE_F32, row/sizeof(float), t->ne[2]), rows_i32);
+        ggml_backend_sched_set_tensor_backend(sched, g, backend_cpu);
+        g = view_as(g, t->type, t->ne[0]*t->ne[1], n_rows);
+        return ggml_reshape_4d(ctx0, g, t->ne[0], t->ne[1], n_sel, n_slices);
+    };
+
+    ggml_tensor * kg = gather(k, row_k);
+    ggml_tensor * vg = v_in_k
+        ? ggml_view_4d(ctx0, kg, v->ne[0], v->ne[1], n_sel, n_slices,
+                kg->nb[1], kg->nb[2], kg->nb[3], v->view_offs - k->view_offs)
+        : gather(v, row_v);
+    k = kg;
+    v = vg;
+    kv_rows = nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -3767,6 +3838,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // q_absorbed where nb[3] != ne[2]*nb[2], so using nb[3] read another head's queries for streams s >= 1.
     q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream, q->nb[1], q->nb[2], q->nb[2]*(q->ne[2]/n_stream), 0);
 
+    const bool use_native_tail = k_tail && tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE;
+    GGML_ASSERT(!k_tail || tail_route != LLAMA_KV_TAIL_ROUTE_NONE);
+    GGML_ASSERT(!tail_read_idxs || use_native_tail);
+    const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs) && (!k_tail || use_native_tail);
+    GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    GGML_ASSERT(!kv_rows || !k_tail);
+    GGML_ASSERT(!bias_idxs || !k_tail);
+
+    if (use_flash_attn && !v_trans) {
+        build_attn_gather_file_kv(k, v, kv_rows);
+    }
+
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
@@ -3799,13 +3882,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     };
 
     ggml_tensor * cur;
-    const bool use_native_tail = k_tail && tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE;
-    GGML_ASSERT(!k_tail || tail_route != LLAMA_KV_TAIL_ROUTE_NONE);
-    GGML_ASSERT(!tail_read_idxs || use_native_tail);
-    const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs) && (!k_tail || use_native_tail);
-    GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
-    GGML_ASSERT(!kv_rows || !k_tail);
-    GGML_ASSERT(!bias_idxs || !k_tail);
+
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
@@ -4429,6 +4506,7 @@ ggml_tensor * llm_graph_context::build_attn(
             float     kq_scale,
             int       il,
         ggml_tensor * kq_mask_override,
+        ggml_tensor * top_k,
         int64_t n_kv_max,
         ggml_tensor * kq_mask_tail_override,
         bool kq_mask_override_has_body_mask) const {
@@ -4492,14 +4570,48 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v_tail_written = nullptr;
     const bool compact_tail = mctx_cur->has_compact_tail();
 
-    ggml_tensor * k;
-    ggml_tensor * v;
+    ggml_tensor * k = nullptr;
+    ggml_tensor * v = nullptr;
+
+    // An explicit selection is in physical cache order, not the per-slice row-list order.
+    ggml_tensor * kv_rows = (kq_mask_override || top_k) ? nullptr : inp->self_attn_mask.rows;
+    ggml_tensor * kq_mask = kq_mask_override ? kq_mask_override : inp->get_kq_mask();
 
     if (cparams.training) {
+        if (top_k) {
+            kq_mask_override = kq_mask = build_top_k_mask(kq_mask, top_k, il);
+        }
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
         k = k_cur;
         v = v_cur;
     } else {
+        if (!use_kvarn) {
+            k = mctx_cur->get_k(ctx0, il);
+            v = mctx_cur->get_v(ctx0, il);
+        }
+
+        if (top_k) {
+            const int64_t n_top = top_k->ne[0];
+            const bool gather_host_kv =
+                !use_kvarn && mctx_cur->get_tail_tokens() == 0 && k && v &&
+                cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
+                ggml_backend_sched_get_n_backends(sched) > 1 &&
+                k->ne[3] == 1 && llama_kv_cache::tensor_in_file(k) && llama_kv_cache::tensor_in_file(v) &&
+                kq_mask->ne[0] == k->ne[2] && kq_mask->ne[1] == n_tokens && n_top*n_tokens < k->ne[2];
+
+            if (gather_host_kv) {
+                kv_rows = build_rows_in_cell_order(ctx0, top_k, n_tokens);
+                ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, kq_mask, 1, kq_mask->ne[0], n_tokens), kv_rows);
+                kq_mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, n_top, 1, 1, n_tokens), GGML_TYPE_F16);
+
+                // finish selection before cpy_k so store + gather stay in one CPU split
+                ggml_build_forward_expand(gf, kv_rows);
+                ggml_build_forward_expand(gf, kq_mask);
+            } else {
+                kq_mask_override = kq_mask = build_top_k_mask(kq_mask, top_k, il);
+            }
+        }
+
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
         if (compact_tail) {
@@ -4536,13 +4648,13 @@ ggml_tensor * llm_graph_context::build_attn(
                 }
             }
         }
-        k = use_kvarn ? kvarn_ctx->get_k_for_attention(ctx0, il, kvarn_plan.native_attention) : mctx_cur->get_k(ctx0, il);
-        v = use_kvarn ? kvarn_ctx->get_v_for_attention(ctx0, il, kvarn_plan.native_attention) : mctx_cur->get_v(ctx0, il);
+        // KVarN reads depend on the stored record tensors produced by cpy_k and cpy_v.
+        if (use_kvarn) {
+            k = kvarn_ctx->get_k_for_attention(ctx0, il, kvarn_plan.native_attention);
+            v = kvarn_ctx->get_v_for_attention(ctx0, il, kvarn_plan.native_attention);
+        }
     }
 
-    // An explicit selection is in physical cache order, not the per-slice row-list order.
-    ggml_tensor * kv_rows = kq_mask_override ? nullptr : inp->self_attn_mask.rows;
-    ggml_tensor * kq_mask = kq_mask_override ? kq_mask_override : inp->get_kq_mask();
     if (kq_mask_override && mctx_cur->get_tail_tokens() > 0 && !kq_mask_override_has_body_mask) {
         // Keep the planner's body/exact exclusion mask live even when QSA
         // supplies selection independently of the ordinary causal mask.
@@ -4863,6 +4975,35 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto * mctx_cur = inp->mctx->get_mla();
 
+    // top_k indexes the cells, and the indexer mask of the same type is built the same way
+    // let's use it, so when no other layer reads the MLA mask is not allocated
+    ggml_tensor * kq_mask = inp->self_attn_mask_mla.raw;
+    if (inp->self_attn_mask_lid.raw->type == kq_mask->type) {
+        kq_mask = inp->self_attn_mask_lid.raw;
+    }
+
+    ggml_tensor * q = q_cur;
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+
+    const bool gather_host_kv =
+        cparams.flash_attn && !cparams.kv_offload_dir.empty() &&
+        ggml_backend_sched_get_n_backends(sched) > 1 &&
+        k->ne[3] == 1 && llama_kv_cache::tensor_in_file(k) &&
+        top_k->ne[0]*q_cur->ne[2] < k->ne[2];
+
+    ggml_tensor * kv_rows = nullptr;
+    ggml_tensor * kq_mask_top_k = nullptr;
+    if (gather_host_kv) {
+        const int64_t n_tokens = q_cur->ne[2];
+        kv_rows = build_rows_in_cell_order(ctx0, top_k, n_tokens);
+        ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, kq_mask, 1, kq_mask->ne[0], n_tokens), kv_rows);
+        kq_mask_top_k = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, top_k->ne[0], 1, 1, n_tokens), GGML_TYPE_F16);
+
+        // finish selection before cpy_k so store + gather stay in one CPU split
+        ggml_build_forward_expand(gf, kv_rows);
+        ggml_build_forward_expand(gf, kq_mask_top_k);
+    }
+
     // store to KV cache
     // note: k_cur is null for layers that reuse the KV cache of another layer
     if (k_cur) {
@@ -4871,23 +5012,15 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    // top_k indexes the cells, and the indexer mask of the same type is built the same way
-    // let's use it, so when no other layer reads the MLA mask is not allocated
-    ggml_tensor * kq_mask = inp->self_attn_mask_mla.raw;
-    if (inp->self_attn_mask_lid.raw->type == kq_mask->type) {
-        kq_mask = inp->self_attn_mask_lid.raw;
+    if (!gather_host_kv) {
+        kq_mask_top_k = build_top_k_mask(kq_mask, top_k, il);
     }
-
-    ggml_tensor * kq_mask_top_k = build_top_k_mask(kq_mask, top_k, il);
-
-    ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
 
     // MLA: V is a view of the first n_embd_v elements of K
     const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
     ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, kv_rows, kq_b, nullptr, sinks, v_mla, gather_host_kv ? 0 : top_k->ne[0], kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (wo) {

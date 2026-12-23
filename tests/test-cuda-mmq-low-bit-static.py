@@ -31,9 +31,26 @@ def main() -> None:
         )
 
     vecdot = (ROOT / "ggml/src/ggml-cuda/vecdotq.cuh").read_text(encoding="utf-8")
-    for macro in ("VDR_Q2_0_Q8_1_MMVQ", "VDR_Q2_0_Q8_1_MMQ"):
-        if vecdot.count(f"#define {macro}") != 1:
-            raise AssertionError(f"CUDA Q2_0 vector ratio macro {macro} must have exactly one definition")
+    if vecdot.count("#define VDR_Q2_0_Q8_1_MMVQ") != 1:
+        raise AssertionError("CUDA Q2_0 MMVQ vector ratio must have exactly one definition")
+
+    # MMQ selects the dot product by SRAM layout. Weight and cache blocks
+    # use different loaders to produce the same Q8_0 layout.
+    dispatch = " ".join(mmq.split())
+    for source_type, loader in (
+        ("Q2_0", "q2_0<type, J, fallback>"),
+        ("Q2_0S", "q2plane<type, J, fallback, 2, false>"),
+    ):
+        case = f"case GGML_TYPE_{source_type}:"
+        if dispatch.count(case) != 1 or f"{case} return ggml_cuda_mmq_load_tiles_{loader};" not in dispatch:
+            raise AssertionError(f"CUDA MMQ must dispatch {source_type} to its own tile loader")
+
+    for layout in ("Q8_0", "Q8_1"):
+        branch = f"if constexpr (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_{layout})"
+        if branch not in mmq or not mmq.split(branch, 1)[1].lstrip(" {\n").startswith(
+            f"return ggml_cuda_mmq_vec_dot_{layout.lower()}_q8_1<"
+        ):
+            raise AssertionError(f"CUDA MMQ {layout} must use its matching dot product")
 
     for loader in (
         "ggml_cuda_mmq_load_tiles_q6_0",

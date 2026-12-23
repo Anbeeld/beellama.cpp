@@ -217,6 +217,9 @@ struct llama_memory_i {
     virtual void reset_kv_tail_planner_timing() {}
     virtual uint64_t get_kv_tail_planner_timing_ns() const { return 0; }
 
+    // number of layers whose K/V are in the --kv-offload-dir file
+    virtual uint32_t n_layers_in_file() const { return 0; }
+
     //
     // state write/read
     //
