@@ -2837,10 +2837,6 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         tokens_per_stream_hint <= n_tokens &&
         n_tokens % tokens_per_stream_hint == 0;
     const int active_streams = hint_well_formed ? n_tokens / tokens_per_stream_hint : 0;
-    const bool workspace_hint =
-        hint_well_formed &&
-        tokens_per_stream_hint >= 3 * KVAR_N_DIM &&
-        (!swa || (n_stream == 1 && tokens_per_stream_hint <= groups_per_stream * KVAR_N_DIM));
     // The direct split is safe for the common ubatch=256 two-group case only
     // when there are at least three transient tail groups. With fewer tail
     // groups, an unaligned 256-token write can span far enough that the
@@ -2849,8 +2845,18 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         hint_well_formed &&
         tokens_per_stream_hint <= 2 * KVAR_N_DIM &&
         tail_groups >= 3;
+    // With few heads the monolithic store has too few blocks to stage a
+    // full tile efficiently. Keep the direct split where it is already safe.
+    const bool small_head_prefill = head_slices == 1 && n_heads <= 8 &&
+        tokens_per_stream_hint >= KVAR_N_DIM && (!direct_hint || eager_records);
+    const bool workspace_hint =
+        hint_well_formed &&
+        (tokens_per_stream_hint >= 3 * KVAR_N_DIM || small_head_prefill) &&
+        (!swa || (n_stream == 1 && tokens_per_stream_hint <= groups_per_stream * KVAR_N_DIM));
     const int flush_candidates = workspace_hint ? (tokens_per_stream_hint + KVAR_N_DIM - 1) / KVAR_N_DIM + stage_groups : 0;
-    const bool grid_fits = n_tokens <= 65535 && active_streams * flush_candidates <= 65535;
+    const bool grid_fits = n_tokens <= 65535 &&
+        int64_t(active_streams) * flush_candidates <= 65535 &&
+        int64_t(active_streams) * KVAR_N_DIM * stage_groups <= 65535;
     const bool use_workspace =
         smpbo >= KVAR_N_SHARED_BYTES &&
         workspace_hint &&

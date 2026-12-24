@@ -5152,6 +5152,24 @@ static void test_store_paths_gpu() {
                 "KVarN GPU store tests did not exercise the retained 128-thread record sealer");
     }
 
+    for (bool value : { false, true }) {
+        for (bool eager : { false, true }) {
+            const auto reference = test_store_segmented_output(gpu_backend, 4, value, 2, 1, 1024, 64, 3, eager);
+            for (int ubatch : { 128, 256 }) {
+                if (store_stats_reset && store_stats_get) {
+                    store_stats_reset();
+                }
+                const auto output = test_store_segmented_output(gpu_backend, 4, value, 2, 1, 1024, ubatch, 3, eager);
+                require(output == reference, "KVarN small-head workspace store differs from segmented fallback");
+                if (store_stats_reset && store_stats_get) {
+                    auto stats = make_test_kvarn_store_route_stats();
+                    store_stats_get(&stats);
+                    require(stats.single_slice_workspace > 0, "KVarN small-head prefill missed the workspace route");
+                }
+            }
+        }
+    }
+
     ggml_backend_free(cpu_backend);
     ggml_backend_free(gpu_backend);
 }
