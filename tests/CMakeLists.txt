@@ -383,6 +383,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 # Keep the legacy suites for Bee API, result, tail, and recurrent regressions.
 llama_build(test-save-load-state.cpp)
+llama_build(test-kvarn-unified-swa.cpp)
 llama_build(test-recurrent-state-rollback.cpp)
 
 llama_build(test-llama-archs.cpp)

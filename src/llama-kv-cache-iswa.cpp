@@ -186,13 +186,31 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         return  hparams.is_swa(il);
     };
 
+    // Match the model-bound tail manifest's lowest-layer order.
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        if (hparams.has_kv(il) && !hparams.is_recr(il) && (!filter || filter(il))) {
+            const bool swa = hparams.is_swa(il);
+            if (tail_group_is_swa.empty() || tail_group_is_swa.front() != swa) {
+                tail_group_is_swa.push_back(swa);
+                if (tail_group_is_swa.size() == 2) {
+                    break;
+                }
+            }
+        }
+    }
+
     const uint32_t size_base = kv_size;
+    // Structured SWA records are addressed by (stream, position). Each slot
+    // needs a private window even when full-attention cells are pooled.
+    const bool use_kvarn = kvarn.type != LLAMA_KVARN_TYPE_DISABLED;
+    const llama_kvarn_iswa_policy kvarn_policy = llama_kvarn_iswa_policy_for(
+            use_kvarn, hparams.n_swa > 0, n_seq_max);
+    const bool private_swa = kvarn_policy == LLAMA_KVARN_ISWA_ALL_LAYERS && !tail_native_exact_swa;
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified && !private_swa ? n_seq_max : 1) + n_ubatch), 256);
 
-    const bool use_kvarn = kvarn.type != LLAMA_KVARN_TYPE_DISABLED;
     if (tail_type == GGML_TYPE_COUNT && use_kvarn) {
         // KVarN's exact representation is F16 by default. Resolve the cache
         // family once here so a standard SWA fallback and a structured group
@@ -220,8 +238,6 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
         size_swa = size_base;
     }
-    const llama_kvarn_iswa_policy kvarn_policy = llama_kvarn_iswa_policy_for(
-            use_kvarn, hparams.n_swa > 0, n_seq_max);
     if (kvarn_policy == LLAMA_KVARN_ISWA_ALL_LAYERS) {
         LLAMA_LOG_INFO("%s: KVarN enabled for all layers (non-SWA %s, SWA %s sliding-window ring)\n",
                 __func__, llama_kvarn_type_name(kvarn.type), llama_kvarn_type_name(kvarn_swa.type));
@@ -265,7 +281,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             // Structured KVarN records do not participate in cross-context
             // sharing, so cache_mem_other and share are intentionally omitted.
             return std::make_unique<llama_kv_cache_kvarn>(
-                    model, hparams, cache_kvarn, offload, unified,
+                    model, hparams, cache_kvarn, offload, unified && !is_swa_group,
                     size, n_seq_max, n_batch, n_ubatch, 1,
                     n_swa, swa_type, layer_filter, reuse,
                     exact_tokens, tail_type, exact_requested, tail_rollback_tokens);
@@ -458,14 +474,16 @@ ggml_type llama_kv_cache_iswa::get_kv_tail_type() const {
 }
 
 uint32_t llama_kv_cache_iswa::get_kv_tail_group_count() const {
-    return kv_base->get_kv_tail_group_count() + kv_swa->get_kv_tail_group_count();
+    return uint32_t(tail_group_is_swa.size());
 }
 
 bool llama_kv_cache_iswa::get_kv_tail_coverage(
         uint32_t group_index, llama_seq_id seq_id, llama_kv_tail_coverage_info & out) const {
-    const uint32_t n_base = kv_base->get_kv_tail_group_count();
-    return group_index < n_base ? kv_base->get_kv_tail_coverage(group_index, seq_id, out) :
-            kv_swa->get_kv_tail_coverage(group_index - n_base, seq_id, out);
+    if (group_index >= tail_group_is_swa.size()) {
+        return false;
+    }
+    const auto & group = tail_group_is_swa[group_index] ? kv_swa : kv_base;
+    return group->get_kv_tail_coverage(0, seq_id, out);
 }
 
 void llama_kv_cache_iswa::reset_kv_tail_planner_timing() {
@@ -485,9 +503,11 @@ bool llama_kv_cache_iswa::requires_state_for_partial_restore() const {
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     swa_growth_pending = false;
 
+    const bool equal_streams = !unified || kv_swa->get_kv_n_stream() > 1;
+
     // first try simple split
     do {
-        if (!unified) {
+        if (equal_streams) {
             // requires equal splits, so we skip the simple split
             break;
         }
@@ -531,7 +551,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, equal_streams, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -575,7 +595,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, 
 }
 
 uint32_t llama_kv_cache_iswa::get_kv_n_stream() const {
-    return kv_base->get_kv_n_stream();
+    return std::max(kv_base->get_kv_n_stream(), kv_swa->get_kv_n_stream());
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_kv_batch(const std::vector<llama_ubatch> & ubatches) {

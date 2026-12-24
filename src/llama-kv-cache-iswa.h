@@ -140,6 +140,7 @@ public:
 
 private:
     const bool unified;
+    std::vector<bool> tail_group_is_swa;
 
     std::unique_ptr<llama_memory_i> kv_base;
     std::unique_ptr<llama_memory_i> kv_swa;

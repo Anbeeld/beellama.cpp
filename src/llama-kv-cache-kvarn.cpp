@@ -768,10 +768,19 @@ const std::vector<int64_t> & llama_kv_cache_kvarn_context::compact_read_plan() c
             scan_end = std::max(scan_end, cell + 1u);
         }
     }
+    // Idle sequences would interleave masked rows and change the floating-point
+    // reduction order. Reservation and shared metadata have no owned write batch.
+    llama_seq_id active_seq = -1;
+    if (shared_graph_layers.empty() && !current_sinfo().stage_slots.empty()) {
+        const auto & batch = get_ubatch();
+        if (batch.n_seqs_unq == 1) {
+            active_seq = batch.seq_id_unq[0];
+        }
+    }
     std::vector<std::pair<llama_pos, uint32_t>> ordered;
     ordered.reserve(cells.get_used());
     for (uint32_t cell = 0; cell < scan_end; ++cell) {
-        if (!cells.is_empty(cell)) {
+        if (!cells.is_empty(cell) && (active_seq < 0 || cells.seq_has(cell, active_seq))) {
             ordered.emplace_back(cells.pos_get(cell), cell);
         }
     }

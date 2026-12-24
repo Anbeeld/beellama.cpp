@@ -780,6 +780,21 @@ static void test(void) {
         }
     }
 
+    for (const std::string tokens : { "0", "128", "1024" }) {
+        params = common_params();
+        argv = {
+            "binary_name", "-m", "model_file.gguf", "--spec-type", "draft-dflash2",
+            "--spec-draft-type-k", "kvarn4", "--spec-draft-type-v", "kvarn4",
+            "--spec-draft-type-k-swa", "kvarn4", "--spec-draft-type-v-swa", "kvarn2",
+            "--spec-draft-kv-tail-tokens", tokens, "--spec-draft-kv-tail-type", "bf16",
+        };
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
+        const auto draft = common_base_params_to_speculative(params);
+        assert(draft.kv_tail_tokens == tokens && draft.kv_tail_type == GGML_TYPE_BF16);
+        assert(draft.kvarn.swa_key_bits == 4 && draft.kvarn.swa_value_bits == 2);
+        assert(params.kv_tail_tokens == "0" && params.kvarn.swa_key_bits == 0);
+    }
+
     params = common_params();
     assert(params.speculative.draft.kvarn.window_chunk == 2048);
     argv = {

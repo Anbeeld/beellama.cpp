@@ -378,6 +378,10 @@ struct common_params_speculative_draft {
 
     // Draft-owned KVarN intent is separate from the ordinary backing cache
     // types so target and draft cache families cannot leak into each other.
+    std::string kv_tail_tokens = "0";
+    ggml_type   kv_tail_type = GGML_TYPE_F16;
+    int32_t cache_kvarn_swa_bits_k = 0;
+    int32_t cache_kvarn_swa_bits_v = 0;
     int32_t cache_kvarn_bits_k = 0;
     int32_t cache_kvarn_bits_v = 0;
     llama_kvarn_params kvarn = {

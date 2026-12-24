@@ -430,7 +430,8 @@ static void parse_draft_cache_type(common_params & params, bool key, const std::
     }
 }
 
-static void parse_target_kvarn_swa_cache_type(common_params & params, bool key, const std::string & value) {
+template<typename Params>
+static void parse_kvarn_swa_cache_type(Params & params, bool key, const std::string & value) {
     const int32_t redirected_kvarn_bits = kvarn_bits_from_legacy_cache_type(value);
     const std::string cache_type = redirected_kvarn_bits != 0
         ? string_format("kvarn%d", redirected_kvarn_bits)
@@ -459,7 +460,8 @@ static void parse_kv_tail_tokens(common_params & params, const std::string & val
     params.kv_tail_tokens = value;
 }
 
-static void parse_kv_tail_type(common_params & params, const std::string & value) {
+template<typename Params>
+static void parse_kv_tail_type(Params & params, const std::string & value) {
     if (value == "f16") {
         params.kv_tail_type = GGML_TYPE_F16;
     } else if (value == "bf16") {
@@ -1564,6 +1566,16 @@ static void common_params_draft_kvarn_normalize(common_params & params) {
             draft.kvarn,
             "--spec-draft-type-k",
             "--spec-draft-type-v");
+    const auto k = draft.cache_kvarn_swa_bits_k;
+    const auto v = draft.cache_kvarn_swa_bits_v;
+    if (k || v) {
+        if (draft.kvarn.type == LLAMA_KVARN_TYPE_DISABLED || !k || !v ||
+                kvarn_type_from_bits(k, v) == LLAMA_KVARN_TYPE_INVALID) {
+            throw std::invalid_argument("draft SWA overrides require a KVarN draft cache and both --spec-draft-type-k-swa and --spec-draft-type-v-swa");
+        }
+        draft.kvarn.swa_key_bits = k;
+        draft.kvarn.swa_value_bits = v;
+    }
 }
 
 static common_speculative_dm_controller common_speculative_dm_controller_from_name(const std::string & value) {
@@ -2863,7 +2875,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "allowed values: kvarn2, kvarn3, kvarn4, kvarn5, kvarn6, kvarn8\n"
         "(default: same as --cache-type-k)",
         [](common_params & params, const std::string & value) {
-            parse_target_kvarn_swa_cache_type(params, /*key =*/ true, value);
+            parse_kvarn_swa_cache_type(params, /*key =*/ true, value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_K_SWA"));
     add_opt(common_arg(
@@ -2872,7 +2884,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "allowed values: kvarn2, kvarn3, kvarn4, kvarn5, kvarn6, kvarn8\n"
         "(default: same as --cache-type-v)",
         [](common_params & params, const std::string & value) {
-            parse_target_kvarn_swa_cache_type(params, /*key =*/ false, value);
+            parse_kvarn_swa_cache_type(params, /*key =*/ false, value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V_SWA"));
     add_opt(common_arg(
@@ -4855,6 +4867,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             parse_draft_cache_type(params, /*key =*/ false, value);
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"--spec-draft-kv-tail-tokens"}, "N",
+        "precision tail for the owned draft KV cache (default: 0)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.kv_tail_tokens = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--spec-draft-kv-tail-type"}, "TYPE",
+        "owned draft KV precision tail type (f16 or bf16, default: f16)",
+        [](common_params & params, const std::string & value) {
+            parse_kv_tail_type(params.speculative.draft, value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--spec-draft-type-k-swa"}, "TYPE", "SWA key type for the owned KVarN draft cache",
+        [](common_params & params, const std::string & value) {
+            parse_kvarn_swa_cache_type(params.speculative.draft, true, value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--spec-draft-type-v-swa"}, "TYPE", "SWA value type for the owned KVarN draft cache",
+        [](common_params & params, const std::string & value) {
+            parse_kvarn_swa_cache_type(params.speculative.draft, false, value);
+        }
+    ));
     add_opt(common_arg(
         {"--spec-draft-kvarn-window-chunk"}, "N",
         "CUDA KVarN prefill materialization window for an owned draft context\n"

@@ -3568,7 +3568,7 @@ static bool common_speculative_type_owns_draft_context(common_speculative_type t
 }
 
 void common_validate_draft_kvarn_mode(const common_params_speculative & params) {
-    if (params.draft.kvarn.type == LLAMA_KVARN_TYPE_DISABLED) {
+    if (params.draft.kvarn.type == LLAMA_KVARN_TYPE_DISABLED && params.draft.kv_tail_tokens == "0") {
         return;
     }
 
@@ -3589,8 +3589,7 @@ void common_validate_draft_kvarn_mode(const common_params_speculative & params) 
             modes = "none";
         }
         throw std::invalid_argument(string_format(
-                "draft KVarN requires exactly one model-backed speculative mode with an owned KV context; selected speculative mode(s): %s. "
-                "Choose an ordinary --spec-draft-type-k/v cache type for this mode",
+                "draft KVarN or a draft KV precision tail requires exactly one model-backed speculative mode with an owned KV context; selected speculative mode(s): %s",
                 modes.c_str()));
     }
 }
@@ -3643,13 +3642,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.cache_type_v = params_spec.cache_type_v;
     result.cache_kvarn_bits_k = params_spec.cache_kvarn_bits_k;
     result.cache_kvarn_bits_v = params_spec.cache_kvarn_bits_v;
-    result.cache_kvarn_swa_bits_k = 0;
-    result.cache_kvarn_swa_bits_v = 0;
+    result.cache_kvarn_swa_bits_k = params_spec.kvarn.swa_key_bits;
+    result.cache_kvarn_swa_bits_v = params_spec.kvarn.swa_value_bits;
     result.kvarn = params_spec.kvarn;
-    result.kvarn.swa_key_bits = 0;
-    result.kvarn.swa_value_bits = 0;
-    result.kv_tail_tokens = "0";
-    result.kv_tail_type   = GGML_TYPE_F16;
+    result.kv_tail_tokens = params_spec.kv_tail_tokens;
+    result.kv_tail_type   = params_spec.kv_tail_type;
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
 
@@ -3718,6 +3715,14 @@ common_speculative_init_result::common_speculative_init_result(
 
     common_params params_dft = common_base_params_to_speculative(params);
     auto mparams = common_model_params_to_llama(params_dft);
+    std::unique_ptr<llama_kv_tail_request, decltype(&llama_kv_tail_request_free)> tail_request(
+            params_dft.kv_tail_tokens != "0" ? llama_kv_tail_request_init(
+                    params_dft.kv_tail_tokens.c_str(), params_dft.kv_tail_type) : nullptr,
+            llama_kv_tail_request_free);
+    if (tail_request && llama_kv_tail_request_last_error(tail_request.get())[0]) {
+        LOG_ERR("%s: invalid draft KV tail request: %s\n", __func__, llama_kv_tail_request_last_error(tail_request.get()));
+        return;
+    }
     auto cparams = common_context_params_to_llama(params_dft);
 
     if (spec_mtp) {
@@ -3732,7 +3737,7 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
     cparams.kv_tail_tokens = 0;
-    cparams.kv_tail_type   = GGML_TYPE_F16;
+    cparams.kv_tail_request = tail_request.get();
 
     std::string model_path;
     if (has_draft) {
