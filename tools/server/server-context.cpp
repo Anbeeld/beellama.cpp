@@ -3795,6 +3795,11 @@ private:
 
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
+                        // Release idle owners before placement. A unified KVarN
+                        // sink cannot be relocated into a sealed record group.
+                        if (params_base.kv_unified) {
+                            cache_idle_slots(slot->id);
+                        }
                         update_prompt_cache(*slot, task);
                     }
                     slot->stats.cache_slot_ms = (ggml_time_us() - t_slot_start) / 1000.0;
@@ -5219,8 +5224,13 @@ private:
                                 const bool draft_planned = !slot.draft_owns_state || llama_memory_seq_rm_plan(
                                         llama_get_memory(ctx_dft), slot.id, pos_next, -1, &draft_p0, &draft_p1);
                                 const llama_pos common_p0 = slot.draft_owns_state ? std::min(main_p0, draft_p0) : main_p0;
+                                // A removable suffix does not guarantee that the first
+                                // replayed query still has its entire SWA prefix.
+                                const llama_pos first_query = std::min(common_p0, pos_eval);
+                                const bool window_present = n_swa_reuse == 0 ||
+                                        pos_min <= std::max(0, first_query - n_swa_reuse + 1);
                                 const bool use_live_plan = main_planned && draft_planned &&
-                                        main_p1 < 0 && (!slot.draft_owns_state || draft_p1 < 0) &&
+                                        window_present && main_p1 < 0 && (!slot.draft_owns_state || draft_p1 < 0) &&
                                         common_p0 > 0 && common_p0 <= pos_next;
                                 const bool extends_complete_prompt = n_past == slot.prompt.n_tokens();
                                 // MTP's pending target hidden row belongs to the previous

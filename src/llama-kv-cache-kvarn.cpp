@@ -152,7 +152,8 @@ constexpr uint32_t KVAR_N_STATE_MAGIC = 0x4e52564b; // "KVRN"
 // otherwise be restored in the wrong domain. Version 5 added stage_groups
 // validation. Version 10 rejects states with the pre-dedup SWA record-ring layout.
 constexpr uint32_t KVAR_N_STATE_VERSION_MIN = 12;
-constexpr uint32_t KVAR_N_STATE_VERSION = 16;
+// Version 17 also retains sealed compact stage rows needed by suffix rollback.
+constexpr uint32_t KVAR_N_STATE_VERSION = 17;
 constexpr uint32_t KVAR_N_STATE_RECORDS_FULL = 0;
 constexpr uint32_t KVAR_N_STATE_STAGE_ONLY_PARTIAL = 1;
 constexpr uint32_t KVAR_N_STATE_RECORDS_SELECTIVE = 2;
@@ -2434,7 +2435,7 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
         const bool explicit_stage = !swa && uses_compact_read_indices();
         if (explicit_stage) {
             for (const uint32_t cell : source_cells) {
-                if (metadata->allocation_cell_uses_stage(cell)) {
+                if (metadata->allocation_cell_stage_slot(cell) >= 0) {
                     staged_groups.push_back(cell/KVAR_N_GROUP);
                 }
             }
@@ -2465,17 +2466,14 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
     std::vector<uint32_t> selective_record_groups;
     if (state_kind == KVAR_N_STATE_RECORDS_SELECTIVE) {
         const auto source_cells = metadata->state_source_cells(seq_id);
-        auto stage_only_cells = selective_stage_cells;
-        if (!uses_compact_read_indices()) {
-            // Rollback insurance duplicates sealed records in the F16 stage;
-            // only genuinely stage-only groups may exclude their records.
-            const auto stage_only_groups = llama_kvarn_stage_only_groups(source_cells);
-            const uint32_t source_max_p1 = source_cells.empty() ? 0 :
-                    *std::max_element(source_cells.begin(), source_cells.end()) + 1u;
-            stage_only_cells = llama_kvarn_select_state_stage_cells(
-                    source_cells, source_max_p1, stage_groups, tail_groups,
-                    false, &stage_only_groups);
-        }
+        // Rollback insurance duplicates sealed records in the F16 stage;
+        // only genuinely stage-only groups may exclude their records.
+        const auto stage_only_groups = llama_kvarn_stage_only_groups(source_cells);
+        const uint32_t source_max_p1 = source_cells.empty() ? 0 :
+                *std::max_element(source_cells.begin(), source_cells.end()) + 1u;
+        const auto stage_only_cells = llama_kvarn_select_state_stage_cells(
+                source_cells, source_max_p1, stage_groups, tail_groups,
+                false, &stage_only_groups);
         selective_record_groups = llama_kvarn_select_state_record_groups(
                 source_cells, stage_only_cells, n_groups_per_stream);
     }
@@ -2633,8 +2631,14 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     // outer state reader commits its queued tensor writes.
     auto metadata_prepared = make_metadata_cache();
     const bool self_contained = (flags & LLAMA_STATE_SEQ_FLAGS_SELF_CONTAINED) != 0;
-    if (seq_id >= 0 && ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 || self_contained)) {
+    // A full per-sequence frame replaces just its stream. The final metadata
+    // swap must also retain the other streams and their exact-tail identities.
+    if (seq_id >= 0 && (n_stream > 1 || (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 || self_contained)) {
         metadata_prepared->clone_logical_state_from(*metadata);
+        if (!self_contained && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) &&
+                !metadata_prepared->seq_rm(seq_id, -1, -1)) {
+            throw std::runtime_error("failed to clear KVarN destination stream");
+        }
     }
     if (self_contained) {
         metadata_prepared->set_state_remap_group_size(KVAR_N_GROUP);
@@ -2857,7 +2861,8 @@ void llama_kv_cache_kvarn::state_read_sinfo(
         const bool explicit_stage = !swa && uses_compact_read_indices();
         if (explicit_stage) {
             for (const uint32_t cell : destination_cells) {
-                if (metadata_prepared->allocation_cell_uses_stage(cell)) {
+                if (version >= 17 ? metadata_prepared->allocation_cell_stage_slot(cell) >= 0 :
+                        metadata_prepared->allocation_cell_uses_stage(cell)) {
                     staged_groups.push_back(cell/KVAR_N_GROUP);
                 }
             }

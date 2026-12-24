@@ -4819,6 +4819,12 @@ struct llama_kv_cache::state_v2_manifest {
     std::vector<int32_t> tail_payload_slots; // writer-only, never serialized
 };
 
+// A replay can rewind into the resident SWA history. Keep the rollback
+// margin, bounded in a shared stream so every sequence can restore its window.
+static uint32_t state_swa_window(uint32_t window, llama_swa_type type, uint32_t capacity, uint32_t owners) {
+    return type == LLAMA_SWA_TYPE_STANDARD ? std::max(window, capacity/owners) : window;
+}
+
 llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_collect(
         llama_seq_id seq_id, bool body_only) const {
     state_v2_manifest result;
@@ -4836,7 +4842,8 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_collect(
             bool include = !cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id));
             if (include && seq_id != -1) {
                 include = !llama_hparams::is_masked_swa(
-                        n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+                        state_swa_window(n_swa, swa_type, cells.size(), n_stream == 1 ? n_seq_max : 1),
+                        swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
             }
             if (!include) {
                 continue;
@@ -5520,6 +5527,18 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
             }
         }
 
+        // As in apply_ubatch(), evict only masked prefixes, preserving a
+        // contiguous history and the same rollback margin as the writer.
+        if (state_remap_group_size == 1 && n_stream == 1 && swa_type == LLAMA_SWA_TYPE_STANDARD) {
+            const uint32_t window = state_swa_window(n_swa, swa_type, cells.size(), n_seq_max);
+            for (uint32_t id = 0; id < n_seq_max && cells.get_used() + source_cells.size() > cells.size(); ++id) {
+                const llama_pos end = cells.seq_pos_max(id) + 1 - llama_pos(window);
+                if (end > 0 && !seq_rm_unchecked(id, 0, end)) {
+                    throw std::runtime_error("failed to reclaim masked SWA state cells");
+                }
+            }
+        }
+
         std::unordered_map<uint32_t, uint32_t> destination_groups;
         std::set<uint32_t> reserved_groups;
         const uint32_t n_groups = cells.size()/state_remap_group_size;
@@ -5527,7 +5546,9 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
             uint32_t destination_group = UINT32_MAX;
             for (uint32_t pass = 0; pass < 2 && destination_group == UINT32_MAX; ++pass) {
                 for (uint32_t candidate = 0; candidate < n_groups; ++candidate) {
-                    if ((pass == 0 && candidate != source_group) ||
+                    // KVarN group zero is a permanent F16 sink with no sealed record.
+                    if ((allocation_group_size > 1 && (candidate == 0) != (source_group == 0)) ||
+                            (pass == 0 && candidate != source_group) ||
                             (pass == 1 && candidate == source_group) ||
                             reserved_groups.count(candidate) != 0) {
                         continue;
@@ -5885,7 +5906,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     // A compact-native cache has no lower-fidelity body to serialize. Preserve
     // the logical cache state (including exact K/V) even when a caller asks for
     // a body-only snapshot.
-    const bool body_only = requested_body_only && has_kv_body();
+    // Even without an exact tail, KVarN records and stage rows are keyed by
+    // physical group. The legacy dense body format drops those cell IDs.
+    const bool body_only = (requested_body_only || (tail_metadata_only && !has_tail_overlay())) && has_kv_body();
     if (!has_tail_overlay() && !body_only) {
         state_write_body(io, seq_id);
         return;
@@ -6520,7 +6543,8 @@ std::vector<int32_t> llama_kv_cache::state_tail_cell_ordinals(
         bool included = !cells.is_empty(cell) && (seq_id == -1 || cells.seq_has(cell, seq_id));
         if (included && seq_id != -1) {
             included = !llama_hparams::is_masked_swa(
-                    n_swa, swa_type, cells.pos_get(cell), pos_max);
+                    state_swa_window(n_swa, swa_type, cells.size(), n_stream == 1 ? n_seq_max : 1),
+                    swa_type, cells.pos_get(cell), pos_max);
         }
         return included;
     });
