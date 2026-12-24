@@ -249,9 +249,10 @@ inline ggml_cuda_fattn_kvarn_route ggml_cuda_fattn_kvarn_select_route(
 // at 32 MiB (512 bytes per head row) and keep longer spans on direct MMA.
 inline bool ggml_cuda_fattn_kvarn_verify_window(
         int head_dim, int n_q, int gqa, int k_bits, int v_bits, int64_t head_rows) {
-    return head_dim == 128 && n_q > GGML_CUDA_FATTN_KVARN_SPLIT_DEFAULT_MAX_Q &&
+    const auto valid = [](int bits) { return (bits >= 2 && bits <= 6) || bits == 8; };
+    return head_dim == 128 && n_q >= 2 &&
         n_q <= GGML_CUDA_FATTN_KVARN_SPECIALIZED_DECODE_MAX_Q && (gqa == 4 || gqa == 16) &&
-        k_bits == v_bits && (k_bits == 4 || k_bits == 8) && head_rows <= 65536;
+        valid(k_bits) && valid(v_bits) && head_rows > 0 && head_rows <= 65536;
 }
 
 // The regular MMA matrix tops out at 64 query/head columns. A 16-token

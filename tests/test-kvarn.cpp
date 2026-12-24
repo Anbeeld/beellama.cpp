@@ -4239,16 +4239,18 @@ static void test_native_flash_attention_gpu() {
             "D512 exact-tail merge differs from generic KVarN reference");
     require_exact_tail_case(256, 1, 2, 1, true, 128, 0, 1, false,
             "D256 SWA vector exact-tail merge differs from generic KVarN reference");
-    for (int bits : {4, 8}) {
+    struct verify_case { int k, v, nq; };
+    for (const auto & c : {verify_case{4, 4, 9}, {8, 8, 9}, {2, 3, 2}, {3, 2, 16},
+                           {4, 4, 4}, {5, 5, 4}, {6, 6, 4}, {8, 8, 4}, {6, 5, 8}}) {
         for (int gqa : {4, 16}) {
             const bool draft = gqa == 4;
             for (int tail : {128, 1024}) {
                 const auto run = [&](const char * window) {
                     scoped_test_env use_window("GGML_KVARN_WINDOW", window);
                     return test_native_flash_attention_output(
-                            gpu_backend, true, true, 128, bits, bits, 9, gqa * 2, 2,
+                            gpu_backend, true, true, 128, c.k, c.v, c.nq, gqa * 2, 2,
                             1024, 5, false, nullptr, draft, tail, false, GGML_TYPE_F16,
-                            tail == 128 ? 9 : 0, false, true, -1, true, draft);
+                            tail == 128 ? c.nq : 0, false, true, -1, true, draft);
                 };
                 const auto reference = run("0");
                 route_stats_reset();

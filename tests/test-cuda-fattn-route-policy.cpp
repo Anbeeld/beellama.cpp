@@ -137,19 +137,21 @@ int main(int argc, char ** argv) {
     expect_route({256, 64, 6, 4, 4, false, false, false, false, true},
         GGML_CUDA_FATTN_KVARN_ROUTE_PROMPT_PREFILL,
         "prompt/prefill shape did not retain the prompt route");
-    for (int bits : {4, 8}) {
+    for (int k : {2, 3, 4, 5, 6, 8}) {
         for (int gqa : {4, 16}) {
-            for (int nq : {1, 8, 9, 16, 17}) {
-                ok &= expect(ggml_cuda_fattn_kvarn_verify_window(128, nq, gqa, bits, bits, 65536) ==
-                             (nq > 8 && nq <= 16), "unexpected D128 verification window width");
+            for (int v : {2, 3, 4, 5, 6, 8}) {
+                for (int nq = 0; nq <= 17; ++nq) {
+                    ok &= expect(ggml_cuda_fattn_kvarn_verify_window(128, nq, gqa, k, v, 65536) ==
+                                 (nq >= 2 && nq <= 16), "unexpected D128 verification window width");
+                }
             }
         }
     }
     ok &= expect(!ggml_cuda_fattn_kvarn_verify_window(128, 16, 4, 4, 4, 65537) &&
                  !ggml_cuda_fattn_kvarn_verify_window(256, 16, 4, 4, 4, 4096) &&
                  !ggml_cuda_fattn_kvarn_verify_window(128, 16, 6, 4, 4, 4096) &&
-                 !ggml_cuda_fattn_kvarn_verify_window(128, 16, 4, 4, 3, 4096) &&
-                 !ggml_cuda_fattn_kvarn_verify_window(128, 16, 4, 6, 6, 4096),
+                 !ggml_cuda_fattn_kvarn_verify_window(128, 16, 4, 4, 7, 4096) &&
+                 !ggml_cuda_fattn_kvarn_verify_window(128, 16, 4, 1, 6, 4096),
                  "unsupported verification shape selected windowed MMA");
     ok &= expect(ggml_cuda_fattn_kvarn_use_wide_mma(16, 6, true),
         "supported Q16/GQA6 verification did not select the wide MMA tile");
