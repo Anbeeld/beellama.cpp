@@ -2745,11 +2745,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     // Warmup and output graphs can replace the full-width allocation plan.
-    // Prepare the largest zero-output prompt layout on entering this run.
+    // Muse's pipeline also needs room for the last prompt token's logits.
     const bool steady_prefill =
-        model.arch == LLM_ARCH_QWEN4EXP && cparams.kvarn.type != LLAMA_KVARN_TYPE_DISABLED &&
+        model.arch == (cparams.pipeline_parallel ? LLM_ARCH_MUSE_GLIMMER : LLM_ARCH_QWEN4EXP) &&
+        cparams.kvarn.type != LLAMA_KVARN_TYPE_DISABLED &&
         model.n_devices() > 0 && cparams.offload_kqv && cparams.flash_attn && cparams.n_seq_max == 1 &&
-        !cparams.pipeline_parallel && !cparams.training && !model.no_alloc() &&
+        !cparams.training && !model.no_alloc() &&
         mctx && gtype == LLM_GRAPH_TYPE_DEFAULT && n_outputs == 0 &&
         ubatch.n_seqs_unq == 1 && ubatch.token && !ubatch.is_mixed() &&
         ubatch.n_tokens > 1 && ubatch.n_tokens == cparams.n_ubatch;
@@ -2759,7 +2760,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_synchronize(sched.get());
         const auto full = memory->init_full();
         if (full) {
-            const bool fits = graph_reserve(ubatch.n_tokens, 1, 0, full.get()) != nullptr;
+            const uint32_t prompt_outputs = cparams.pipeline_parallel ? 1 : 0;
+            const bool fits = graph_reserve(ubatch.n_tokens, 1, prompt_outputs, full.get(),
+                    false, nullptr, /* existing_only = */ true) != nullptr;
             LLAMA_LOG_DEBUG("%s: full prefill reservation %s\n", __func__, fits ? "prepared" : "does not fit");
         }
     }
@@ -4052,7 +4055,8 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool split_only, size_t * sizes, bool existing_only) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
@@ -4112,7 +4116,7 @@ ggml_cgraph * llama_context::graph_reserve(
         } else {
             ggml_backend_sched_split_graph(sched.get(), gf);
         }
-    } else if (n_outputs == 0) {
+    } else if (existing_only || n_outputs == 0) {
         // This optional prompt reservation must keep the startup buffer budget.
         if (!ggml_backend_sched_reserve_existing(sched.get(), gf)) {
             return nullptr;

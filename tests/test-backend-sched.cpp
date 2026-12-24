@@ -1536,6 +1536,47 @@ static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 }
 
 
+extern "C" GGML_API bool ggml_backend_sched_reserve_existing(ggml_backend_sched_t, ggml_cgraph *);
+
+// A full-width prompt forecast must survive input rotation and a final
+// single-row multiply whose layout matches the external scale tensor.
+static test_result test_pipeline_prefill(ggml_backend_t gpu, ggml_backend_t cpu) {
+    constexpr int size = 64;
+    auto sched = create_test_scheduler({gpu, cpu}, size, false, true);
+    const int copies = ggml_backend_sched_get_n_copies(sched.get());
+    int reallocs = 0;
+    ggml_backend_sched_set_realloc_callback(sched.get(),
+        [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * data) { ++*static_cast<int *>(data); }, &reallocs);
+
+    ggml_context_ptr weights(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+    auto * scale = ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, 32);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(weights.get(), gpu));
+    std::set<void *> slots;
+    for (int step = -2; step <= copies; ++step) {
+        ggml_context_ptr ctx(ggml_init({size*ggml_tensor_overhead() + ggml_graph_overhead_custom(size, false), nullptr, true}));
+        auto * gf = ggml_new_graph_custom(ctx.get(), size, false);
+        auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 32, step < 0 ? copies + 1 : step + 1);
+        ggml_set_input(input);
+        auto * out = ggml_mul(ctx.get(), input, scale);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), input, cpu);
+        ggml_backend_sched_set_tensor_backend(sched.get(), out, gpu);
+        if (step == -2) {
+            GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), gf));
+        } else if (step == -1) {
+            GGML_ASSERT(ggml_backend_sched_reserve_existing(sched.get(), gf));
+        } else {
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), gf));
+            slots.insert(input->data);
+        }
+    }
+    if (reallocs || slots.size() != size_t(copies)) {
+        return fail("prefill: %d reallocations, %zu input slots, expected %d slots", reallocs, slots.size(), copies);
+    }
+    return TEST_OK;
+}
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -1572,6 +1613,9 @@ int main(int argc, char ** argv) {
     for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
         ggml_backend_t backend      = backend_ptrs[b_id];
         const char *   name_backend = ggml_backend_name(backend);
+
+        case_begin("test_pipeline_prefill %-8s", name_backend);
+        case_end(test_pipeline_prefill(backend, cpu));
 
         for (bool use_device_host_buft : { false, true }) {
             // without a host buffer type this case is a duplicate of the pageable one

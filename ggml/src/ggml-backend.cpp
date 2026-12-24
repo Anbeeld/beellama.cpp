@@ -2321,7 +2321,25 @@ static std::vector<uint32_t> ggml_backend_sched_alloc_topology(ggml_backend_sche
         topology.push_back(add(graph.nodes[i]));
         topology.push_back(sched->node_backend_ids[i]);
     }
-    for (int i = 0; i < graph.n_leafs; ++i) {
+    // Pipeline inputs lead the leaf list in fixed groups of interchangeable,
+    // lifetime-pinned copies. Compare each group active-copy first, leaving
+    // the physical leaf order (and hence each in-flight buffer) untouched.
+    int copy_leafs = 0;
+    if (sched->n_copies > 1) {
+        copy_leafs = sched->n_graph_inputs * sched->n_copies;
+        for (int i = 0; i < sched->n_splits; ++i) {
+            copy_leafs += sched->splits[i].n_inputs * sched->n_copies;
+        }
+        topology.push_back(copy_leafs);
+    }
+    for (int base = 0; base < copy_leafs; base += sched->n_copies) {
+        for (int c = 0; c < sched->n_copies; ++c) {
+            const int i = base + (sched->cur_copy + c) % sched->n_copies;
+            topology.push_back(add(graph.leafs[i]));
+            topology.push_back(sched->leaf_backend_ids[i]);
+        }
+    }
+    for (int i = copy_leafs; i < graph.n_leafs; ++i) {
         topology.push_back(add(graph.leafs[i]));
         topology.push_back(sched->leaf_backend_ids[i]);
     }
@@ -2341,7 +2359,10 @@ static std::vector<uint32_t> ggml_backend_sched_alloc_topology(ggml_backend_sche
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             const auto * src = tensor->src[j];
             topology.push_back(add(src));
-            if (src && ggml_op_can_inplace(tensor->op) && ggml_are_same_layout(tensor, src)) {
+            // A one-row output can match a norm weight's layout. External
+            // weights are never available for in-place reuse by gallocr.
+            if (src && !(sched->n_copies > 1 && src->data && !src->view_src) &&
+                    ggml_op_can_inplace(tensor->op) && ggml_are_same_layout(tensor, src)) {
                 inplace |= 1u << j;
             }
         }
