@@ -245,6 +245,15 @@ inline ggml_cuda_fattn_kvarn_route ggml_cuda_fattn_kvarn_select_route(
     return GGML_CUDA_FATTN_KVARN_ROUTE_GENERIC_MMA;
 }
 
+// Unpack once across the verification block. Cap transient D128 K+V storage
+// at 32 MiB (512 bytes per head row) and keep longer spans on direct MMA.
+inline bool ggml_cuda_fattn_kvarn_verify_window(
+        int head_dim, int n_q, int gqa, int k_bits, int v_bits, int64_t head_rows) {
+    return head_dim == 128 && n_q > GGML_CUDA_FATTN_KVARN_SPLIT_DEFAULT_MAX_Q &&
+        n_q <= GGML_CUDA_FATTN_KVARN_SPECIALIZED_DECODE_MAX_Q && (gqa == 4 || gqa == 16) &&
+        k_bits == v_bits && (k_bits == 4 || k_bits == 8) && head_rows <= 65536;
+}
+
 // The regular MMA matrix tops out at 64 query/head columns. A 16-token
 // speculative verification block with GQA > 4 therefore reconstructs each
 // compressed K/V tile more than once. Use the 128-column fused case only when

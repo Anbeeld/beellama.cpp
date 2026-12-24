@@ -4239,6 +4239,29 @@ static void test_native_flash_attention_gpu() {
             "D512 exact-tail merge differs from generic KVarN reference");
     require_exact_tail_case(256, 1, 2, 1, true, 128, 0, 1, false,
             "D256 SWA vector exact-tail merge differs from generic KVarN reference");
+    for (int bits : {4, 8}) {
+        for (int gqa : {4, 16}) {
+            const bool draft = gqa == 4;
+            for (int tail : {128, 1024}) {
+                const auto run = [&](const char * window) {
+                    scoped_test_env use_window("GGML_KVARN_WINDOW", window);
+                    return test_native_flash_attention_output(
+                            gpu_backend, true, true, 128, bits, bits, 9, gqa * 2, 2,
+                            1024, 5, false, nullptr, draft, tail, false, GGML_TYPE_F16,
+                            tail == 128 ? 9 : 0, false, true, -1, true, draft);
+                };
+                const auto reference = run("0");
+                route_stats_reset();
+                const auto actual = run("1");
+                test_kvarn_route_stats stats = make_test_kvarn_route_stats(route_stats_abi_version);
+                route_stats_get(&stats);
+                require(stats.compact_tail_entry > 0 && stats.generic_mma > 0 && stats.materialize_fallback == 0,
+                        "D128 verification did not use compact-tail MMA");
+                require_close_f32_rmse(actual, reference, 1e-4f,
+                        "D128 verification window differs from separate body and exact tail");
+            }
+        }
+    }
     for (int n_q = 2; n_q <= 16; ++n_q) {
         const bool tiled_mma = n_q > 8;
         require_exact_tail_case(256, n_q, 6, 1, false, 128,

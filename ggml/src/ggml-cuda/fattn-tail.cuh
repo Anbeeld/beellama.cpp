@@ -487,6 +487,10 @@ static ggml_tensor ggml_cuda_tail_materialize_kvarn_view(
 }
 #endif
 
+#if defined(GGML_CUDA_KVARN) && defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "fattn-kvarn-verify.cuh"
+#endif
+
 static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q  = dst->src[0];
     const ggml_tensor * kb = dst->src[1];
@@ -549,6 +553,15 @@ static void ggml_cuda_flash_attn_ext_tail(ggml_backend_cuda_context & ctx, ggml_
     const bool tail_bodyless = ggml_get_op_params_i32(
             dst, GGML_FLASH_ATTN_EXT_OP_PARAM_TAIL_BODYLESS) != 0;
     const bool indexed_small = tail_stride <= 256;
+#if defined(GGML_CUDA_KVARN) && defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (!tail_bodyless && !body_packed && n_active == 1 && n_stream == 1 && q_max == n_query &&
+            d_k == 128 && n_query > GGML_CUDA_FATTN_KVARN_SPLIT_DEFAULT_MAX_Q &&
+            n_query <= GGML_CUDA_FATTN_KVARN_SPECIALIZED_DECODE_MAX_Q &&
+            ggml_cuda_flash_attn_ext_kvarn_uses_views(dst) &&
+            ggml_cuda_fattn_kvarn_verify(ctx, dst, history_slots)) {
+        return;
+    }
+#endif
     const int compute_stride = tail_bodyless ?
             int(GGML_PAD(tail_stride, FATTN_KQ_STRIDE)) :
             int(ggml_cuda_tail_compute_stride(tail_stride));

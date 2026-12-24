@@ -67,6 +67,7 @@ struct ggml_cuda_kv_memory_transient_stats {
 ggml_cuda_fattn_kvarn_capabilities ggml_cuda_fattn_kvarn_device_capabilities(int device);
 
 void ggml_cuda_fattn_kvarn_route_stats_reset();
+void ggml_cuda_fattn_kvarn_record_verify(int device, const ggml_tensor * dst);
 void ggml_cuda_fattn_kvarn_route_stats_get(ggml_cuda_fattn_kvarn_route_stats * stats);
 uint32_t ggml_cuda_fattn_kvarn_decode_max_q();
 

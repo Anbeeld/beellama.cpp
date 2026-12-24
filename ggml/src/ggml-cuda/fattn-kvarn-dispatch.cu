@@ -1168,6 +1168,17 @@ static void ggml_cuda_fattn_kvarn_debug_route(
         fallback_reason != nullptr ? fallback_reason : "none", int(wide_mma));
 }
 
+void ggml_cuda_fattn_kvarn_record_verify(int device, const ggml_tensor * dst) {
+    ggml_cuda_fattn_kvarn_record_entry(GGML_CUDA_FATTN_KVARN_ENTRY_COMPACT_TAIL);
+    g_kvarn_route_generic_mma.fetch_add(1, std::memory_order_relaxed);
+    if (ggml_cuda_fattn_kvarn_debug_routes_enabled()) {
+        ggml_cuda_fattn_kvarn_plan plan;
+        GGML_ASSERT(ggml_cuda_fattn_kvarn_supported(device, dst, &plan));
+        ggml_cuda_fattn_kvarn_debug_route(device, plan, dst,
+            GGML_CUDA_FATTN_KVARN_ENTRY_COMPACT_TAIL, "verify-window", nullptr);
+    }
+}
+
 bool ggml_cuda_flash_attn_ext_kvarn(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst,
