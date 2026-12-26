@@ -472,6 +472,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ1_S   &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
         case GGML_OP_KVARN_STORE:
+            return op->type == GGML_TYPE_F16 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_KVARN_MATERIALIZE:
             return true;
         case GGML_OP_MUL_MAT:
@@ -534,7 +535,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 const auto split_side = [&](const ggml_tensor * tensor, int index) {
                     const auto * view = kvarn_view_base(tensor);
                     const auto * seal = view ? view->src[1] : nullptr;
-                    return seal && seal->op == GGML_OP_KVARN_STORE && seal->op_params[11] == 1 &&
+                    return seal && seal->type == GGML_TYPE_F16 && seal->op == GGML_OP_KVARN_STORE && seal->op_params[11] == 1 &&
                             op->src[index] && op->src[index] == seal->src[0] && op->src[index]->type == GGML_TYPE_F32;
                 };
                 const bool split = domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL &&

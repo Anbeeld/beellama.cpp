@@ -3508,10 +3508,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     params.kv_tail_rollback_tokens,
                     cparams.flash_attn && !cparams.training &&
                     (!layers.use_idx || arch == LLM_ARCH_QWEN4EXP) &&
-                    kvarn_tail_type == GGML_TYPE_F16 && !hparams.is_swa_any() &&
+                    !hparams.is_swa_any() &&
                     (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
                      arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN4EXP) &&
-                    llama_kvarn_split_supported(*this, cparams.offload_kqv, cparams.n_seq_max > 1, cparams.n_ubatch));
+                    llama_kvarn_split_supported(*this, cparams.offload_kqv, cparams.n_seq_max > 1, cparams.n_ubatch, kvarn_tail_type));
             // QSA's index cache mirrors the attention cells cell for cell,
             // which the compact read plan's reordered rows cannot represent.
             if (layers.use_idx && layers.idx) {
@@ -3658,11 +3658,11 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                     params.kv_tail_native_exact ? cparams.n_ctx : 0);
         } else {
             const bool split_store = cparams.flash_attn && !cparams.training &&
-                    !layers.reuse && kvarn_tail_type == GGML_TYPE_F16 &&
+                    !layers.reuse &&
                     (arch == LLM_ARCH_LLAMA || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_QWEN3 ||
                      arch == LLM_ARCH_QWEN3MOE || arch == LLM_ARCH_QWEN2 ||
                      arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_GEMMA4) &&
-                    llama_kvarn_split_supported(*this, cparams.offload_kqv, cparams.n_seq_max > 1, cparams.n_ubatch);
+                    llama_kvarn_split_supported(*this, cparams.offload_kqv, cparams.n_seq_max > 1, cparams.n_ubatch, kvarn_tail_type);
             return new llama_kv_cache_kvarn(
                     *this, hparams, params.kvarn, cparams.offload_kqv,
                     cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max,

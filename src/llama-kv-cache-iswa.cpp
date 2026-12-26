@@ -285,10 +285,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                     size, n_seq_max, n_batch, n_ubatch, 1,
                     n_swa, swa_type, layer_filter, reuse,
                     exact_tokens, tail_type, exact_requested, tail_rollback_tokens,
-                    !v_trans && (!reuse || model.arch == LLM_ARCH_GEMMA4) && !cache_share && tail_type == GGML_TYPE_F16 &&
+                    !v_trans && (!reuse || model.arch == LLM_ARCH_GEMMA4) && !cache_share &&
                     (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_LLAMA ||
                      model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_MUSE_GLIMMER) &&
-                    llama_kvarn_split_supported(model, offload, is_swa_group || n_seq_max > 1, n_ubatch));
+                    llama_kvarn_split_supported(model, offload, is_swa_group || n_seq_max > 1, n_ubatch, tail_type));
         }
 
         if (auto * kvarn_other = dynamic_cast<llama_kv_cache_kvarn *>(cache_mem_other)) {

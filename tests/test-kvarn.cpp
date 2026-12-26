@@ -3700,6 +3700,186 @@ get_kvarn_route_stats_fns(ggml_backend_t backend) {
     return { reset, get };
 }
 
+template<int D = 128, int gqa = 16>
+static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool bf16 = false) {
+    auto * backend = init_test_backend(GGML_BACKEND_DEVICE_TYPE_GPU, std::getenv("GGML_KVARN_TEST_SHARED_SPLIT_ONLY") != nullptr);
+    if (!backend) {
+        return;
+    }
+    const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+        require(!std::getenv("GGML_KVARN_TEST_SHARED_SPLIT_ONLY"), "shared split fixture requires CUDA");
+        ggml_backend_free(backend);
+        return;
+    }
+    constexpr int heads = 2, dim = D < 128 ? D : 128, slices = D/dim;
+    constexpr float scale = 0.17f;
+    const int capacity = swa ? 2048 : 65536;
+    const int first = capacity - 32;
+    const int depth = llama_kvarn_ring_groups(capacity, tail, true);
+    auto * ctx = ggml_init({ 8*1024*1024, nullptr, true });
+    auto * indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, nq);
+    auto * reads = swa ? ggml_new_tensor_1d(ctx, GGML_TYPE_I64, capacity) : indices;
+    auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, nq, heads*gqa);
+    auto * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, capacity, nq);
+    ggml_tensor * stage[2], * records[2], * current[2], * views[2];
+    for (int v = 0; v < 2; ++v) {
+        stage[v] = ggml_new_tensor_3d(ctx, bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F16, dim, heads*slices, depth*128);
+        records[v] = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,
+                llama_kvarn_make_record_layout(dim, 4, v).record_bytes, heads*slices, capacity/128);
+        current[v] = ggml_new_tensor_3d(ctx, bf16 || (swa && cap) ? stage[v]->type : GGML_TYPE_F32, dim, heads*slices, nq);
+        auto * seal = ggml_kvarn_store(ctx, current[v], indices, stage[v], records[v], 4, 2, v, depth);
+        seal->op_params[4] = swa;
+        seal->op_params[5] = slices;
+        seal->op_params[9] = 1;
+        seal->op_params[11] = 1;
+        seal->op_params[12] = tail;
+        auto * view = ggml_kvarn_view(ctx, records[v], seal, reads, capacity, 0, 1, 4, v, depth);
+        view->op_params[6] = swa;
+        if (slices > 1) {
+            view = ggml_reshape_4d(ctx, view, D, heads, capacity, 1);
+        }
+        views[v] = ggml_permute(ctx, view, 0, 2, 1, 3);
+    }
+    auto * out = ggml_flash_attn_ext(ctx, q, views[0], views[1], mask, scale, 0, cap);
+    out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_DOMAIN] = GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL;
+    out->src[10] = current[0];
+    out->src[11] = current[1];
+    require(ggml_backend_supports_op(backend, out), "shared split rejected");
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    require(buf != nullptr, "shared split allocation failed");
+    const auto set = [](ggml_tensor * x, const auto & data) {
+        ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+    };
+    std::vector<int64_t> positions(nq), mapping(capacity);
+    std::vector<ggml_fp16_t> biases(capacity*nq, ggml_fp32_to_fp16(-INFINITY));
+    std::vector<float> queries(D*nq*heads*gqa), output(queries.size());
+    for (size_t i = 0; i < queries.size(); ++i) {
+        queries[i] = std::sin(0.031f*i);
+    }
+    // Include empty splits, distant packed rows, mixed splits and exact-only rows.
+    std::vector<int> visible;
+    for (int p = 0; p < capacity; ++p) {
+        const int cell = swa ? (p + 173)%capacity : p;
+        mapping[cell] = p;
+        if (p >= first + nq || ((!swa || nq > 1) && p%257 && p < first - 48 && p != first/128*128 - tail - 1)) {
+            continue;
+        }
+        visible.push_back(p);
+        for (int t = 0; t < nq; ++t) {
+            if (p <= first + t) {
+                biases[t*capacity + cell] = ggml_fp32_to_fp16(-0.125f*(p%5));
+            }
+        }
+    }
+    for (int t = 0; t < nq; ++t) {
+        positions[t] = first + t;
+    }
+    set(indices, positions);
+    if (swa) {
+        set(reads, mapping);
+    }
+    set(mask, biases);
+    set(q, queries);
+    const auto encode = [bf16](float x) {
+        return bf16 ? ggml_fp32_to_bf16(x).bits : ggml_fp32_to_fp16(x);
+    };
+    const auto decode = [bf16](uint16_t bits) {
+        return bf16 ? ggml_bf16_to_fp32({bits}) : ggml_fp16_to_fp32(bits);
+    };
+    std::vector<float> decoded[2];
+    for (int v = 0; v < 2; ++v) {
+        const auto layout = llama_kvarn_make_record_layout(dim, 4, v);
+        std::vector<uint8_t> data(ggml_nbytes(records[v]));
+        for (int i = 0; i < heads*slices*capacity/128; ++i) {
+            auto * record = data.data() + i*layout.record_bytes;
+            for (size_t j = 0; j < layout.scale_off; ++j) {
+                record[j] = uint8_t(37*j + j/17 + 23*i + v);
+            }
+            for (size_t j = 0; j < 2*layout.rows + layout.cols; ++j) {
+                const auto x = ggml_fp32_to_fp16(j < layout.rows ? 0.125f : j < 2*layout.rows ? -0.9375f : 1.0f);
+                std::memcpy(record + layout.scale_off + j*sizeof(x), &x, sizeof(x));
+            }
+        }
+        std::vector<ggml_fp16_t> ring(depth*128*heads*D);
+        std::vector<float> input(nq*heads*D);
+        for (size_t i = 0; i < ring.size(); ++i) {
+            ring[i] = encode(std::cos(0.017f*i + v));
+        }
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = std::sin(0.021f*i + v);
+        }
+        set(records[v], data);
+        set(stage[v], ring);
+        if (current[v]->type == GGML_TYPE_F32) {
+            set(current[v], input);
+        } else {
+            std::vector<uint16_t> narrow(input.size());
+            std::transform(input.begin(), input.end(), narrow.begin(), encode);
+            set(current[v], narrow);
+        }
+        decoded[v].resize(visible.size()*heads*D);
+        for (size_t j = 0; j < visible.size(); ++j) {
+            const int p = visible[j];
+            for (int h = 0; h < heads; ++h) {
+                auto * row = decoded[v].data() + (j*heads + h)*D;
+                if (p < (first - tail)/128*128) {
+                    const auto * rec = data.data() + (p/128*heads + h)*slices*layout.record_bytes;
+                    for (int d = 0; d < D; ++d) {
+                        row[d] = test_kvarn_record_value(rec + d/dim*layout.record_bytes, dim, 4, v, p%128, d%dim);
+                    }
+                    apply_reference_kvarn_wht_head(row, D);
+                } else {
+                    for (int d = 0; d < D; ++d) {
+                        row[d] = decode(p < first ? ring[(p%(depth*128)*heads + h)*D + d] :
+                                encode(input[((p - first)*heads + h)*D + d]));
+                    }
+                }
+            }
+        }
+    }
+    const auto [reset, get] = get_kvarn_route_stats_fns(backend);
+    require(reset && get, "missing CUDA split telemetry");
+    reset();
+    require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "shared split graph failed");
+    auto stats = make_test_kvarn_route_stats();
+    get(&stats);
+    require(stats.decode_split && stats.split_reduce && !stats.materialize_fallback, "shared split route missed");
+    ggml_backend_tensor_get(out, output.data(), 0, ggml_nbytes(out));
+    double worst = 0;
+    for (int t = 0; t < nq; ++t) {
+        for (int h = 0; h < heads*gqa; ++h) {
+            double sum = 0, acc[D] = {};
+            for (size_t j = 0; j < visible.size() && visible[j] <= first + t; ++j) {
+                const int p = visible[j];
+                const int offset = (j*heads + h/gqa)*D;
+                double dot = 0;
+                for (int d = 0; d < D; ++d) {
+                    dot += queries[(h*nq + t)*D + d]*decoded[0][offset + d];
+                }
+                const double score = cap ? cap*std::tanh(dot*scale/cap) : dot*scale;
+                const double w = std::exp(score - 0.125*(p%5));
+                sum += w;
+                for (int d = 0; d < D; ++d) {
+                    acc[d] += w*decoded[1][offset + d];
+                }
+            }
+            for (int d = 0; d < D; ++d) {
+                const double err = std::abs(output[(t*heads*gqa + h)*D + d] - acc[d]/sum);
+                require(err < 2e-5, "shared split differs from scalar reference");
+                worst = std::max(worst, err);
+            }
+        }
+    }
+    std::printf("shared split D%d GQA%d nkv=%d nq=%d swa=%d tail=%d cap=%g bf16=%d max_abs=%.9g\n",
+            D, gqa, capacity, nq, int(swa), tail, cap, int(bf16), worst);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
 static std::pair<test_kvarn_store_route_stats_reset_fn, test_kvarn_store_route_stats_get_fn>
 get_kvarn_store_route_stats_fns(ggml_backend_t backend) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
@@ -6671,6 +6851,12 @@ static void test_headwide_multistream_store() {
 int main() {
     ggml_backend_load_all();
 
+    if (std::getenv("GGML_KVARN_TEST_SHARED_SPLIT_ONLY")) {
+        test_kvarn_shared_split(false, 0, 1, 0);
+        test_kvarn_shared_split(false, 128, 16, 2, true);
+        return 0;
+    }
+
     if (std::getenv("GGML_KVARN_TEST_SPLIT_ONLY")) {
         for (auto device : { GGML_BACKEND_DEVICE_TYPE_CPU, GGML_BACKEND_DEVICE_TYPE_GPU }) {
             test_kvarn_split(device, 0, 2, false);
@@ -6782,6 +6968,18 @@ int main() {
     for (auto device : { GGML_BACKEND_DEVICE_TYPE_CPU, GGML_BACKEND_DEVICE_TYPE_GPU }) {
         test_kvarn_split(device, 128, 2, false, false, nullptr, true);
     }
+    for (bool swa : {false, true}) {
+        for (int tail : {0, 128}) {
+            for (float cap : {0.0f, 2.0f}) {
+                test_kvarn_shared_split(swa, tail, 1, cap);
+                test_kvarn_shared_split(swa, tail, 16, cap);
+            }
+        }
+    }
+    test_kvarn_shared_split(false, 128, 16, 2, true);
+    test_kvarn_shared_split<64, 2>(true, 128, 1, 0);
+    test_kvarn_shared_split<256, 4>(true, 128, 1, 2);
+    test_kvarn_shared_split<512, 16>(true, 1024, 1, 2);
     test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_CPU, 0, 2, false);
     test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_GPU, 0, 2, false);
     // W=1024, first=1023. The physical order wraps during the block.

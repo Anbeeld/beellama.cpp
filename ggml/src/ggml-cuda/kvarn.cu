@@ -1,4 +1,5 @@
 #include "kvarn.cuh"
+#include "fattn-kvarn-route-policy.h"
 
 #include <algorithm>
 #include <array>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 
 static constexpr int KVAR_N_DIM = 128;
@@ -2648,18 +2650,59 @@ static __global__ void kvarn_d64_store_workspace_commit_kernel(
     }
 }
 
+// Split stores round the current rows exactly as the persistent ring does.
+static __device__ __forceinline__ half kvarn_ring_encode(float x, bool bf16) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (bf16) {
+        return __ushort_as_half(__bfloat16_as_ushort(__float2bfloat16_rn(x)));
+    }
+#else
+    GGML_UNUSED(bf16);
+#endif
+    return __float2half_rn(x);
+}
+
+static __device__ __forceinline__ float kvarn_ring_decode(half x, bool bf16) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (bf16) {
+        return __uint_as_float(uint32_t(__half_as_ushort(x)) << 16);
+    }
+#else
+    GGML_UNUSED(bf16);
+#endif
+    return __half2float(x);
+}
+
+struct kvarn_split_input {
+    const char * data;
+    bool narrow;
+
+    __device__ void advance(int64_t rows) {
+        data += rows*(narrow ? sizeof(half) : sizeof(float));
+    }
+
+    __device__ half read(int64_t i, bool bf16) const {
+        return narrow ? reinterpret_cast<const half *>(data)[i] :
+                kvarn_ring_encode(reinterpret_cast<const float *>(data)[i], bf16);
+    }
+};
+
+static kvarn_split_input kvarn_split_current(const ggml_tensor * current) {
+    return { (const char *) current->data, current->type != GGML_TYPE_F32 };
+}
+
 // Each CTA owns one complete logical head. Scratch is reused only after
 // every slice of the previous group has been fitted.
 static __global__ void kvarn_split_store(
-        const float * current, const int64_t * indices, half * stage, uint8_t * records,
+        kvarn_split_input current, const int64_t * indices, half * stage, uint8_t * records,
         half * scratch, int heads, int slices, int dim, int count, int depth,
-        int bytes, int bits, int iterations, bool value, bool retain, int groups, bool mapped, bool swa) {
+        int bytes, int bits, int iterations, bool value, bool retain, int groups, bool mapped, bool swa, bool bf16) {
     extern __shared__ float shared[];
     const int d = threadIdx.x;
     const int h = blockIdx.x*slices;
     const int stride = heads*dim;
     indices += blockIdx.z*count;
-    current += int64_t(blockIdx.z)*count*stride;
+    current.advance(int64_t(blockIdx.z)*count*stride);
     const int stream = swa ? int(uint64_t(indices[0]) >> 32) : uint32_t(indices[0])/128/groups;
     const int base = swa ? 0 : stream*groups*128;
     const int first = uint32_t(indices[0]) - base;
@@ -2683,7 +2726,7 @@ static __global__ void kvarn_split_store(
             for (int a = 0; a < slices; ++a) {
                 const int col = (h + a)*dim + d;
                 stage[int64_t(row)*stride + col] =
-                        __float2half_rn(current[int64_t(t)*stride + col]);
+                        current.read(int64_t(t)*stride + col, bf16);
             }
         }
         return;
@@ -2712,8 +2755,8 @@ static __global__ void kvarn_split_store(
             for (int a = 0; a < slices; ++a) {
                 const int col = (h + a)*dim + d;
                 if (d < dim) {
-                    shared[d] = __half2float(t < 0 ? stage[int64_t(slot*128 + r)*stride + col] :
-                            __float2half_rn(current[int64_t(t)*stride + col]));
+                    shared[d] = kvarn_ring_decode(t < 0 ? stage[int64_t(slot*128 + r)*stride + col] :
+                            current.read(int64_t(t)*stride + col, bf16), bf16);
                 }
                 if (dim == 64) {
                     kvarn_wht_64_lane(shared, d);
@@ -2807,9 +2850,9 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_pool_alloc<half> scratch(ctx.pool(), retain ? 1 : 128ull*n_heads*record_dim*active);
         const int smem = record_dim == 64 ? KVAR_N_D64_SHARED_BYTES : KVAR_N_LOWSHMEM_BYTES;
         kvarn_split_store<<<dim3(n_heads/head_slices, retain ? count : 1, active), 128, retain ? 0 : smem, stream>>>(
-                (const float *) current->data, (const int64_t *) indices->data, (half *) stage->data,
+                kvarn_split_current(current), (const int64_t *) indices->data, (half *) stage->data,
                 (uint8_t *) records->data, scratch.get(), n_heads, head_slices, record_dim, count,
-                stage_groups, int(records->ne[0]), bits, iterations, value, retain, groups_per_stream, dst->op_params[14] != 0, swa);
+                stage_groups, int(records->ne[0]), bits, iterations, value, retain, groups_per_stream, dst->op_params[14] != 0, swa, stage->type == GGML_TYPE_BF16);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -3419,13 +3462,13 @@ static __device__ __forceinline__ float kvarn_materialize_record_value(
 struct kvarn_split_side {
     const uint8_t * records;
     const half * stage;
-    const float * current;
+    kvarn_split_input current;
     int bytes, bits, depth, groups;
+    bool bf16;
 };
 
 static __device__ float kvarn_split_read(kvarn_split_side side, int heads, int head, int width,
-        int p, int first, bool packed, bool value, int64_t source, bool mapped) {
-    const int d = threadIdx.x;
+        int p, int first, bool packed, bool value, int64_t source, bool mapped, int d) {
     if (packed) {
         const int slices = (width + 127)/128;
         const auto * record = side.records + ((int64_t((p/128)%side.groups)*heads + head)*slices + d/128)*side.bytes;
@@ -3438,7 +3481,7 @@ static __device__ float kvarn_split_read(kvarn_split_side side, int heads, int h
         return NAN;
     }
     const int64_t index = (row*heads + head)*width + d;
-    return __half2float(old ? side.stage[index] : __float2half_rn(side.current[index]));
+    return kvarn_ring_decode(old ? side.stage[index] : side.current.read(index, side.bf16), side.bf16);
 }
 
 static __device__ float kvarn_split_transform(float * shared, float x) {
@@ -3483,8 +3526,8 @@ static __global__ void kvarn_split_attention(
     q += blockIdx.z*q_stride;
     mask += blockIdx.z*m_stride;
     out += int64_t(blockIdx.z)*gridDim.y*gridDim.x*width;
-    k.current += int64_t(batch)*gridDim.y*heads*width;
-    v.current += int64_t(batch)*gridDim.y*heads*width;
+    k.current.advance(int64_t(batch)*gridDim.y*heads*width);
+    v.current.advance(int64_t(batch)*gridDim.y*heads*width);
     k.stage += int64_t(stream)*k.depth*128*heads*width;
     v.stage += int64_t(stream)*v.depth*128*heads*width;
     k.records += int64_t(stream)*k.groups*heads*slices*k.bytes;
@@ -3511,7 +3554,7 @@ static __global__ void kvarn_split_attention(
         }
         const bool packed = (mapped ? positions[n_kv + cell] : p) < cutoff;
         const int64_t source = mapped ? positions[2*n_kv + cell] : 0;
-        shared[d] = (packed ? rot_q : raw_q)*kvarn_split_read(k, heads, head, width, p, first, packed, false, source, mapped);
+        shared[d] = (packed ? rot_q : raw_q)*kvarn_split_read(k, heads, head, width, p, first, packed, false, source, mapped, d);
         __syncthreads();
         for (int stride = width/2; stride > 0; stride /= 2) {
             if (d < stride) {
@@ -3525,7 +3568,7 @@ static __global__ void kvarn_split_attention(
         const float next = fmaxf(maximum, score);
         const float old = expf(maximum - next);
         const float weight = expf(score - next);
-        const float val = kvarn_split_read(v, heads, head, width, p, first, packed, true, source, mapped);
+        const float val = kvarn_split_read(v, heads, head, width, p, first, packed, true, source, mapped, d);
         if (packed) {
             rot = rot*old + weight*val;
             if (positions || rows) {
@@ -3544,11 +3587,186 @@ static __global__ void kvarn_split_attention(
     out[(int64_t(t)*gridDim.x + h)*width + d] = sum > 0 ? raw/sum : 0;
 }
 
-void ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// CUDA only. One warp owns each query head in a GQA group. Warps
+// cooperatively unpack a tile and then consume all of its visible rows.
+template<int N>
+static __device__ __forceinline__ void kvarn_shared_wht(float (&x)[N]) {
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+#pragma unroll
+        for (int bit = 1; bit < 32; bit *= 2) {
+            const float y = __shfl_xor_sync(0xffffffffu, x[i], bit);
+            x[i] = y + ((threadIdx.x & bit) ? -x[i] : x[i]);
+        }
+    }
+#pragma unroll
+    for (int bit = 1; bit < N; bit *= 2) {
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            if (!(i & bit)) {
+                const float a = x[i], b = x[i + bit];
+                x[i] = a + b;
+                x[i + bit] = a - b;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        x[i] *= rsqrtf(float(32*N));
+    }
+}
+
+template<int D>
+static __global__ void __launch_bounds__(512) kvarn_shared_split(
+        const float * q, int64_t qs, int64_t hs, const half * mask, int64_t ms,
+        const int64_t * indices, const int64_t * positions, int n_kv, const int32_t * rows, int n_rows,
+        bool mapped, kvarn_split_side k, kvarn_split_side v,
+        int heads, int tail, bool block, float scale, float softcap, int stream_start,
+        int64_t q_stride, int64_t m_stride, int splits, int offset, int nq, int batches, float * partial, float2 * ml) {
+    constexpr int N = D/32;
+    constexpr int tile = 8;
+    __shared__ float keys[tile][D], values[tile][D], biases[tile];
+    __shared__ bool packed[tile];
+    const int lane = threadIdx.x%32, warp = threadIdx.x/32, gqa = blockDim.x/32;
+    const int head = blockIdx.x/splits, split = blockIdx.x%splits;
+    const int global = offset + blockIdx.y;
+    const int slice = global/nq;
+    const int h = head*gqa + warp, t = global%nq;
+    const int batch = rows ? 0 : slice;
+    const int stream = stream_start + batch;
+    const int query = rows ? slice*nq + t : t;
+    const int count = rows ? nq*batches : nq;
+    const int slices = (D + 127)/128;
+    indices += batch*nq;
+    q += slice*q_stride + t*qs + h*hs;
+    mask += slice*m_stride + t*ms;
+    k.current.advance(int64_t(batch)*nq*heads*D);
+    v.current.advance(int64_t(batch)*nq*heads*D);
+    k.stage += int64_t(stream)*k.depth*128*heads*D;
+    v.stage += int64_t(stream)*v.depth*128*heads*D;
+    k.records += int64_t(stream)*k.groups*heads*slices*k.bytes;
+    v.records += int64_t(stream)*v.groups*heads*slices*v.bytes;
+    if (positions && !mapped) {
+        positions += int64_t(stream)*n_kv;
+    }
+    const int first = uint32_t(indices[0]) - (positions ? 0 : stream*k.groups*128);
+    const int anchor = mapped ? int(positions[3*n_kv + (block ? 0 : query)]) : first + (block ? 0 : query);
+    const int cutoff = anchor > tail ? (anchor - tail)/128*128 : 0;
+    const int end = positions ? n_kv : min(n_kv, first + (block ? count : query + 1));
+    const int columns = rows ? n_rows : end;
+    const int begin = int64_t(columns)*split/splits;
+    const int stop = int64_t(columns)*(split + 1)/splits;
+    float raw_q[N], rot_q[N], raw[N] = {}, rot[N] = {};
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        raw_q[i] = rot_q[i] = q[32*i + lane];
+    }
+    float maximum = -INFINITY, sum = 0;
+    bool have_raw = false, have_rot = false;
+    for (int base = begin; base < stop; base += tile) {
+        const int length = min(tile, stop - base);
+        for (int r = warp; r < length; r += gqa) {
+            const int col = base + r;
+            const int cell = rows ? rows[int64_t(slice)*n_rows + col] : col;
+            const int p = cell < 0 || cell >= end ? -1 : positions ? int(uint32_t(positions[cell])) : cell;
+            const float bias = p < 0 || (!mapped && p >= first + count) ? -INFINITY : __half2float(mask[col]);
+            if (lane == 0) {
+                biases[r] = bias;
+            }
+            if (bias == -INFINITY) {
+                continue;
+            }
+            const bool pack = (mapped ? positions[n_kv + cell] : p) < cutoff;
+            const int64_t source = mapped ? positions[2*n_kv + cell] : 0;
+            if (lane == 0) {
+                packed[r] = pack;
+            }
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                const int d = 32*i + lane;
+                keys[r][d] = kvarn_split_read(k, heads, head, D, p, first, pack, false, source, mapped, d);
+                values[r][d] = kvarn_split_read(v, heads, head, D, p, first, pack, true, source, mapped, d);
+            }
+        }
+        __syncthreads();
+        for (int r = 0; r < length; ++r) {
+            const float bias = biases[r];
+            if (bias == -INFINITY) {
+                continue;
+            }
+            // Discover homogeneous splits lazily, including reordered SWA and QSA lists.
+            const bool pack = packed[r];
+            if (pack && !have_rot) {
+                kvarn_shared_wht(rot_q);
+                have_rot = true;
+            }
+            have_raw |= !pack;
+            float dot = 0;
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                dot += (pack ? rot_q[i] : raw_q[i])*keys[r][32*i + lane];
+            }
+#pragma unroll
+            for (int bit = 16; bit; bit /= 2) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, bit);
+            }
+            dot *= scale;
+            const float score = (softcap != 0 ? softcap*tanhf(dot) : dot) + bias;
+            const float next = fmaxf(maximum, score);
+            const float old = expf(maximum - next), weight = expf(score - next);
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                const float val = values[r][32*i + lane];
+                if (have_rot) {
+                    rot[i] = rot[i]*old + (pack ? weight*val : 0);
+                }
+                if (have_raw) {
+                    raw[i] = raw[i]*old + (pack ? 0 : weight*val);
+                }
+            }
+            sum = sum*old + weight;
+            maximum = next;
+        }
+        __syncthreads();
+    }
+    if (have_rot) {
+        kvarn_shared_wht(rot);
+    }
+    const int64_t idx = (int64_t(blockIdx.y)*heads*gqa + h)*splits + split;
+    if (lane == 0 && ml) {
+        ml[idx] = make_float2(maximum, sum);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const float value = raw[i] + rot[i];
+        partial[idx*D + 32*i + lane] = ml ? value : sum > 0 ? value/sum : 0;
+    }
+}
+
+static __global__ void kvarn_shared_combine(
+        const float * partial, const float2 * ml, int splits, float * out) {
+    const int64_t base = int64_t(blockIdx.x)*splits;
+    const int d = threadIdx.x;
+    float maximum = -INFINITY, sum = 0, result = 0;
+    for (int s = 0; s < splits; ++s) {
+        maximum = fmaxf(maximum, ml[base + s].x);
+    }
+    for (int s = 0; s < splits; ++s) {
+        const float2 part = ml[base + s];
+        const float weight = part.y > 0 ? expf(part.x - maximum) : 0;
+        sum += weight*part.y;
+        result += weight*partial[(base + s)*blockDim.x + d];
+    }
+    out[int64_t(blockIdx.x)*blockDim.x + d] = sum > 0 ? result/sum : 0;
+}
+#endif
+
+int ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * positions, int stream_start, int groups) {
     const auto side = [groups](const ggml_tensor * seal) {
         return kvarn_split_side { (const uint8_t *) seal->src[3]->data, (const half *) seal->data,
-                (const float *) seal->src[0]->data, int(seal->src[3]->ne[0]), seal->op_params[0], seal->op_params[7], groups };
+                kvarn_split_current(seal->src[0]), int(seal->src[3]->ne[0]), seal->op_params[0], seal->op_params[7], groups, seal->type == GGML_TYPE_BF16 };
     };
     const auto * q = dst->src[0];
     const auto * mask = dst->src[3];
@@ -3558,6 +3776,54 @@ void ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tenso
     if (softcap != 0) {
         scale /= softcap;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int heads = dst->src[1]->ne[2];
+    const int gqa = q->ne[2]/heads;
+    if (ggml_cuda_fattn_kvarn_shared_split(q->ne[0], q->ne[1], gqa)) {
+        const int columns = dst->src[5] ? mask->ne[0] : dst->src[1]->ne[1];
+        // Keep the reduction order independent of microbatch size. Chunk
+        // queries, not splits, to bound the partial workspace to ~64 MiB.
+        const int target = 4*ggml_cuda_info().devices[ctx.device].nsm;
+        const int splits = std::max(1, std::min((columns + 31)/32, (target + heads - 1)/heads));
+        const int queries = q->ne[1]*q->ne[3];
+        const int qheads = heads*gqa;
+        const size_t bytes = size_t(qheads)*splits*(q->ne[0]*sizeof(float) + sizeof(float2));
+        const int chunk = std::min({ queries, 65535, std::max(1, int((64u << 20)/bytes)) });
+        ggml_cuda_pool_alloc<float> partial(ctx.pool());
+        ggml_cuda_pool_alloc<float2> ml(ctx.pool());
+        if (splits > 1) {
+            partial.alloc(size_t(chunk)*qheads*splits*q->ne[0]);
+            ml.alloc(size_t(chunk)*qheads*splits);
+        }
+        const auto launch = [&](auto width, int offset, int count) {
+            const dim3 grid(heads*splits, count);
+            float * output = (float *) dst->data + int64_t(offset)*qheads*q->ne[0];
+            kvarn_shared_split<decltype(width)::value><<<grid, 32*gqa, 0, ctx.stream()>>>(
+                (const float *) q->data, q->nb[1]/sizeof(float), q->nb[2]/sizeof(float),
+                (const half *) mask->data, mask->nb[1]/sizeof(half), (const int64_t *) k->src[1]->data,
+                positions ? (const int64_t *) positions->data : nullptr, dst->src[1]->ne[1],
+                dst->src[5] ? (const int32_t *) dst->src[5]->data : nullptr, mask->ne[0], k->op_params[14] != 0,
+                side(k), side(v), heads, k->op_params[12], k->op_params[13], scale, softcap,
+                stream_start, q->nb[3]/sizeof(float), mask->ne[3] == 1 ? 0 : mask->nb[3]/sizeof(half),
+                splits, offset, q->ne[1], q->ne[3], splits > 1 ? partial.get() : output, ml.get());
+            CUDA_CHECK(cudaGetLastError());
+            if (splits > 1) {
+                kvarn_shared_combine<<<count*qheads, q->ne[0], 0, ctx.stream()>>>(partial.get(), ml.get(), splits, output);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        };
+        for (int offset = 0; offset < queries; offset += chunk) {
+            const int count = std::min(chunk, queries - offset);
+            switch (q->ne[0]) {
+                case 64:  launch(std::integral_constant<int, 64>{},  offset, count); break;
+                case 128: launch(std::integral_constant<int, 128>{}, offset, count); break;
+                case 256: launch(std::integral_constant<int, 256>{}, offset, count); break;
+                case 512: launch(std::integral_constant<int, 512>{}, offset, count); break;
+            }
+        }
+        return splits;
+    }
+#endif
     kvarn_split_attention<<<dim3(q->ne[2], q->ne[1], q->ne[3]), q->ne[0], q->ne[0]*sizeof(float), ctx.stream()>>>(
             (const float *) q->data, q->nb[1]/sizeof(float), q->nb[2]/sizeof(float),
             (const half *) mask->data, mask->nb[1]/sizeof(half), (const int64_t *) k->src[1]->data,
@@ -3566,6 +3832,7 @@ void ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tenso
             side(k), side(v), dst->src[1]->ne[2], k->op_params[12], k->op_params[13], scale, softcap, (float *) dst->data,
             stream_start, q->nb[3]/sizeof(float), mask->ne[3] == 1 ? 0 : mask->nb[3]/sizeof(half));
     CUDA_CHECK(cudaGetLastError());
+    return 0;
 }
 
 template<int BITS, bool VALUE>

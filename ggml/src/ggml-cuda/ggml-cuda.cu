@@ -4588,6 +4588,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 const ggml_tensor * stage = op->op == GGML_OP_KVARN_STORE ? op->src[2] : op->src[1];
                 const int head_slices = std::max(1, ggml_get_op_params_i32(op, 5));
+                if (stage && (stage->type == GGML_TYPE_BF16 ||
+                        (op->op == GGML_OP_KVARN_STORE && op->src[0]->type != GGML_TYPE_F32))) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+                    return false;
+#else
+                    if (op->op != GGML_OP_KVARN_STORE || !op->op_params[11]) {
+                        return false;
+                    }
+#endif
+                }
                 return stage != nullptr && ggml_backend_cuda_kvarn_ops(dev) &&
                     ggml_backend_cuda_kvarn_head_dim_supported(
                         dev, stage->ne[0] * head_slices);

@@ -12,7 +12,7 @@
 struct llama_hparams;
 struct llama_model;
 
-bool llama_kvarn_split_supported(const llama_model & model, bool offload, bool mapped, uint32_t ubatch);
+bool llama_kvarn_split_supported(const llama_model & model, bool offload, bool mapped, uint32_t ubatch, ggml_type ring_type);
 bool llama_kvarn_backend_supports_native_ops(ggml_backend_dev_t dev);
 bool llama_kvarn_backend_supports_ops(ggml_backend_dev_t dev, int head_dim);
 bool llama_kvarn_backend_native_attention_uses_original_v(ggml_backend_dev_t dev);

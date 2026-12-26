@@ -159,6 +159,14 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    for (int dim : {64, 128, 256, 512}) {
+        for (int nq = 0; nq <= 17; ++nq) {
+            for (int gqa = 0; gqa <= 17; ++gqa) {
+                ok &= expect(ggml_cuda_fattn_kvarn_shared_split(dim, nq, gqa) ==
+                        (nq >= 1 && gqa >= 1 && gqa <= 16), "unexpected shared split eligibility");
+            }
+        }
+    }
     ok &= expect(!ggml_cuda_fattn_kvarn_verify_window(128, 16, 4, 4, 4, 65537) &&
                  !ggml_cuda_fattn_kvarn_verify_window(256, 16, 4, 4, 4, 4096) &&
                  !ggml_cuda_fattn_kvarn_verify_window(128, 16, 6, 4, 4, 4096) &&

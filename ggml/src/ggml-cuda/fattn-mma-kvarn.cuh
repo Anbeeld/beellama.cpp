@@ -236,7 +236,10 @@ static inline bool ggml_cuda_fattn_kvarn_unwrap_view(
             (side.record_dim == 64 && side.head_slices != 1)) {
         return false;
     }
-    if (side.records->type != GGML_TYPE_I8 || side.stage->type != GGML_TYPE_F16 || side.indices->type != GGML_TYPE_I64) {
+    const bool split_bf16 = side.stage->type == GGML_TYPE_BF16 && side.stage->op == GGML_OP_KVARN_STORE &&
+            side.stage->op_params[11] == 1;
+    if (side.records->type != GGML_TYPE_I8 || (side.stage->type != GGML_TYPE_F16 && !split_bf16) ||
+            side.indices->type != GGML_TYPE_I64) {
         return false;
     }
     const int rows = side.value ? GGML_CUDA_FATTN_KVARN_DIM : side.record_dim;

@@ -7127,9 +7127,9 @@ struct ggml_tensor * ggml_kvarn_store(
         int                   sinkhorn_iters,
         bool                  value,
         int                   stage_groups) {
-    GGML_ASSERT(current->type == GGML_TYPE_F32);
+    GGML_ASSERT(current->type == GGML_TYPE_F32 || current->type == stage->type);
     GGML_ASSERT(indices->type == GGML_TYPE_I64);
-    GGML_ASSERT(stage->type == GGML_TYPE_F16);
+    GGML_ASSERT(stage->type == GGML_TYPE_F16 || stage->type == GGML_TYPE_BF16);
     GGML_ASSERT(records->type == GGML_TYPE_I8);
     GGML_ASSERT(ggml_kvarn_valid_record_dim(current->ne[0]));
     // Dynamic stage depth: the stage's third dimension is 128 * stage_groups * n_stream.
@@ -7176,7 +7176,9 @@ struct ggml_tensor * ggml_kvarn_view(
         bool                  value,
         int                   stage_groups) {
     GGML_ASSERT(records->type == GGML_TYPE_I8);
-    GGML_ASSERT(stage_after_store->type == GGML_TYPE_F16);
+    GGML_ASSERT(stage_after_store->type == GGML_TYPE_F16 ||
+            (stage_after_store->type == GGML_TYPE_BF16 && stage_after_store->op == GGML_OP_KVARN_STORE &&
+             stage_after_store->op_params[11] == 1));
     GGML_ASSERT(indices->type == GGML_TYPE_I64);
     GGML_ASSERT(stage_groups >= 1);
     GGML_ASSERT(ggml_kvarn_valid_record_dim(stage_after_store->ne[0]) &&

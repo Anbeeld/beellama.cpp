@@ -642,6 +642,7 @@ def main() -> None:
     )[1].split("\n}\n", 1)[0]
     if "GGML_USE_HIP" in tail_support or "return false" in tail_support:
         raise AssertionError("HIP must use the shared segmented-current capability path")
+    split_kernels = (ROOT / "ggml/src/ggml-cuda/kvarn.cu").read_text(encoding="utf-8")
     split_support = kvarn_dispatch.split("static bool kvarn_split_supported(", 1)[1].split("\n}\n", 1)[0]
     direct_tail_support = kvarn_dispatch.split(
         "bool ggml_cuda_flash_attn_ext_kvarn_direct_tail_supported(", 2
@@ -653,7 +654,9 @@ def main() -> None:
         or "rows = dst->src[5]" not in split_support
         or "rows && (rows->type != GGML_TYPE_I32" not in split_support
         or "dst->src[6] || dst->src[7] || dst->src[8] || dst->src[9]" not in split_support
-        or "!dst->src[5] && !dst->op_params[2] && ggml_cuda_kvarn_verify_direct" not in kvarn_dispatch
+        or "ggml_cuda_fattn_kvarn_shared_split(q->ne[0], q->ne[1], gqa)" not in split_kernels
+        or "kvarn_shared_combine<<<" not in split_kernels
+        or "kvarn_split_attention<<<" not in split_kernels
         or "ggml_cuda_kvarn_split_attention(ctx, dst" not in kvarn_dispatch
         or "GGML_KVARN_TEST_FORCE_PORTABLE_FATTN" not in direct_tail_support
         or "ggml_cuda_flash_attn_ext_kvarn_portable_supported" not in direct_tail_support

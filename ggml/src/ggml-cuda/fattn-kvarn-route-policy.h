@@ -268,6 +268,13 @@ inline ggml_cuda_fattn_kvarn_route ggml_cuda_fattn_kvarn_select_route(
     return GGML_CUDA_FATTN_KVARN_ROUTE_GENERIC_MMA;
 }
 
+// Split stores read tiles directly. Scratch scales with the number of splits,
+// independently of the padded head-row count.
+inline bool ggml_cuda_fattn_kvarn_shared_split(int dim, int nq, int gqa) {
+    return (dim == 64 || dim == 128 || dim == 256 || dim == 512) &&
+        nq >= 1 && nq <= 65535 && gqa >= 1 && gqa <= 16;
+}
+
 // Unpack once across the verification block. Cap transient D128 K+V storage
 // at 32 MiB (512 bytes per head row) and keep longer spans on direct MMA.
 inline bool ggml_cuda_fattn_kvarn_verify_window(

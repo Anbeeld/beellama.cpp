@@ -986,12 +986,8 @@ bool ggml_cuda_flash_attn_ext_kvarn_uses_views(
     return ggml_cuda_fattn_kvarn_uses_views(dst);
 }
 
-#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-bool ggml_cuda_kvarn_verify_direct(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_cuda_fattn_kvarn_plan & plan);
-#endif
 
-void ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+int ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * positions, int stream_start, int groups);
 
 static bool kvarn_split_supported(const ggml_cuda_fattn_kvarn_plan & plan, const ggml_tensor * dst) {
@@ -1179,18 +1175,18 @@ bool ggml_cuda_flash_attn_ext_kvarn(
             return false;
         }
         ggml_cuda_fattn_kvarn_record_entry(entry_path);
-#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        if (!dst->src[5] && !dst->op_params[2] && ggml_cuda_kvarn_verify_direct(ctx, dst, plan)) {
-            return true;
-        }
-#endif
         if (dst->src[5] && ggml_cuda_fattn_kvarn_debug_routes_enabled()) {
             std::fprintf(stderr, "kvarn-route split-rows device=%d queries=%lld columns=%lld cells=%d tail=%d\n",
                     ctx.device, (long long) (dst->src[0]->ne[1]*dst->src[0]->ne[3]),
                     (long long) dst->src[5]->ne[0], plan.n_kv, plan.k.stage->op_params[12]);
         }
-        ggml_cuda_kvarn_split_attention(ctx, dst, plan.k.stage, plan.v.stage, (plan.k.swa || plan.k.read_indirect) ? plan.k.indices : nullptr,
-                plan.k.stream_start, plan.k.groups_per_stream);
+        const int splits = ggml_cuda_kvarn_split_attention(ctx, dst, plan.k.stage, plan.v.stage,
+                (plan.k.swa || plan.k.read_indirect) ? plan.k.indices : nullptr, plan.k.stream_start, plan.k.groups_per_stream);
+        if (splits > 1) {
+            g_kvarn_route_unified_partial.fetch_add(1, std::memory_order_relaxed);
+            g_kvarn_route_decode_split.fetch_add(1, std::memory_order_relaxed);
+            g_kvarn_route_split_reduce.fetch_add(1, std::memory_order_relaxed);
+        }
         return true;
     }
     const auto capabilities = ggml_cuda_fattn_kvarn_device_capabilities(ctx.device);

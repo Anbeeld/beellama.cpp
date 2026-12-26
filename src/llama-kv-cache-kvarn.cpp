@@ -160,7 +160,10 @@ constexpr uint32_t KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE = 3;
 
 } // namespace
 
-bool llama_kvarn_split_supported(const llama_model & model, bool offload, bool mapped, uint32_t ubatch) {
+bool llama_kvarn_split_supported(const llama_model & model, bool offload, bool mapped, uint32_t ubatch, ggml_type ring_type) {
+    if (ring_type != GGML_TYPE_F16 && ring_type != GGML_TYPE_BF16) {
+        return false;
+    }
     const auto & hp = model.hparams;
     if (hp.f_max_alibi_bias != 0 || ubatch > 65535 ||
             (hp.n_layer_kv_from_start >= 0 && uint32_t(hp.n_layer_kv_from_start) < hp.n_layer_all)) {
@@ -175,6 +178,9 @@ bool llama_kvarn_split_supported(const llama_model & model, bool offload, bool m
         }
         const auto dev = offload ? model.dev_layer(il) : nullptr;
         if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            if (ring_type == GGML_TYPE_BF16) {
+                return false;
+            }
             continue;
         }
         const bool meta = ggml_backend_dev_is_meta(dev);
@@ -186,6 +192,9 @@ bool llama_kvarn_split_supported(const llama_model & model, bool offload, bool m
             const auto rank = meta ? ggml_backend_meta_device_get(dev, i) : dev;
             const auto reg = ggml_backend_dev_backend_reg(rank);
             const std::string name = reg ? ggml_backend_reg_name(reg) : "";
+            if (ring_type == GGML_TYPE_BF16 && name != "CUDA") {
+                return false;
+            }
             if (name == "Vulkan" && !mapped && hp.n_embd_head_k(il) >= 128 && ubatch <= 65408 &&
                     llama_kvarn_backend_supports_native_ops(rank)) {
                 continue;
@@ -1602,8 +1611,9 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         const uint32_t n_head_v_sliced = n_head_kv * (uint32_t) v_slices;
         auto * k_records = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, k_record_size, n_head_k_sliced, n_record_groups);
         auto * v_records = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, v_record_size, n_head_v_sliced, n_record_groups);
-        auto * k_stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k_record_dim, n_head_k_sliced, n_stage_tokens);
-        auto * v_stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, v_record_dim, n_head_v_sliced, n_stage_tokens);
+        const ggml_type stage_type = split_store ? exact_tail_type : GGML_TYPE_F16;
+        auto * k_stage = ggml_new_tensor_3d(ctx, stage_type, k_record_dim, n_head_k_sliced, n_stage_tokens);
+        auto * v_stage = ggml_new_tensor_3d(ctx, stage_type, v_record_dim, n_head_v_sliced, n_stage_tokens);
         ggml_tensor * k_tail = nullptr;
         ggml_tensor * v_tail = nullptr;
 
