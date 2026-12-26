@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "perplexity-full.h"
 #include "common.h"
 #include "fit.h"
 #include "log.h"
@@ -2188,10 +2189,39 @@ bool perplexity_full_same_file(const std::string & a, const std::string & b) {
         (std::filesystem::exists(a) && std::filesystem::exists(b) && std::filesystem::equivalent(a, b));
 }
 
-// Shared with the optional offline persistent SINQ evaluator. Same token reset,
-// reference reader, full-vocabulary math and per-token output as the CLI oracle.
-bool perplexity_full(llama_context * ctx, const common_params & params);
-bool perplexity_full(llama_context * ctx, const common_params & params) {
+bool perplexity_full_valid_params(const common_params & params) {
+    const int32_t limit = params.ppl_full_ctx_limit;
+    if (limit < 0 || limit == 1 || (limit > 0 && (!params.ppl_full || !params.kl_divergence || params.logits_file.empty()))) {
+        LOG_ERR("--ppl-full-ctx-limit must be 0 or >= 2 and requires --ppl-full --kl-divergence with a reference when positive\n");
+        return false;
+    }
+    if ((!params.kld_token_output.empty() && !params.ppl_full) ||
+        (params.ppl_full && (params.n_ctx <= 0 || params.ppl_subset_option || params.n_chunks != -1 || params.ppl_stride != 0 ||
+            params.logits_file.empty() || params.prompt_file.empty() || params.hellaswag ||
+            params.winogrande || params.multiple_choice))) {
+        LOG_ERR("--ppl-full requires positive context, -f and --save-all-logits/--kl-divergence-base; "
+            "--chunks, --ppl-stride and task scoring are incompatible; --kld-token-output requires --ppl-full\n");
+        return false;
+    }
+    return true;
+}
+
+bool perplexity_full_valid_size(std::istream & reference, const perplexity_full_layout & layout) {
+    reference.seekg(0, std::ios::end);
+    if (!reference || reference.tellg() != layout.offset(layout.predictions)) { return false; }
+    reference.seekg(24, std::ios::beg);
+    return reference && reference.tellg() == std::streamoff(24);
+}
+
+bool perplexity_full_valid_metadata(const uint16_t * row) {
+    float metadata[2];
+    std::memcpy(metadata, row, sizeof(metadata));
+    return std::isfinite(metadata[0]) && std::isfinite(metadata[1]) && metadata[0] >= 0;
+}
+
+// Shared with the optional offline persistent SINQ evaluator.
+bool perplexity_full(llama_context * ctx, const common_params & params, uint64_t * scored_predictions) {
+    if (!perplexity_full_valid_params(params) || !params.ppl_full) { return false; }
     auto fail = [](const char * message) {
         LOG_ERR("ppl-full: %s\n", message);
         return false;
@@ -2221,13 +2251,15 @@ bool perplexity_full(llama_context * ctx, const common_params & params) {
         LOG_ERR("ppl-full: cannot validate output paths: %s\n", error.what());
         return false;
     }
-    const size_t row_words = 2 * ((size_t(n_vocab) + 1) / 2) + 4;
-    const uint64_t row_bytes = row_words * sizeof(uint16_t);
-    const uint64_t max_file = uint64_t(std::numeric_limits<std::streamoff>::max());
-    if (token_count > (max_file - 24 + row_bytes) / (sizeof(llama_token) + row_bytes)) {
+    perplexity_full_layout layout;
+    if (!layout.init(token_count, n_vocab)) {
         return fail("reference size exceeds stream limits");
     }
-    const uint64_t expected_size = 24 + token_count * sizeof(llama_token) + (token_count - 1) * row_bytes;
+    const uint64_t row_bytes = layout.row_bytes;
+    const size_t row_words = size_t(row_bytes / sizeof(uint16_t));
+    const uint32_t prefix = layout.prefix_length(n_ctx, params.ppl_full_ctx_limit);
+    const uint64_t predictions = layout.scored(n_ctx, prefix);
+    const bool screened = prefix < n_ctx;
     std::ifstream reference;
     std::ofstream baseline;
     if (params.kl_divergence) {
@@ -2243,12 +2275,9 @@ bool perplexity_full(llama_context * ctx, const common_params & params) {
                 stored_vocab != n_vocab || stored_count != token_count) {
             return fail("invalid reference header or mismatched context, vocabulary or token count");
         }
-        const auto tokens_begin = reference.tellg();
-        reference.seekg(0, std::ios::end);
-        if (!reference || reference.tellg() != std::streamoff(expected_size)) {
-            return fail("truncated reference or trailing reference data");
+        if (!perplexity_full_valid_size(reference, layout)) {
+            return fail("truncated reference, trailing reference data or seek failure");
         }
-        reference.seekg(tokens_begin);
         for (uint64_t i = 0; i < token_count; ++i) {
             llama_token stored_token = LLAMA_TOKEN_NULL;
             reference.read(reinterpret_cast<char *>(&stored_token), sizeof(stored_token));
@@ -2295,11 +2324,11 @@ bool perplexity_full(llama_context * ctx, const common_params & params) {
     std::vector<std::array<double, 4>> batch_metrics(n_batch);
     std::vector<double> kld_values;
     if (params.kl_divergence) {
-        kld_values.reserve(size_t(token_count - 1));
+        kld_values.reserve(size_t(predictions));
     }
     // The parsed CPU parameters already resolve -t/defaults. Scoring is row-parallel,
     // so do not launch more threads than the largest batch can actually use.
-    const int scoring_rows = int(std::min<uint64_t>(n_batch, token_count - 1));
+    const int scoring_rows = int(std::min<uint64_t>(n_batch, predictions));
     const int scoring_threads = std::max(1, std::min(params.cpuparams.n_threads, scoring_rows));
     std::vector<std::thread> workers(scoring_threads - 1);
     common_batch batch(ctx);
@@ -2357,16 +2386,15 @@ bool perplexity_full(llama_context * ctx, const common_params & params) {
         output_us += ggml_time_us()-output_start;
         return true;
     };
-    LOG_INF("ppl-full: %llu tokens, %llu predictions, context=%u batch=%d microbatch=%u; "
+    LOG_INF("ppl-full%s: %llu tokens, %llu predictions, context=%u batch=%d microbatch=%u; "
         "state resets every context, no overlap or BOS replacement\n",
-        (unsigned long long) token_count, (unsigned long long) (token_count - 1),
+        screened ? " screened" : "", (unsigned long long) token_count, (unsigned long long) predictions,
         n_ctx, n_batch, llama_n_ubatch(ctx));
     for (size_t first = 0; first < tokens.size() - 1; ) {
-        const int position = int(first % n_ctx);
+        const auto [position, count, next] = layout.next_batch(first, n_ctx, prefix, n_batch);
         if (position == 0) {
             llama_memory_clear(llama_get_memory(ctx), true);
         }
-        const int count = int(std::min({size_t(n_batch), size_t(n_ctx - position), tokens.size() - 1 - first}));
         batch.clear();
         for (int i = 0; i < count; ++i) {
             batch.add(tokens[first + i], position + i, 0, true);
@@ -2403,9 +2431,7 @@ bool perplexity_full(llama_context * ctx, const common_params & params) {
             reference_us += read_result.second;
             if (!read_result.first) { return fail("reference row read failed"); }
             for (int i = 0; i < count; ++i) {
-                float metadata[2];
-                std::memcpy(metadata, encoded.data() + size_t(i) * row_words, sizeof(metadata));
-                if (!std::isfinite(metadata[0]) || !std::isfinite(metadata[1]) || metadata[0] < 0) {
+                if (!perplexity_full_valid_metadata(encoded.data() + size_t(i) * row_words)) {
                     return fail("invalid reference row metadata");
                 }
             }
@@ -2424,7 +2450,11 @@ bool perplexity_full(llama_context * ctx, const common_params & params) {
             scoring_us += ggml_time_us()-stage_start;
             if (!finish_batch(first,position,count)) { return false; }
         }
-        first += count;
+        // The reference read is complete. Only the scoring job owns the previous rows.
+        if (next > first + count && !layout.seek(reference, next)) {
+            return fail("cannot seek past omitted reference rows");
+        }
+        first = size_t(next);
     }
     if (scoring_job.valid() && !scoring_job.get()) { return false; }
     LOG_INF("ppl-full timing: decode_and_logits_ms=%.3f validation_ms=%.3f reference_read_ms=%.3f "
@@ -2449,9 +2479,13 @@ bool perplexity_full(llama_context * ctx, const common_params & params) {
     if (params.kl_divergence && (reference.peek() != std::char_traits<char>::eof() || reference.bad())) {
         return fail("trailing reference data or read failure");
     }
-    const double count = double(token_count - 1);
-    LOG("Full-corpus %s PPL: %.9g (%llu predictions)\n", params.kl_divergence ? "candidate" : "base",
-        std::exp(candidate_nll / count), (unsigned long long) (token_count - 1));
+    const uint64_t actual = params.kl_divergence ? kld_values.size() : layout.predictions;
+    if (actual != predictions) { return fail("unexpected prediction count"); }
+    if (scored_predictions) { *scored_predictions = actual; }
+    const char * scope = screened ? "Screened" : "Full-corpus";
+    const double count = double(predictions);
+    LOG("%s %s PPL: %.9g (%llu predictions)\n", scope, params.kl_divergence ? "candidate" : "base",
+        std::exp(candidate_nll / count), (unsigned long long) predictions);
     if (params.kl_divergence) {
         // Sorting a copy leaves all position-aligned observations in corpus order.
         auto sorted = kld_values;
@@ -2461,9 +2495,9 @@ bool perplexity_full(llama_context * ctx, const common_params & params) {
             const size_t low = size_t(index);
             return sorted[low] + (index - low) * (sorted[std::min(low + 1, sorted.size() - 1)] - sorted[low]);
         };
-        LOG("Full-corpus base PPL: %.9g; top1 agreement: %.9g\n", std::exp(base_nll / count), same_top / count);
-        LOG("Full-vocabulary KL(ref||candidate): mean=%.12g median=%.12g P95=%.12g P99=%.12g P99.9=%.12g max=%.12g\n",
-            sum_kld / count, percentile(0.5), percentile(0.95), percentile(0.99), percentile(0.999), sorted.back());
+        LOG("%s base PPL: %.9g; top1 agreement: %.9g\n", scope, std::exp(base_nll / count), same_top / count);
+        LOG("%sFull-vocabulary KL(ref||candidate): mean=%.12g median=%.12g P95=%.12g P99=%.12g P99.9=%.12g max=%.12g\n",
+            screened ? "Screened " : "", sum_kld / count, percentile(0.5), percentile(0.95), percentile(0.99), percentile(0.999), sorted.back());
     }
     return true;
 }
@@ -2491,14 +2525,7 @@ int llama_perplexity(int argc, char ** argv) {
         return 1;
     }
 
-    if ((!params.kld_token_output.empty() && !params.ppl_full) ||
-        (params.ppl_full && (params.ppl_subset_option || params.n_chunks != -1 || params.ppl_stride != 0 ||
-            params.logits_file.empty() || params.prompt_file.empty() || params.hellaswag ||
-            params.winogrande || params.multiple_choice))) {
-        LOG_ERR("--ppl-full requires -f and --save-all-logits/--kl-divergence-base; "
-            "--chunks, --ppl-stride and task scoring are incompatible; --kld-token-output requires --ppl-full\n");
-        return 1;
-    }
+    if (!perplexity_full_valid_params(params)) { return 1; }
 
     if (params.ppl_full) {
         params.n_parallel = 1;

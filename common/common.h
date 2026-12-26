@@ -644,6 +644,7 @@ struct common_params {
     bool    offline                    = false;
 
     bool    ppl_full        = false; // score every next-token prediction, with non-overlapping contexts
+    int32_t ppl_full_ctx_limit = 0; // comparison predictions per context (0 = all)
     bool    ppl_subset_option = false; // --chunks or --ppl-stride was explicitly supplied
     std::string kld_token_output; // optional full-corpus per-token TSV
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.

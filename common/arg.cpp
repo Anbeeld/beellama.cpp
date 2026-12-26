@@ -14,6 +14,7 @@
 #include "preset.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -2948,6 +2949,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "score all next-token predictions, resetting state every context (requires a logits file; no chunks or stride)",
         [](common_params & params) {
             params.ppl_full = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--ppl-full-ctx-limit"}, "N",
+        "compare the first N predictions per context with --ppl-full --kl-divergence (0 = all, otherwise >= 2)",
+        [](common_params & params, const std::string & value) {
+            int32_t limit = 0;
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, limit);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || value.front() == '-' || limit == 1) {
+                throw std::invalid_argument("expected 0 or an integer from 2 to 2147483647");
+            }
+            params.ppl_full_ctx_limit = limit;
         }
     ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(

@@ -1,4 +1,8 @@
 // Link with llama-perplexity-impl. No model or backend initialization is needed.
+#include "arg.h"
+#include "perplexity-full.h"
+#include <cstring>
+#include <sstream>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -25,7 +29,118 @@ static void require(bool condition, const char * message) {
     }
 }
 
+static void test_options() {
+    auto parse = [](common_params & params, std::vector<std::string> args) {
+        args.insert(args.begin() + 1, {"-m", "fixture.gguf"});
+        std::vector<char *> argv;
+        for (auto & arg : args) { argv.push_back(arg.data()); }
+        return common_params_parse(int(argv.size()), argv.data(), params, LLAMA_EXAMPLE_PERPLEXITY);
+    };
+    for (const char * value : {"-1", "1", "2147483648", "18446744073709551616", "2x", "2.0", " 2", ""}) {
+        common_params params;
+        require(!parse(params, {"ppl", "--ppl-full-ctx-limit", value}), "invalid limit parsed");
+    }
+    for (const char * alias : {"--save-all-logits", "--kl-divergence-base"}) {
+        common_params params;
+        require(parse(params, {"ppl", "--ppl-full", alias, "ref", "--ppl-full-ctx-limit", "2", "--kl-divergence"}),
+                "valid comparison failed to parse");
+        params.prompt_file = "corpus";
+        params.n_ctx = 5;
+        require(params.ppl_full_ctx_limit == 2 && params.logits_file == "ref" && perplexity_full_valid_params(params),
+                "comparison alias failed");
+        params.ppl_full = false;
+        require(!perplexity_full(nullptr, params), "limit without full mode");
+        params.ppl_full = true;
+        params.logits_file.clear();
+        require(!perplexity_full(nullptr, params), "missing reference");
+        params.logits_file = "ref";
+        params.kl_divergence = false;
+        require(!perplexity_full(nullptr, params), "partial reference generation");
+        params.ppl_full_ctx_limit = 0;
+        require(perplexity_full_valid_params(params), "zero limit must allow generation");
+        params.kl_divergence = true;
+        for (int limit : {-1, 1}) {
+            params.ppl_full_ctx_limit = limit;
+            require(!perplexity_full(nullptr, params), "invalid resident limit");
+        }
+    }
+}
+
+static void test_windows() {
+    perplexity_full_layout layout;
+    require(layout.init(100000, 65536) && layout.offset(99999) == 400024LL + 99999LL * 131080,
+            "large reference offset truncated");
+    const uint64_t max_file = std::numeric_limits<std::streamoff>::max();
+    const uint64_t largest = (max_file - 24 + 16) / 20;
+    require(layout.init(largest, 3) && !layout.init(largest + 1, 3) && !layout.init(UINT64_MAX, 3),
+            "stream size overflow");
+
+    for (uint32_t vocab : {15, 16}) {
+        for (int tokens : {2, 6, 7, 11, 14}) {
+            require(layout.init(tokens, vocab) && layout.row_bytes == 40, "odd/even row padding");
+            // Index-coded rows make every skipped or repeated row observable.
+            std::string data(24, 0);
+            for (int32_t i = 0; i < tokens; ++i) { data.append(reinterpret_cast<const char *>(&i), 4); }
+            for (int i = 0; i < tokens - 1; ++i) {
+                const float metadata[] = {float(i), -1.0f};
+                data.append(reinterpret_cast<const char *>(metadata), sizeof(metadata));
+                data.append(32, 0);
+            }
+            for (const auto & bad : {data.substr(1), data + "x"}) {
+                std::istringstream input(bad);
+                require(!perplexity_full_valid_size(input, layout), "wrong reference length accepted");
+            }
+            std::istringstream short_stream(data.substr(0, 24));
+            require(!layout.seek(short_stream, 1), "failed seek accepted");
+            for (uint32_t limit : {0, 2, 4, 5, 6}) {
+                for (int capacity : {1, 2, 8}) {
+                    std::istringstream input(data);
+                    require(perplexity_full_valid_size(input, layout), "valid reference rejected");
+                    std::vector<int32_t> ids(tokens);
+                    input.read(reinterpret_cast<char *>(ids.data()), 4 * tokens);
+                    const auto prefix = layout.prefix_length(5, limit);
+                    std::vector<int> indices, targets;
+                    for (uint64_t first = 0; first < layout.predictions; ) {
+                        const auto [position, count, next] = layout.next_batch(first, 5, prefix, capacity);
+                        require(count > 0 && count <= capacity && position == int(first % 5) &&
+                                position + count <= 5 && next >= first + count, "bad batch boundary");
+                        for (int i = 0; i < count; ++i) {
+                            uint16_t row[20];
+                            input.read(reinterpret_cast<char *>(row), sizeof(row));
+                            float scale;
+                            std::memcpy(&scale, row, sizeof(scale));
+                            require(input && perplexity_full_valid_metadata(row) && scale == float(first + i),
+                                    "misaligned reference row");
+                            indices.push_back(int(first + i));
+                            targets.push_back(ids[first + i + 1]);
+                        }
+                        if (next > first + count) { require(layout.seek(input, next), "skip failed"); }
+                        first = next;
+                    }
+                    require(input.tellg() == std::streamoff(data.size()), "final suffix not skipped");
+                    std::vector<int> expected;
+                    for (int i = 0; i < tokens - 1; ++i) {
+                        if (!limit || uint32_t(i % 5) < limit) { expected.push_back(i); }
+                    }
+                    require(indices == expected && indices.size() == layout.scored(5, prefix), "prediction population");
+                    if (tokens == 14 && limit == 2) {
+                        require(indices == std::vector<int>({0,1,5,6,10,11}) &&
+                                targets == std::vector<int>({1,2,6,7,11,12}), "screened indices and targets");
+                    }
+                }
+            }
+        }
+    }
+    for (float invalid : {-1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        uint16_t row[4] = {};
+        std::memcpy(row, &invalid, sizeof(invalid));
+        require(!perplexity_full_valid_metadata(row), "invalid scale accepted");
+    }
+}
+
 int main() {
+    test_options();
+    test_windows();
     require(!perplexity_full_same_file("", ""), "empty output paths must not alias");
     require(perplexity_full_same_file("ppl-path-test.txt", "./ppl-path-test.txt"), "lexical file alias missed");
     require(!perplexity_full_same_file("ppl-path-test.txt", "ppl-other-path.txt"), "distinct paths alias");

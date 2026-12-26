@@ -1,6 +1,8 @@
 // Offline, run-owned CUDA model. No public inference API or quantization math.
 #include "arg.h"
 #include "common.h"
+#include "log.h"
+#include "perplexity-full.h"
 #include "llama.h"
 #include "llama-model.h"
 #include "ggml-backend.h"
@@ -8,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -16,8 +19,13 @@
 #include <string>
 #include <vector>
 
-bool perplexity_full(llama_context *, const common_params &);
 using json = nlohmann::ordered_json;
+
+static void respond(const json & response) {
+    // The asynchronous scorer log also writes summaries to stdout.
+    common_log_flush(common_log_main());
+    std::cout << "SINQ_RESPONSE " << response.dump() << std::endl;
+}
 
 static std::vector<char> read_exact(const std::string & path, size_t bytes) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -34,7 +42,7 @@ int main(int argc, char ** argv) try {
     common_params params;
     params.escape = false;
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_PERPLEXITY)) { return 1; }
-    if (!params.ppl_full || !params.kl_divergence || params.n_ctx <= 0 || params.n_gpu_layers < 999 ||
+    if (!perplexity_full_valid_params(params) || !params.ppl_full || !params.kl_divergence || params.n_ctx <= 0 || params.n_gpu_layers < 999 ||
             params.n_parallel != 1 || params.split_mode != LLAMA_SPLIT_MODE_NONE ||
             params.cache_type_k != GGML_TYPE_BF16 || params.cache_type_v != GGML_TYPE_BF16 ||
             params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED || params.warmup || params.fit_params) {
@@ -92,11 +100,34 @@ int main(int argc, char ** argv) try {
         }
         private_scales.emplace(name, scale);
     }
-    std::cout << "SINQ_RESPONSE " << json({{"status","READY"},{"mutable_tensors",names.size()},{"topology","private-f32-diagonals-canonical-identity-elision-context-rebuilt-per-score"}}).dump() << std::endl;
+    respond({{"status","READY"},{"protocol_version",2},{"mutable_tensors",names.size()},
+        {"topology","private-f32-diagonals-canonical-identity-elision-context-rebuilt-per-score"}});
+    std::set<std::string> request_ids;
+    std::set<std::filesystem::path> outputs;
     while (std::getline(std::cin, line)) {
         if (line.size() > (1u << 20)) { throw std::runtime_error("request budget exceeded"); }
         const auto request = json::parse(line);
         if (request.value("operation", "") == "close") { break; }
+        if (request.at("operation") != "score") { throw std::runtime_error("expected score operation"); }
+        const auto & id = request.at("request_id");
+        if ((!id.is_string() && !id.is_number_integer()) || id == "" || !request_ids.insert(id.dump()).second) {
+            throw std::runtime_error("invalid or duplicate request_id");
+        }
+        auto scoring = params;
+        scoring.ppl_full_ctx_limit = 0;
+        if (request.contains("ctx_limit")) {
+            const auto & limit = request.at("ctx_limit");
+            if (!limit.is_number_integer() || limit < 0 || limit == 1 || limit > INT32_MAX) {
+                throw std::runtime_error("invalid ctx_limit");
+            }
+            scoring.ppl_full_ctx_limit = limit.get<int32_t>();
+        }
+        scoring.kld_token_output = request.at("token_output").get<std::string>();
+        const std::filesystem::path output(scoring.kld_token_output);
+        if (!output.is_absolute() || scoring.kld_token_output.find('\0') != std::string::npos ||
+                std::filesystem::exists(output) || !outputs.insert(std::filesystem::weakly_canonical(output)).second) {
+            throw std::runtime_error("expected a new absolute token_output path");
+        }
         const auto & updates = request.at("updates");
         if (!updates.is_array() || updates.size() > names.size()) { throw std::runtime_error("invalid update count"); }
         std::set<std::string> changed;
@@ -126,14 +157,14 @@ int main(int argc, char ** argv) try {
         }
         // Rebuilding the CONTEXT, not the model, invalidates all graphs, KV,
         // recurrent/SSM state and logits without reloading unchanged GPU weights.
-        auto cp = common_context_params_to_llama(params);
+        auto cp = common_context_params_to_llama(scoring);
         std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model, cp), llama_free);
         if (!ctx) { throw std::runtime_error("fresh candidate context failed"); }
-        auto scoring = params;
-        scoring.kld_token_output = request.at("token_output").get<std::string>();
-        if (scoring.kld_token_output.empty() || !perplexity_full(ctx.get(), scoring)) { throw std::runtime_error("candidate scoring failed"); }
+        uint64_t scored_predictions = 0;
+        if (!perplexity_full(ctx.get(), scoring, &scored_predictions)) { throw std::runtime_error("candidate scoring failed"); }
         llama_synchronize(ctx.get());
-        std::cout << "SINQ_RESPONSE " << json({{"status","PASS"},{"request_id",request.at("request_id")},{"updates",updates.size()}}).dump() << std::endl;
+        respond({{"status","PASS"},{"request_id",id},{"updates",updates.size()},
+            {"ctx_limit",scoring.ppl_full_ctx_limit},{"scored_predictions",scored_predictions}});
     }
     // Contexts are already destroyed. Drop map pointers before releasing buffers.
     model->sinq_scales.clear();
