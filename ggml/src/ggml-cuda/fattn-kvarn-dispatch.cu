@@ -1029,12 +1029,18 @@ bool ggml_cuda_kvarn_packed_mma(ggml_backend_cuda_context & ctx, ggml_tensor * d
         return false;
     }
     // Reuse the rotated window loader once per KV row across query tiles.
-    // Bound transient storage and use direct descriptor MMA beyond the cap.
-    const size_t rows = size_t(plan.n_kv)*plan.n_kv_heads;
-    // Two F16 operands at 64K with four D256 KV heads require 256 MiB.
+    // Keep both F16 operands within 256 MiB, including multi-window prefill.
     constexpr size_t window_bytes = 256u << 20;
-    if (rows*plan.head_dim*2*sizeof(half) <= window_bytes &&
-            plan.n_kv % FATTN_KQ_STRIDE == 0 && dst->src[0]->ne[1] >= 128) {
+    const size_t token_bytes = size_t(plan.n_kv_heads)*plan.head_dim*2*sizeof(half);
+    const int limit = window_bytes/token_bytes/FATTN_KQ_STRIDE*FATTN_KQ_STRIDE;
+    const bool windowed = plan.n_kv % FATTN_KQ_STRIDE == 0 && dst->src[0]->ne[1] >= 128 && limit > 0;
+    int32_t & chunk = dst->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_WINDOW_CHUNK];
+    if (windowed) {
+        // dst is the local rotated body. Larger spans use the windowed MMA merge.
+        chunk = chunk > 0 ? std::min(chunk, limit) : limit;
+    }
+    if (windowed && plan.n_kv <= chunk) {
+        const size_t rows = size_t(plan.n_kv)*plan.n_kv_heads;
         switch (plan.head_dim) {
             case 128: kvarn_packed_window<128>(ctx, dst, plan, rows); break;
             case 256: kvarn_packed_window<256>(ctx, dst, plan, rows); break;

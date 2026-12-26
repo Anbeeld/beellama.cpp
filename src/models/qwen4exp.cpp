@@ -962,8 +962,8 @@ public:
         }
         if (cparams.kvarn.type != LLAMA_KVARN_TYPE_DISABLED) {
             const auto * cache = dynamic_cast<const llama_kv_cache_kvarn_context *>(mctx->get_attn());
-            // Split attention runs one query per workgroup. Avoid padding the current K/V batch.
-            return cache && cache->uses_split_store() && !cache->uses_compact_read_indices() ? 1 : 0;
+            // Gather sparse rows for decode and verification. Keep prefill queries together for packed MMA.
+            return ubatch.n_tokens <= 16 && cache && cache->uses_split_store() && !cache->uses_compact_read_indices() ? 1 : 0;
         }
         // A separate exact K tail occupies the row-list input.
         if (cparams.kv_tail_tokens > 0) {

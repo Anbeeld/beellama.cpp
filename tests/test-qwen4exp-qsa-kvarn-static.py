@@ -59,7 +59,7 @@ def main() -> None:
     ), "QSA sparse selection must stay gated on the index cache; without it the graph uses dense attention"
 
     group = function_body(qwen4exp, "static uint32_t sel_group(")
-    assert "cache->uses_split_store() && !cache->uses_compact_read_indices()" in group
+    assert "ubatch.n_tokens <= 16 && cache && cache->uses_split_store() && !cache->uses_compact_read_indices()" in group
     assert "mctx->get_n_stream() != 1" in group
     assert group.index("cache->uses_split_store()") < group.index("cparams.kv_tail_tokens > 0"), (
         "only separate exact tails must block the I32 row-list slot"

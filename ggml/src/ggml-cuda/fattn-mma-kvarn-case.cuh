@@ -564,9 +564,14 @@ static bool ggml_cuda_flash_attn_ext_mma_kvarn_windowed_case_impl(
         return false;
     }
 #else
+    // Split-store prefill supplies a rotated body and a bounded K/V chunk.
+    const int chunk = ggml_get_op_params_i32(dst, GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_WINDOW_CHUNK);
+    const bool packed_window = domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED &&
+        dst->src[10] && Q->ne[1] >= 128 && plan.n_kv % FATTN_KQ_STRIDE == 0 &&
+        chunk > 0 && chunk < plan.n_kv && chunk % FATTN_KQ_STRIDE == 0;
     if (!ggml_cuda_fattn_kvarn_window_enabled() ||
             Q->ne[1] <= 1 || sinks != nullptr ||
-            domain != GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED_K_ORIGINAL_V) {
+            (domain != GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED_K_ORIGINAL_V && !packed_window)) {
         return false;
     }
 #endif

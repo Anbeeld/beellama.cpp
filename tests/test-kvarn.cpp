@@ -3768,7 +3768,7 @@ static void test_kvarn_split_store_d256() {
 
 template<int D = 128, int gqa = 16>
 static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool bf16 = false, bool crossing = false,
-        bool wrap = false) {
+        bool wrap = false, int window_chunk = 0) {
     auto * backend = init_test_backend(GGML_BACKEND_DEVICE_TYPE_GPU, std::getenv("GGML_KVARN_TEST_SHARED_SPLIT_ONLY") != nullptr);
     if (!backend) {
         return;
@@ -3811,6 +3811,7 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
         views[v] = ggml_permute(ctx, view, 0, 2, 1, 3);
     }
     auto * out = ggml_flash_attn_ext(ctx, q, views[0], views[1], mask, scale, 0, cap);
+    out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_WINDOW_CHUNK] = window_chunk;
     out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_DOMAIN] = GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL;
     out->src[10] = current[0];
     out->src[11] = current[1];
@@ -6948,6 +6949,9 @@ static void test_headwide_multistream_store() {
 }
 
 static void test_kvarn_packed_prefill() {
+    // Force two full windows and a short remainder across a moving exact-tail cutoff.
+    test_kvarn_shared_split<128, 16>(true, 128, 128, 2, false, true, false, 768);
+    test_kvarn_shared_split<512, 1>(true, 128, 128, 2, false, true, false, 768);
     test_kvarn_shared_split<128, 16>(true, 1024, 128, 2, false, true);
     test_kvarn_shared_split<128, 16>(true, 2048, 128, 2);
     test_kvarn_shared_split<256, 6>(false, 1024, 129, 0, false, true);
