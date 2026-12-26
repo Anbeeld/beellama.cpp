@@ -1559,7 +1559,8 @@ struct llm_graph_context {
             ggml_tensor * top_k = nullptr,
                   int64_t   n_kv_max = 0,
             ggml_tensor * kq_mask_tail_override = nullptr,
-                     bool   kq_mask_override_has_body_mask = false) const;
+                     bool   kq_mask_override_has_body_mask = false,
+            ggml_tensor * kv_rows_override = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

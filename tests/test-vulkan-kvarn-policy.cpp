@@ -8,6 +8,14 @@ static int failures = 0;
 } } while (0)
 
 int main() {
+    CHECK(ggml_vk_kvarn_groups_supported(1, 1));
+    CHECK(ggml_vk_kvarn_groups_supported(255, 255));
+    CHECK(!ggml_vk_kvarn_groups_supported(0, 1));
+    CHECK(!ggml_vk_kvarn_groups_supported(255, 0));
+    CHECK(!ggml_vk_kvarn_groups_supported(254, 255));
+    CHECK(!ggml_vk_kvarn_groups_supported(255, 256));
+    CHECK(!ggml_vk_kvarn_groups_supported(64*4, 1)); // unified slots
+
     CHECK(ggml_vk_kvarn_shader_core_count(24, true, false) == 48);
     CHECK(ggml_vk_kvarn_shader_core_count(24, true, true) == 24);
     CHECK(ggml_vk_kvarn_shader_core_count(24, false, false) == 24);

@@ -823,6 +823,15 @@ public:
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
 
+        // The indexer emits the incomplete pool newest first. Match the physical
+        // mask's accumulation order on contiguous caches, including short prompts.
+        if (n_group && dynamic_cast<const llama_kv_cache_kvarn_context *>(mctx->get_attn())) {
+            auto * tail = (int32_t *) tail_idxs->data;
+            for (uint32_t i = 0; i < ubatch->n_tokens; ++i, tail += kpool - 1) {
+                std::sort(tail, tail + kpool - 1);
+            }
+        }
+
         if (all_pool_mask == nullptr) {
             return;
         }
@@ -930,7 +939,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == sel_group(params.cparams, params.ubatch, mctx);
 
         return res;
     }
@@ -946,10 +955,18 @@ public:
     // sequences of a unified cache cost nothing
     // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
     // the query tile of the flash attention kernels
-    // KVarN records and exact tails need the physical selection mask for the generic attention path.
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
-        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask ||
-                cparams.kvarn.type != LLAMA_KVARN_TYPE_DISABLED || cparams.kv_tail_tokens > 0) {
+    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch,
+            const llama_memory_hybrid_idx_context * mctx) {
+        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask || mctx->get_n_stream() != 1) {
+            return 0;
+        }
+        if (cparams.kvarn.type != LLAMA_KVARN_TYPE_DISABLED) {
+            const auto * cache = dynamic_cast<const llama_kv_cache_kvarn_context *>(mctx->get_attn());
+            // Split attention runs one query per workgroup. Avoid padding the current K/V batch.
+            return cache && cache->uses_split_store() && !cache->uses_compact_read_indices() ? 1 : 0;
+        }
+        // A separate exact K tail occupies the row-list input.
+        if (cparams.kv_tail_tokens > 0) {
             return 0;
         }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
@@ -1003,7 +1020,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, mctx_hyb);
 
     // Bound the host mask even for a fragmented cache. Keep ranked selection during
     // the fused-mask probe and on the tensor-split graph.
@@ -1402,6 +1419,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         int                       il,
         ggml_tensor *             kq_mask_tail_override,
         bool                      kq_mask_override_has_body_mask) {
+    if (sel_rows && cparams.kvarn.type != LLAMA_KVARN_TYPE_DISABLED) {
+        GGML_ASSERT(sel_rows->ne[1] == q_cur->ne[2]);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], 1, 1, sel_rows->ne[1]);
+        cb(sel, "kq_mask_qsa", il);
+        return build_attn(inp, nullptr, nullptr, q_cur, k_cur, v_cur,
+                nullptr, nullptr, nullptr, kq_scale, il, sel, nullptr, 0, nullptr, false, sel_rows);
+    }
     if (!sel_rows) {
         // QSA selects physical cache cells, independently of ordinary attention's row lists.
         const auto & sinfo = inp->mctx->current_sinfo();

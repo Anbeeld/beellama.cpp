@@ -500,77 +500,14 @@ void ggml_cuda_fattn_kvarn_init_descs(
 
 }
 
-static inline bool ggml_cuda_fattn_kvarn_fast_decode_pair_enabled(int k_bits, int v_bits) {
-#if defined(GGML_CUDA_FA_ALL_QUANTS)
-    return ggml_cuda_fattn_kvarn_valid_bits(k_bits) && ggml_cuda_fattn_kvarn_valid_bits(v_bits);
-#else
-    switch (k_bits) {
-        case 8: return v_bits == 8 || v_bits == 6 || v_bits == 5;
-        case 6: return v_bits == 6 || v_bits == 5 || v_bits == 4;
-        case 5: return v_bits == 5 || v_bits == 4 || v_bits == 3;
-        case 4: return v_bits == 4 || v_bits == 3 || v_bits == 2;
-        case 3: return v_bits == 3 || v_bits == 2;
-        case 2: return v_bits == 2;
-        default: return false;
-    }
-#endif
-}
-
-// Keep template references in sync with the decoder sources selected by CMake.
-#if defined(GGML_CUDA_FA_ALL_QUANTS)
-#define GGML_CUDA_FATTN_KVARN_FAST_DECODE_DISPATCH_K(DISPATCH_PAIR) \
+#define GGML_KVARN_PAIR_CASE(OP, K, V) case 10*(K) + (V): OP(K, V); break;
+#define GGML_CUDA_FATTN_KVARN_FAST_DECODE_DISPATCH_K(OP) \
     do { \
-        switch (plan.k.bits) { \
-            case 8: switch (plan.v.bits) { \
-                case 8: DISPATCH_PAIR(8, 8); break; case 6: DISPATCH_PAIR(8, 6); break; \
-                case 5: DISPATCH_PAIR(8, 5); break; case 4: DISPATCH_PAIR(8, 4); break; \
-                case 3: DISPATCH_PAIR(8, 3); break; case 2: DISPATCH_PAIR(8, 2); break; default: return false; } break; \
-            case 6: switch (plan.v.bits) { \
-                case 8: DISPATCH_PAIR(6, 8); break; case 6: DISPATCH_PAIR(6, 6); break; \
-                case 5: DISPATCH_PAIR(6, 5); break; case 4: DISPATCH_PAIR(6, 4); break; \
-                case 3: DISPATCH_PAIR(6, 3); break; case 2: DISPATCH_PAIR(6, 2); break; default: return false; } break; \
-            case 5: switch (plan.v.bits) { \
-                case 8: DISPATCH_PAIR(5, 8); break; case 6: DISPATCH_PAIR(5, 6); break; \
-                case 5: DISPATCH_PAIR(5, 5); break; case 4: DISPATCH_PAIR(5, 4); break; \
-                case 3: DISPATCH_PAIR(5, 3); break; case 2: DISPATCH_PAIR(5, 2); break; default: return false; } break; \
-            case 4: switch (plan.v.bits) { \
-                case 8: DISPATCH_PAIR(4, 8); break; case 6: DISPATCH_PAIR(4, 6); break; \
-                case 5: DISPATCH_PAIR(4, 5); break; case 4: DISPATCH_PAIR(4, 4); break; \
-                case 3: DISPATCH_PAIR(4, 3); break; case 2: DISPATCH_PAIR(4, 2); break; default: return false; } break; \
-            case 3: switch (plan.v.bits) { \
-                case 8: DISPATCH_PAIR(3, 8); break; case 6: DISPATCH_PAIR(3, 6); break; \
-                case 5: DISPATCH_PAIR(3, 5); break; case 4: DISPATCH_PAIR(3, 4); break; \
-                case 3: DISPATCH_PAIR(3, 3); break; case 2: DISPATCH_PAIR(3, 2); break; default: return false; } break; \
-            case 2: switch (plan.v.bits) { \
-                case 8: DISPATCH_PAIR(2, 8); break; case 6: DISPATCH_PAIR(2, 6); break; \
-                case 5: DISPATCH_PAIR(2, 5); break; case 4: DISPATCH_PAIR(2, 4); break; \
-                case 3: DISPATCH_PAIR(2, 3); break; case 2: DISPATCH_PAIR(2, 2); break; default: return false; } break; \
+        switch (10*plan.k.bits + plan.v.bits) { \
+            GGML_KVARN_COMPILED_PAIRS(GGML_KVARN_PAIR_CASE, OP) \
             default: return false; \
         } \
     } while (0)
-#else
-#define GGML_CUDA_FATTN_KVARN_FAST_DECODE_DISPATCH_K(DISPATCH_PAIR) \
-    do { \
-        switch (plan.k.bits) { \
-            case 8: switch (plan.v.bits) { \
-                case 8: DISPATCH_PAIR(8, 8); break; case 6: DISPATCH_PAIR(8, 6); break; \
-                case 5: DISPATCH_PAIR(8, 5); break; default: return false; } break; \
-            case 6: switch (plan.v.bits) { \
-                case 6: DISPATCH_PAIR(6, 6); break; case 5: DISPATCH_PAIR(6, 5); break; \
-                case 4: DISPATCH_PAIR(6, 4); break; default: return false; } break; \
-            case 5: switch (plan.v.bits) { \
-                case 5: DISPATCH_PAIR(5, 5); break; case 4: DISPATCH_PAIR(5, 4); break; \
-                case 3: DISPATCH_PAIR(5, 3); break; default: return false; } break; \
-            case 4: switch (plan.v.bits) { \
-                case 4: DISPATCH_PAIR(4, 4); break; case 3: DISPATCH_PAIR(4, 3); break; \
-                case 2: DISPATCH_PAIR(4, 2); break; default: return false; } break; \
-            case 3: switch (plan.v.bits) { \
-                case 3: DISPATCH_PAIR(3, 3); break; case 2: DISPATCH_PAIR(3, 2); break; default: return false; } break; \
-            case 2: if (plan.v.bits == 2) { DISPATCH_PAIR(2, 2); } else { return false; } break; \
-            default: return false; \
-        } \
-    } while (0)
-#endif
 
 static bool ggml_cuda_flash_attn_ext_kvarn_vec_supported(
         const ggml_cuda_fattn_kvarn_plan & plan,
@@ -1060,9 +997,16 @@ void ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tenso
 static bool kvarn_split_supported(const ggml_cuda_fattn_kvarn_plan & plan, const ggml_tensor * dst) {
     const auto * q = dst->src[0];
     const auto * mask = dst->src[3];
+    const auto * rows = dst->src[5];
+    if (rows && (rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || !ggml_is_matrix(rows) ||
+            rows->ne[1] != q->ne[3] || !mask || mask->ne[0] != rows->ne[0] ||
+            mask->ne[1] != q->ne[1] || mask->ne[3] != q->ne[3] || !ggml_is_contiguous(mask) ||
+            dst->src[6] || dst->src[7] || dst->src[8] || dst->src[9])) {
+        return false;
+    }
     return plan.k.groups_per_stream == plan.v.groups_per_stream && (!plan.k.read_indirect || plan.k.indices->ne[1] == 4) &&
-            q->ne[3] == plan.n_stream && q->ne[1] <= 65535 && q->nb[0] == sizeof(float) &&
-            mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && !dst->src[4] && !dst->src[5] &&
+            (rows ? 1 : q->ne[3]) == plan.n_stream && q->ne[3] <= 65535 && q->ne[1] <= 65535 && q->nb[0] == sizeof(float) &&
+            mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && !dst->src[4] &&
             !dst->op_params[1] &&
             plan.k.stage->op == GGML_OP_KVARN_STORE && plan.v.stage->op == GGML_OP_KVARN_STORE &&
             plan.k.stage->op_params[11] == 1 && plan.v.stage->op_params[11] == 1 &&
@@ -1236,10 +1180,15 @@ bool ggml_cuda_flash_attn_ext_kvarn(
         }
         ggml_cuda_fattn_kvarn_record_entry(entry_path);
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        if (!dst->op_params[2] && ggml_cuda_kvarn_verify_direct(ctx, dst, plan)) {
+        if (!dst->src[5] && !dst->op_params[2] && ggml_cuda_kvarn_verify_direct(ctx, dst, plan)) {
             return true;
         }
 #endif
+        if (dst->src[5] && ggml_cuda_fattn_kvarn_debug_routes_enabled()) {
+            std::fprintf(stderr, "kvarn-route split-rows device=%d queries=%lld columns=%lld cells=%d tail=%d\n",
+                    ctx.device, (long long) (dst->src[0]->ne[1]*dst->src[0]->ne[3]),
+                    (long long) dst->src[5]->ne[0], plan.n_kv, plan.k.stage->op_params[12]);
+        }
         ggml_cuda_kvarn_split_attention(ctx, dst, plan.k.stage, plan.v.stage, (plan.k.swa || plan.k.read_indirect) ? plan.k.indices : nullptr,
                 plan.k.stream_start, plan.k.groups_per_stream);
         return true;

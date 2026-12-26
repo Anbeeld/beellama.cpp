@@ -265,10 +265,6 @@ static inline bool ggml_cuda_fattn_kvarn_view_supported(
         const ggml_tensor * dst,
         ggml_cuda_fattn_kvarn_plan * out = nullptr) {
     GGML_UNUSED(device);
-    // Row-list indirection is qualified only for ordinary dense K/V.
-    if (dst && dst->src[5] && dst->src[5]->type == GGML_TYPE_I32) {
-        return false;
-    }
     if (dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT || dst->src[0] == nullptr ||
             dst->src[1] == nullptr || dst->src[2] == nullptr) {
         return false;
@@ -295,6 +291,11 @@ static inline bool ggml_cuda_fattn_kvarn_view_supported(
     ggml_cuda_fattn_kvarn_plan plan;
     if (!ggml_cuda_fattn_kvarn_unwrap_view(K, plan.k) ||
         !ggml_cuda_fattn_kvarn_unwrap_view(V, plan.v)) {
+        return false;
+    }
+    // Only split stores can consume selected rows alongside the current K/V.
+    if (dst->src[5] && dst->src[5]->type == GGML_TYPE_I32 &&
+            (plan.k.stage->op != GGML_OP_KVARN_STORE || plan.k.stage->op_params[11] != 1)) {
         return false;
     }
     if (plan.k.value || !plan.v.value) {

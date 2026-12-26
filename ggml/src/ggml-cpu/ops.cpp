@@ -13191,7 +13191,7 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
     }
 
     GGML_ASSERT(has_k && has_v);
-    GGML_ASSERT(dst->src[5] == nullptr || dst->src[5]->type != GGML_TYPE_I32);
+    const auto * rows = dst->src[5] && dst->src[5]->type == GGML_TYPE_I32 ? dst->src[5] : nullptr;
     GGML_ASSERT(!k.value && v.value);
     GGML_ASSERT(k.n_stream == v.n_stream && k.stream_start == v.stream_start);
     GGML_ASSERT(k.swa == v.swa && k.head_slices == v.head_slices && k.record_dim == v.record_dim);
@@ -13201,13 +13201,13 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
     GGML_ASSERT(dst->src[1]->ne[1] == dst->src[2]->ne[1]);
     GGML_ASSERT(dst->src[1]->ne[2] == dst->src[2]->ne[2]);
     GGML_ASSERT(dst->src[1]->ne[3] == dst->src[2]->ne[3]);
-    GGML_ASSERT(dst->src[0]->ne[3] == k.n_stream);
+    GGML_ASSERT((rows ? 1 : dst->src[0]->ne[3]) == k.n_stream);
     GGML_ASSERT(dst->src[0]->ne[2] % dst->src[1]->ne[2] == 0);
 
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
-    const ggml_tensor * k_tail = dst->src[5];
+    const ggml_tensor * k_tail = rows ? nullptr : dst->src[5];
     const ggml_tensor * v_tail = dst->src[6];
     const ggml_tensor * tail_mask = dst->src[7];
     const ggml_tensor * query_order = dst->src[8];
@@ -13215,6 +13215,7 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
     const ggml_tensor * k_tail_current = dst->src[10];
     const ggml_tensor * v_tail_current = dst->src[11];
     const bool split = k.stage->op == GGML_OP_KVARN_STORE && k.stage->op_params[11] == 1;
+    GGML_ASSERT(!rows || (split && mask && rows->ne[1] == q->ne[3] && mask->ne[0] == rows->ne[0]));
     if (split) {
         GGML_ASSERT(!k_tail && k_tail_current && v_tail_current);
         GGML_ASSERT(k_tail_current->type == GGML_TYPE_F32 && v_tail_current->type == GGML_TYPE_F32);
@@ -13294,7 +13295,8 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
 
         const int32_t * desc = nullptr;
         bool body_packed = false;
-        int64_t n_body = n_kv;
+        const auto * selected = rows ? (const int32_t *) rows->data + stream*rows->ne[0] : nullptr;
+        int64_t n_body = rows ? rows->ne[0] : n_kv;
         if (k_tail != nullptr) {
             const int64_t query_id = stream * n_query + query;
             int64_t active = -1;
@@ -13316,11 +13318,11 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
         int64_t cutoff = 0;
         if (split) {
             const auto * writes = (const int64_t *) k.stage->src[1]->data;
-            first = uint32_t(writes[stream*n_query]);
+            first = uint32_t(writes[rows ? 0 : stream*n_query]);
             if (!k.swa) {
                 first %= k.groups_per_stream*KVAR_N_GROUP;
             }
-            const int64_t offset = k.stage->op_params[13] ? 0 : query;
+            const int64_t offset = k.stage->op_params[13] ? 0 : (rows ? stream*n_query + query : query);
             const int64_t anchor = k.read_indirect ?
                     ((const int64_t *) k.indices->data)[3*n_kv + offset] : first + offset;
             cutoff = std::max<int64_t>(0, anchor - k.stage->op_params[12])/KVAR_N_GROUP*KVAR_N_GROUP;
@@ -13380,7 +13382,10 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
         };
 
         for (int64_t packed = 0; packed < n_body; ++packed) {
-            const int64_t flat = body_packed ?
+            if (selected && (selected[packed] < 0 || selected[packed] >= n_kv)) {
+                continue;
+            }
+            const int64_t flat = selected ? selected[packed] : body_packed ?
                 desc[6 + tail_mask->ne[0] + packed] : stream * n_kv + packed;
             GGML_ASSERT(flat >= 0 && flat < n_kv * n_stream);
             const int64_t body_stream = flat / n_kv;
@@ -13389,10 +13394,10 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
                 (const ggml_fp16_t *) ((const char *) mask->data +
                     query * mask->nb[1] +
                     (query_head % mask->ne[2]) * mask->nb[2] +
-                    (body_stream % mask->ne[3]) * mask->nb[3]) : nullptr;
+                    ((rows ? stream : body_stream) % mask->ne[3]) * mask->nb[3]) : nullptr;
             const float mask_value = body_mask_row ?
                 slope * ggml_fp16_to_fp32(*(const ggml_fp16_t *)
-                    ((const char *) body_mask_row + token * mask->nb[0])) : 0.0f;
+                    ((const char *) body_mask_row + (rows ? packed : token) * mask->nb[0])) : 0.0f;
             if (mask_value == -INFINITY) {
                 continue;
             }

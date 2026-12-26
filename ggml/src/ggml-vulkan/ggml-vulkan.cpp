@@ -12096,9 +12096,7 @@ static bool ggml_vk_kvarn_attn_parse_side(
     const int head_slices_param = ggml_get_op_params_i32(view, 5);
     const int head_slices = head_slices_param > 0 ? head_slices_param : 1;
     const int stage_groups = ggml_get_op_params_i32(view, 7);
-    const int tail_groups_param = ggml_get_op_params_i32(view, 8);
-    const int tail_groups = tail_groups_param > 0 ?
-        tail_groups_param : stage_groups;
+    const int tail_groups = ggml_get_op_params_i32(view, 8);
     const bool valid_bits = bits == 2 || bits == 3 || bits == 4 ||
         bits == 5 || bits == 6 || bits == 8;
     const ggml_tensor * records = view->src[0];
@@ -12106,8 +12104,7 @@ static bool ggml_vk_kvarn_attn_parse_side(
     const ggml_tensor * indices = view->src[2];
     if (!valid_bits || stream_start < 0 || n_stream <= 0 ||
             (head_slices != 1 && head_slices != 2 && head_slices != 4) ||
-            stage_groups < 1 || stage_groups > 255 ||
-            tail_groups < 1 || tail_groups > stage_groups || tail_groups > 255 ||
+            !ggml_vk_kvarn_groups_supported(stage_groups, tail_groups) ||
             records->type != GGML_TYPE_I8 || stage->type != GGML_TYPE_F16 ||
             indices->type != GGML_TYPE_I64 ||
             stage->ne[2] % (128 * stage_groups) != 0 ||

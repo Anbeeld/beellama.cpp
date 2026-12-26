@@ -1064,7 +1064,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         GGML_ASSERT(tensor->src[3] == nullptr || src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         // Current K/V are [width, heads * slices, tokens]. The common
         // ratio check below also checks their partition against Q and K/V.
-        if (!tensor->src[5] && (tensor->src[10] || tensor->src[11]) &&
+        if ((!tensor->src[5] || tensor->src[5]->type == GGML_TYPE_I32) &&
+                (tensor->src[10] || tensor->src[11]) &&
                 tensor->src[1]->view_src && tensor->src[1]->view_src->op == GGML_OP_KVARN_VIEW) {
             for (int i = 0; i < 2; ++i) {
                 const auto axis = src_ss[1 + i].axis;

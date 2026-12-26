@@ -538,9 +538,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                             op->src[index] && op->src[index] == seal->src[0] && op->src[index]->type == GGML_TYPE_F32;
                 };
                 const bool split = domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL &&
-                        !op->src[5] && split_side(src1, 10) && split_side(src2, 11);
+                        split_side(src1, 10) && split_side(src2, 11) &&
+                        op->src[10]->ne[2] == src0->ne[1]*src0->ne[3] &&
+                        op->src[11]->ne[2] == src0->ne[1]*src0->ne[3];
+                const auto * rows = op->src[5];
+                const bool selected = split && rows && rows->type == GGML_TYPE_I32 &&
+                        ggml_is_matrix(rows) && ggml_is_contiguous(rows) && rows->ne[1] == src0->ne[3] &&
+                        src1->ne[3] == 1 && src2->ne[3] == 1 && op->src[3] &&
+                        op->src[3]->ne[0] == rows->ne[0] && op->src[3]->ne[1] == src0->ne[1] &&
+                        op->src[3]->ne[3] == src0->ne[3] &&
+                        !op->src[6] && !op->src[7] && !op->src[8] && !op->src[9];
                 return kvarn_k && kvarn_v && (rotated || split) && !ggml_flash_attn_ext_bias_is_indexed(op) &&
-                    tail_ok &&
+                    (split ? (!rows || selected) : tail_ok) &&
                     (src0->ne[0] == 64 || src0->ne[0] == 128 || src0->ne[0] == 256 || src0->ne[0] == 512) &&
                     src0->ne[0] == src1->ne[0] && src0->ne[0] == src2->ne[0] &&
                     src0->type == GGML_TYPE_F32 &&

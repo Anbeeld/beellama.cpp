@@ -115,6 +115,7 @@ struct llama_kvarn_context_traits {
     bool has_ctx_other;
     bool dflash_has_dspark_head;
     bool dflash_has_selector;
+    bool dflash_latent_cache = false;
 };
 
 llama_kvarn_context_route llama_kvarn_context_route_for(

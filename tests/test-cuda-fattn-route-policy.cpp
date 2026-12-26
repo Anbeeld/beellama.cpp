@@ -70,6 +70,18 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    const int widths[] = { 2, 3, 4, 5, 6, 8 };
+    for (int k = 0; k < 6; ++k) {
+        for (int v = 0; v < 6; ++v) {
+#ifdef GGML_CUDA_FA_ALL_QUANTS
+            const bool enabled = true;
+#else
+            const bool enabled = v <= k && k - v <= 2;
+#endif
+            ok &= expect(ggml_cuda_fattn_kvarn_fast_decode_pair_enabled(widths[k], widths[v]) == enabled,
+                    "incorrect compiled KVarN fast-decode pair");
+        }
+    }
     const std::string root = argv[1];
     const std::string fattn = read_file(root + "/ggml/src/ggml-cuda/fattn.cu");
     const std::string kvarn = read_file(root + "/ggml/src/ggml-cuda/fattn-kvarn-dispatch.cu");
@@ -414,8 +426,10 @@ int main(int argc, char ** argv) {
         "optional body metadata must not disable specialized KVarN decode routes");
     ok &= expect(kvarn.find("args.dst_meta") != std::string::npos,
         "specialized KVarN decode must receive the optional body metadata destination");
-    ok &= expect(kvarn.find("#if defined(GGML_CUDA_FA_ALL_QUANTS)") != std::string::npos &&
-                 kvarn.find("GGML_CUDA_FA_HALF_QUANTS") == std::string::npos,
+    const auto pairs = read_file(root + "/ggml/src/ggml-cuda/fattn-kvarn-route-policy.h");
+    ok &= expect(pairs.find("#if defined(GGML_CUDA_FA_ALL_QUANTS)") != std::string::npos &&
+                 kvarn.find("GGML_KVARN_COMPILED_PAIRS(") != std::string::npos &&
+                 (pairs + kvarn).find("GGML_CUDA_FA_HALF_QUANTS") == std::string::npos,
         "KVarN fast decode must have only default and ALL build tiers");
     ok &= expect(cmake.find("option(GGML_CUDA_KVARN ") != std::string::npos &&
                  cmake.find("option(GGML_CUDA_KVARN ") < cmake.find(" ON)", cmake.find("option(GGML_CUDA_KVARN ")),

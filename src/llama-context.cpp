@@ -5857,15 +5857,20 @@ llama_context * llama_init_from_model(
     }
 
     if (params.kvarn.type != LLAMA_KVARN_TYPE_DISABLED) {
+        const bool latent_cache = model->arch == LLM_ARCH_DFLASH &&
+                (model->hparams.dsv4_hc_mult > 0 || model->hparams.n_lora_kv > 0);
         const llama_kvarn_context_route route = llama_kvarn_context_route_for({
             params.ctx_type,
             model->arch,
             params.ctx_other != nullptr,
             model->dspark_markov_w1 != nullptr,
             model->hparams.dflash_selector_top_k > 0,
+            latent_cache,
         });
         if (route != LLAMA_KVARN_CONTEXT_ROUTE_OWNED) {
-            const std::string reason = route == LLAMA_KVARN_CONTEXT_ROUTE_SHARED_TARGET
+            const std::string reason = latent_cache
+                ? "DSV4/MLA DSpark uses a latent cache without separate dense K/V"
+                : route == LLAMA_KVARN_CONTEXT_ROUTE_SHARED_TARGET
                 ? "this MTP topology shares target K/V and has no independent draft KV representation; "
                   "configure target --cache-type-k/v kvarn* instead"
                 : format("context type %d for architecture %s is not an audited draft-owned KVarN route; "

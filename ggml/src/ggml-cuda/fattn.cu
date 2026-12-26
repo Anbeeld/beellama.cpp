@@ -1547,8 +1547,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         dst->src[6] != nullptr && dst->src[7] != nullptr && dst->src[8] != nullptr && dst->src[9] != nullptr;
     const bool uses_kvarn = ggml_cuda_flash_attn_ext_kvarn_uses_views(dst);
     GGML_ASSERT(ggml_validate_flash_attn_ext_indexed_bias(dst));
-    if (uses_kvarn && (ggml_flash_attn_ext_has_bias(dst) || (dst->src[5] && dst->src[5]->type == GGML_TYPE_I32))) {
-        GGML_ABORT("KVarN FlashAttention does not support indexed bias or row lists");
+    if (uses_kvarn && ggml_flash_attn_ext_has_bias(dst)) {
+        GGML_ABORT("KVarN FlashAttention does not support indexed bias");
     }
     const bool portable_kvarn_tail = uses_kvarn && has_exact_tail &&
         ggml_cuda_flash_attn_ext_kvarn_direct_tail_supported(ctx.device, dst);
@@ -1579,7 +1579,7 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
         dst->src[6] != nullptr && dst->src[7] != nullptr && dst->src[8] != nullptr && dst->src[9] != nullptr;
     const bool uses_kvarn = ggml_cuda_flash_attn_ext_kvarn_uses_views(dst);
     if (!ggml_validate_flash_attn_ext_indexed_bias(dst) ||
-            (uses_kvarn && (ggml_flash_attn_ext_has_bias(dst) || (dst->src[5] && dst->src[5]->type == GGML_TYPE_I32)))) {
+            (uses_kvarn && ggml_flash_attn_ext_has_bias(dst))) {
         return false;
     }
     const bool portable_kvarn_tail = uses_kvarn && has_exact_tail &&

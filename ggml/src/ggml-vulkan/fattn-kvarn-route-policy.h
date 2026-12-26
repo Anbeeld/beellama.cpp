@@ -3,6 +3,11 @@
 #include <algorithm>
 #include <cstdint>
 
+// The attention descriptor packs each group count into one byte.
+constexpr bool ggml_vk_kvarn_groups_supported(int stage, int tail) {
+    return stage >= 1 && stage <= 255 && tail >= 1 && tail <= stage;
+}
+
 // Match generic FA topology normalization, including its unknown-device fallback.
 inline uint32_t ggml_vk_kvarn_shader_core_count(
         uint32_t core_count, bool intel, bool xe2) {

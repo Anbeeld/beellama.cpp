@@ -153,6 +153,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     // DSV4 and ML4 DSpark stages store a single MLA-style K per position (window = the draft ring)
     if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
+        GGML_ASSERT(params.kvarn.type == LLAMA_KVARN_TYPE_DISABLED);
         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
         return new llama_kv_cache_iswa(

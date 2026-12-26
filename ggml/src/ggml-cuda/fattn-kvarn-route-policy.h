@@ -5,6 +5,29 @@
 
 #define GGML_CUDA_FATTN_KVARN_OPERATION_POLICY 1
 
+// One list drives both runtime eligibility and references to compiled templates.
+#if defined(GGML_CUDA_FA_ALL_QUANTS)
+#define GGML_KVARN_PAIR_ROW(F, OP, K) \
+    F(OP,K,8) F(OP,K,6) F(OP,K,5) F(OP,K,4) F(OP,K,3) F(OP,K,2)
+#define GGML_KVARN_COMPILED_PAIRS(F, OP) \
+    GGML_KVARN_PAIR_ROW(F, OP, 8) GGML_KVARN_PAIR_ROW(F, OP, 6) \
+    GGML_KVARN_PAIR_ROW(F, OP, 5) GGML_KVARN_PAIR_ROW(F, OP, 4) \
+    GGML_KVARN_PAIR_ROW(F, OP, 3) GGML_KVARN_PAIR_ROW(F, OP, 2)
+#else
+#define GGML_KVARN_COMPILED_PAIRS(F, OP) \
+    F(OP,8,8) F(OP,8,6) F(OP,8,5) \
+    F(OP,6,6) F(OP,6,5) F(OP,6,4) \
+    F(OP,5,5) F(OP,5,4) F(OP,5,3) \
+    F(OP,4,4) F(OP,4,3) F(OP,4,2) \
+    F(OP,3,3) F(OP,3,2) F(OP,2,2)
+#endif
+
+static inline bool ggml_cuda_fattn_kvarn_fast_decode_pair_enabled(int k_bits, int v_bits) {
+#define GGML_KVARN_PAIR_MATCH(OP, K, V) || (k_bits == K && v_bits == V)
+    return false GGML_KVARN_COMPILED_PAIRS(GGML_KVARN_PAIR_MATCH, unused);
+#undef GGML_KVARN_PAIR_MATCH
+}
+
 constexpr int GGML_CUDA_FATTN_KVARN_SPECIALIZED_DECODE_MAX_Q = 16;
 constexpr int GGML_CUDA_FATTN_KVARN_SPLIT_DEFAULT_MAX_Q = 8;
 constexpr int GGML_CUDA_FATTN_KVARN_PORTABLE_THREADS = 128;

@@ -56,6 +56,12 @@ static void test_type_table() {
 }
 
 static void test_context_route_policy() {
+    for (bool bound : { false, true }) {
+        require(llama_kvarn_context_route_for({
+                    LLAMA_CONTEXT_TYPE_DEFAULT, LLM_ARCH_DFLASH, bound, true, false, true }) ==
+                    LLAMA_KVARN_CONTEXT_ROUTE_UNSUPPORTED,
+                "DSV4/MLA DSpark must reject KVarN before latent cache allocation");
+    }
     require(llama_kvarn_context_route_for(LLAMA_CONTEXT_TYPE_DEFAULT, LLM_ARCH_QWEN35) ==
                 LLAMA_KVARN_CONTEXT_ROUTE_OWNED,
             "default target contexts must keep their owned KVarN route");
@@ -1622,6 +1628,19 @@ static void test_kvarn_split(enum ggml_backend_dev_type device, int tail, int co
     out->src[10] = current[0];
     out->src[11] = current[1];
     auto * graph = ggml_new_graph(ctx);
+    ggml_tensor * sparse = nullptr;
+    // Cross B(q) = 128 between adjacent queries, with reverse-order cells and masked padding.
+    if (!vulkan && !reference && !swa && !block && count == 2 && (mixed || tail == 0)) {
+        auto * slices = ggml_reshape_4d(ctx, q, width, 1, 1, count);
+        auto * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, count);
+        auto * selected_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 4, 1, 1, count);
+        sparse = ggml_flash_attn_ext_rows(ctx, slices, views[0], views[1], selected_mask, rows, scale, 0, cap);
+        sparse->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_DOMAIN] = GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL;
+        sparse->src[10] = current[0];
+        sparse->src[11] = current[1];
+        require(ggml_backend_supports_op(backend, sparse), "split KVarN selected rows rejected");
+        ggml_build_forward_expand(graph, sparse);
+    }
     for (int v = 0; v < 2; ++v) {
         auto * retain = ggml_kvarn_store(ctx, current[v], indices, seals[v], records[v], 4, 2, v, groups);
         retain->op_params[4] = swa;
@@ -1693,8 +1712,28 @@ static void test_kvarn_split(enum ggml_backend_dev_type device, int tail, int co
         for (int v = 0; v < 2; ++v) {
             ggml_backend_tensor_set(current[v], inputs[v].data(), 0, ggml_nbytes(current[v]));
         }
+        if (sparse) {
+            const int32_t rows[] = { first, first - 1, 0, capacity, first + 1, first - 1, 0, capacity };
+            ggml_fp16_t selected[8];
+            for (int i = 0; i < 8; ++i) {
+                selected[i] = rows[i] == capacity ? ggml_fp32_to_fp16(-INFINITY) : masks[i/4*capacity + rows[i]];
+            }
+            ggml_backend_tensor_set(sparse->src[5], rows, 0, sizeof(rows));
+            ggml_backend_tensor_set(sparse->src[3], selected, 0, sizeof(selected));
+        }
         require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "split KVarN graph failed");
         ggml_backend_tensor_get(out, output.data(), 0, ggml_nbytes(out));
+        if (sparse) {
+            std::vector<float> actual(output.size());
+            ggml_backend_tensor_get(sparse, actual.data(), 0, ggml_nbytes(sparse));
+            float worst = 0;
+            for (size_t i = 0; i < actual.size(); ++i) {
+                const float error = std::abs(actual[i] - output[i]);
+                require(error < 2e-6f, "QSA split selected rows differ from physical mask");
+                worst = std::max(worst, error);
+            }
+            std::printf("QSA split %s PT=%d max_abs=%.9g\n", ggml_backend_name(backend), tail, worst);
+        }
         for (int v = 0; v < 2; ++v) {
             ggml_backend_tensor_get(records[v], packed_data[v].data(), 0, records[v]->nb[2]);
             std::vector<ggml_fp16_t> retained(groups*128*width);
@@ -6633,7 +6672,10 @@ int main() {
     ggml_backend_load_all();
 
     if (std::getenv("GGML_KVARN_TEST_SPLIT_ONLY")) {
-        test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_GPU, 128, 2, false, false, nullptr, true);
+        for (auto device : { GGML_BACKEND_DEVICE_TYPE_CPU, GGML_BACKEND_DEVICE_TYPE_GPU }) {
+            test_kvarn_split(device, 0, 2, false);
+            test_kvarn_split(device, 128, 2, false, false, nullptr, true);
+        }
         std::printf("test-kvarn: sealed/ring/current softcap OK\n");
         return 0;
     }

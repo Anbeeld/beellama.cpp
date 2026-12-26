@@ -439,6 +439,7 @@ def main() -> None:
     hip_cmake = (ROOT / "ggml/src/ggml-hip/CMakeLists.txt").read_text(encoding="utf-8")
     musa_cmake = (ROOT / "ggml/src/ggml-musa/CMakeLists.txt").read_text(encoding="utf-8")
     cuda_backend = (ROOT / "ggml/src/ggml-cuda/ggml-cuda.cu").read_text(encoding="utf-8")
+    kvarn_policy = (ROOT / "ggml/src/ggml-cuda/fattn-kvarn-route-policy.h").read_text(encoding="utf-8")
     kvarn_dispatch = (ROOT / "ggml/src/ggml-cuda/fattn-kvarn-dispatch.cu").read_text(encoding="utf-8")
     kvarn_option = "GGML_CUDA_KVARN"
     removed_options = ("GGML_CUDA_KVARN_FA", "GGML_CUDA_KVARN_FAST_DECODE_ALL_PAIRS")
@@ -448,13 +449,14 @@ def main() -> None:
             f"if ({kvarn_option})" not in cuda_cmake or
             f"defined({kvarn_option})" not in kvarn_dispatch):
         raise AssertionError("CUDA builds must expose one default-on KVarN compilation gate")
-    if any(f"option({option}" in ggml_cmake or option in cuda_cmake + kvarn_dispatch
+    if any(f"option({option}" in ggml_cmake or option in cuda_cmake + kvarn_dispatch + kvarn_policy
             for option in removed_options):
         raise AssertionError("obsolete KVarN CUDA compilation options must be removed")
     if any(f"unset({option} CACHE)" not in ggml_cmake for option in removed_options):
         raise AssertionError("obsolete KVarN CUDA cache entries must be cleared during reconfiguration")
     if ("if (GGML_CUDA_FA_ALL_QUANTS)" not in ggml_cmake or
-            "#if defined(GGML_CUDA_FA_ALL_QUANTS)" not in kvarn_dispatch):
+            "#if defined(GGML_CUDA_FA_ALL_QUANTS)" not in kvarn_policy or
+            "GGML_KVARN_COMPILED_PAIRS(" not in kvarn_dispatch):
         raise AssertionError("ALL_QUANTS alone must select the full KVarN fast-decode matrix")
     source_filter = 'EXCLUDE REGEX "kvarn(-wht)?[.]cu$"'
     if any(source_filter not in backend_cmake for backend_cmake in (cuda_cmake, hip_cmake, musa_cmake)):
@@ -640,6 +642,7 @@ def main() -> None:
     )[1].split("\n}\n", 1)[0]
     if "GGML_USE_HIP" in tail_support or "return false" in tail_support:
         raise AssertionError("HIP must use the shared segmented-current capability path")
+    split_support = kvarn_dispatch.split("static bool kvarn_split_supported(", 1)[1].split("\n}\n", 1)[0]
     direct_tail_support = kvarn_dispatch.split(
         "bool ggml_cuda_flash_attn_ext_kvarn_direct_tail_supported(", 2
     )[2].split("\n}\n", 1)[0]
@@ -647,7 +650,10 @@ def main() -> None:
         cuda_fattn.count("ggml_cuda_flash_attn_ext_kvarn_direct_tail_supported") != 2
         or "if (dst && dst->src[10])" not in direct_tail_support
         or "ggml_cuda_fattn_kvarn_supported(device, dst, &plan) && kvarn_split_supported(plan, dst)" not in direct_tail_support
-        or "!dst->src[5]" not in kvarn_dispatch.split("static bool kvarn_split_supported(", 1)[1].split("\n}\n", 1)[0]
+        or "rows = dst->src[5]" not in split_support
+        or "rows && (rows->type != GGML_TYPE_I32" not in split_support
+        or "dst->src[6] || dst->src[7] || dst->src[8] || dst->src[9]" not in split_support
+        or "!dst->src[5] && !dst->op_params[2] && ggml_cuda_kvarn_verify_direct" not in kvarn_dispatch
         or "ggml_cuda_kvarn_split_attention(ctx, dst" not in kvarn_dispatch
         or "GGML_KVARN_TEST_FORCE_PORTABLE_FATTN" not in direct_tail_support
         or "ggml_cuda_flash_attn_ext_kvarn_portable_supported" not in direct_tail_support

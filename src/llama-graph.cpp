@@ -4513,7 +4513,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * top_k,
         int64_t n_kv_max,
         ggml_tensor * kq_mask_tail_override,
-        bool kq_mask_override_has_body_mask) const {
+        bool kq_mask_override_has_body_mask,
+        ggml_tensor * kv_rows_override) const {
     const llm_arch arch = model.arch;
     GGML_ASSERT(v_mla == nullptr);
 
@@ -4580,8 +4581,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = nullptr;
     ggml_tensor * v = nullptr;
 
-    // An explicit selection is in physical cache order, not the per-slice row-list order.
-    ggml_tensor * kv_rows = (kq_mask_override || top_k) ? nullptr : inp->self_attn_mask.rows;
+    // An explicit QSA mask is either physical or paired with its own selected rows.
+    GGML_ASSERT(!kv_rows_override || (kq_mask_override && !top_k && kvarn_ctx && kvarn_ctx->uses_split_store()));
+    ggml_tensor * kv_rows = (kq_mask_override || top_k) ? kv_rows_override : inp->self_attn_mask.rows;
     ggml_tensor * kq_mask = kq_mask_override ? kq_mask_override : inp->get_kq_mask();
 
     if (cparams.training) {

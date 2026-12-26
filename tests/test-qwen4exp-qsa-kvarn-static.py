@@ -58,6 +58,20 @@ def main() -> None:
         "mctx_hyb && mctx_hyb->get_idx() && inp_kpool" in qwen4exp
     ), "QSA sparse selection must stay gated on the index cache; without it the graph uses dense attention"
 
+    group = function_body(qwen4exp, "static uint32_t sel_group(")
+    assert "cache->uses_split_store() && !cache->uses_compact_read_indices()" in group
+    assert "mctx->get_n_stream() != 1" in group
+    assert group.index("cache->uses_split_store()") < group.index("cparams.kv_tail_tokens > 0"), (
+        "only separate exact tails must block the I32 row-list slot"
+    )
+    assert "std::sort(tail, tail + kpool - 1)" in qwen4exp, (
+        "the incomplete pool must follow physical accumulation order for KVarN row lists"
+    )
+    attn = function_body(qwen4exp, "ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(")
+    assert "sel_rows && cparams.kvarn.type != LLAMA_KVARN_TYPE_DISABLED" in attn
+    assert "nullptr, false, sel_rows)" in attn, "split QSA must preserve the generic store/retain path"
+    assert "if (!sel_rows)" in attn, "unsupported backends need the physical mask path"
+
     base = KV_CACHE_BASE.read_text(encoding="utf-8")
     apply = function_body(base, "void llama_kv_cache::apply_ubatch(")
     # The plain QSA index cache borrows the attention slot infos, KVarN-only

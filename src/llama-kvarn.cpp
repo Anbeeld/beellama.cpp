@@ -284,7 +284,7 @@ const char * llama_kvarn_validate_runtime(
         return "KVarN is not supported by this attention/cache path";
     }
     if (!requirements.head_dims_supported) {
-        return "KVarN requires 128-, 256-, or 512-dimensional key/value heads";
+        return "KVarN requires 64-, 128-, 256-, or 512-dimensional key/value heads";
     }
     if (!requirements.backend_ops_supported) {
         return "KVarN requires a backend with KVarN store and materialization support";
@@ -302,7 +302,7 @@ llama_kvarn_context_route llama_kvarn_context_route_for(
         // DFlash and DSpark intentionally share one architecture. A target-backed
         // draft owns its K/V cache; the impossible Markov+selector combination
         // still fails closed instead of guessing the graph contract.
-        return (traits.has_ctx_other || traits.dflash_has_dspark_head) &&
+        return !traits.dflash_latent_cache && (traits.has_ctx_other || traits.dflash_has_dspark_head) &&
                 !(traits.dflash_has_dspark_head && traits.dflash_has_selector)
             ? LLAMA_KVARN_CONTEXT_ROUTE_OWNED
             : LLAMA_KVARN_CONTEXT_ROUTE_UNSUPPORTED;
