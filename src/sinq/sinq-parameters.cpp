@@ -39,31 +39,21 @@ static double unit(const nlohmann::json & j, const std::string & name) {
     return n;
 }
 parameters parse_parameters(const nlohmann::json & j, bool complete) {
-    fields(j,{"generator","strip_width","iterations","strength","correction","alpha","lambda"});
+    if (j.contains("generator")) { check(j.at("generator")=="sinq", "unsupported generator"); }
+    fields(j,{"generator","strip_width","iterations","strength"});
     if (complete) for (const auto * key : {"generator","strip_width","iterations","strength"}) {
         check(j.contains(key), std::string("missing complete parameter: ")+key);
     }
     parameters p;
-    if (j.contains("generator")) { p.generator=j.at("generator").get<std::string>(); }
-    check(p.generator=="sinq" || p.generator=="awq", "unsupported generator");
     if (j.contains("strip_width")) { p.strip_width=integer(j.at("strip_width"),"strip_width"); }
     if (j.contains("iterations")) { p.iterations=integer(j.at("iterations"),"iterations"); }
     if (j.contains("strength")) { p.strength=unit(j.at("strength"),"strength"); }
     check(llama_sinq_valid_strip_width(p.strip_width),"unsupported strip_width");
     check(p.iterations==4 || p.iterations==8 || p.iterations==16,"unsupported iterations");
-    if (p.generator=="awq") {
-        check(j.contains("correction") && j.contains("alpha") && j.contains("lambda"),"AWQ requires correction, alpha and lambda");
-        p.correction=j.at("correction").get<std::string>();
-        check(p.correction=="weight_activation" || p.correction=="activation_only","unsupported correction");
-        p.alpha=unit(j.at("alpha"),"alpha"); p.lambda=unit(j.at("lambda"),"lambda");
-    } else {
-        check(!j.contains("correction") && !j.contains("alpha") && !j.contains("lambda"),"ordinary SINQ does not accept AWQ parameters");
-    }
     return p;
 }
 nlohmann::json parameters_json(const parameters & p) {
-    nlohmann::json j={{"generator",p.generator},{"strip_width",p.strip_width},{"iterations",p.iterations},{"strength",p.strength}};
-    if (p.generator=="awq") { j["correction"]=p.correction; j["alpha"]=p.alpha; j["lambda"]=p.lambda; }
+    nlohmann::json j={{"generator","sinq"},{"strip_width",p.strip_width},{"iterations",p.iterations},{"strength",p.strength}};
     parse_parameters(j);
     return j;
 }
@@ -106,7 +96,6 @@ std::vector<resolved_tensor> resolve_direct(const nlohmann::json & config, const
     }
     check(config.contains("schema_version") && config.at("schema_version").is_number_integer() && config.at("schema_version")==2,"unsupported config schema version");
     const auto defaults=parse_parameters(config.at("defaults"),false);
-    check(defaults.generator=="sinq","direct configuration supports ordinary SINQ only");
     const auto & targets=config.at("targets"); fields(targets,{"include","exclude"});
     const auto & include=targets.at("include");
     const bool all=include.is_string() && include=="eligible";
@@ -136,7 +125,6 @@ std::vector<resolved_tensor> resolve_direct(const nlohmann::json & config, const
             auto merged=parameters_json(defaults);
             for (auto it=partial.begin();it!=partial.end();++it) { merged[it.key()]=it.value(); }
             const auto p=parse_parameters(merged);
-            check(p.generator=="sinq","direct override supports ordinary SINQ only");
             int layer=-1; std::string name,role;
             if (selector.contains("layer")) { layer=integer(selector.at("layer"),"layer"); }
             if (selector.contains("tensor")) { name=selector.at("tensor").get<std::string>(); }

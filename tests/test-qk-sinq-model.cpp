@@ -82,6 +82,9 @@ static void make_model(const std::string & path, const std::string & mode, bool 
         gguf_set_val_str(file,"beellama.qk_sinq.producer","native-test");
         nlohmann::json recipe={{"generator","sinq"},{"strip_width",mode == "bad_width" ? 2 : mode == "strip_misaligned" ? 512 : strip_width},
                                {"iterations",mode == "bad_iterations" ? 3 : 16},{"strength",1.0}};
+        if (mode == "legacy_awq") {
+            recipe.update({{"generator","awq"},{"correction","activation_only"},{"alpha",0.5},{"lambda",1.0}});
+        }
         const auto text=recipe.dump(); const char * records[]={text.c_str(),text.c_str()};
         const size_t selected_count = offload || mode == "duplicate_manifest" ? 2 : 1;
         gguf_set_arr_str(file,"beellama.qk_sinq.recipes",records,selected_count);
@@ -1084,6 +1087,12 @@ int main(int argc, char ** argv) try {
     auto * split_model = load(split_output); if (!split_model) { std::fprintf(stderr,"%s",logs.c_str()); }
     check(split_model != nullptr,"keep-split model reload"); llama_model_free(split_model);
     std::puts("four-shard quantize/companion/reload OK");
+    const auto awq_path = (dir/"legacy-awq.gguf").string();
+    make_model(awq_path,"legacy_awq");
+    auto * awq_model = load(awq_path);
+    if (awq_model) { llama_model_free(awq_model); }
+    check(!awq_model && logs.find("unsupported generator") != std::string::npos,"legacy AWQ recipe must fail loading");
+
     const std::pair<const char *,const char *> bad[] = {
         {"missing_version","qk_sinq"},{"version_dtype","qk_sinq"},{"version_value","qk_sinq"},
         {"missing_manifest","v2 metadata"},{"duplicate_manifest","strictly sorted"},

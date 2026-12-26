@@ -69,6 +69,9 @@ int main() try {
     std::vector<std::string> names,recipes;
     for (const auto & item:plan) { names.push_back(item.tensor.name); recipes.push_back(parameters_json(item.settings).dump()); }
     assert(validate_metadata(names,recipes,"test").size()==2);
+    auto legacy = parse_json_strict(recipes[0]);
+    legacy.update({{"generator","awq"},{"correction","weight_activation"},{"alpha",0.5},{"lambda",1.0}});
+    rejects([&] { validate_metadata(names,{legacy.dump(),recipes[1]},"test"); });
     rejects([&] { validate_recipe(" "+recipes[0]); });
     rejects([&] { validate_metadata({names[1],names[0]},recipes,"test"); });
     rejects([&] { validate_metadata(names,{recipes[0]},"test"); });

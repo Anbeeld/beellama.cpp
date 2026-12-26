@@ -97,6 +97,16 @@ class TestQKSidecar(unittest.TestCase):
             write(d/'model.gguf', GGMLQuantizationType.Q3_K, np.ones(256), recipe={**DEFAULT, 'strip_width': 512})
             self.assertNotEqual(self.inspect(d/'source.gguf', d/'model.gguf', d/'out.json').returncode, 0)
 
+    def test_legacy_awq_recipe_rejected(self):
+        recipe = {**DEFAULT, 'generator': 'awq', 'correction': 'activation_only', 'alpha': 0.5, 'lambda': 1.0}
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            write(d/'source.gguf')
+            write(d/'model.gguf', GGMLQuantizationType.Q3_K, np.ones(256), recipe=recipe)
+            result = self.inspect(d/'source.gguf', d/'model.gguf', d/'out.json')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('incomplete/unknown SINQ recipe fields', result.stderr)
+
     def test_malformed_recipes(self):
         bad = [json.dumps(DEFAULT), '{"generator":"sinq","iterations":16,"strength":1.0,"strength":1.0,"strip_width":64}',
                {**DEFAULT, 'unexpected': True}, {**DEFAULT, 'strength': float('nan')},

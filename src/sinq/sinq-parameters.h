@@ -7,13 +7,9 @@
 
 namespace sinq {
 struct parameters {
-    std::string generator = "sinq";
     int strip_width = 64;
     int iterations = 16;
     double strength = 1.0;
-    std::string correction;
-    double alpha = 0.0;
-    double lambda = 0.0;
     llama_sinq_options normalization() const;
 };
 // All input JSON must enter through this duplicate-key/nonfinite rejecting parser.
@@ -30,7 +26,7 @@ struct tensor_descriptor {
     ggml_type qtype = GGML_TYPE_F32;
     bool eligible = false;
 };
-// Global direct-quantization controls; not normalization/AWQ recipe fields.
+// Global direct-quantization controls; not normalization recipe fields.
 struct encoding_options {
     double scale_refinement_lambda = 0.0;
     double imatrix_exponent = 2.0;

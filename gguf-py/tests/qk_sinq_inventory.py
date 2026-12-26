@@ -64,21 +64,16 @@ def validate_sinq_metadata(reader, path):
             raise ValueError(f'{path}: SINQ recipe must be object')
         generator = p.get('generator')
         keys = {'generator', 'strip_width', 'iterations', 'strength'}
-        if generator == 'awq':
-            keys |= {'correction', 'alpha', 'lambda'}
-        if generator not in ('sinq', 'awq') or set(p) != keys:
+        if generator != 'sinq' or set(p) != keys:
             raise ValueError(f'{path}: incomplete/unknown SINQ recipe fields')
         if type(p['strip_width']) is not int or p['strip_width'] not in (4, 8, 16, 32, 64, 128, 256, 512):
             raise ValueError(f'{path}: invalid SINQ strip width')
         if type(p['iterations']) is not int or p['iterations'] not in (4, 8, 16):
             raise ValueError(f'{path}: invalid SINQ iterations')
-        if generator == 'awq' and p['correction'] not in ('weight_activation', 'activation_only'):
-            raise ValueError(f'{path}: invalid AWQ correction')
-        for key in ('strength', 'alpha', 'lambda') if generator == 'awq' else ('strength',):
-            value = p[key]
-            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
-                raise ValueError(f'{path}: invalid SINQ {key}')
-            p[key] = float(value)
+        value = p['strength']
+        if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError(f'{path}: invalid SINQ strength')
+        p['strength'] = float(value)
         if json.dumps(p, sort_keys=True, separators=(',', ':'), allow_nan=False) != text:
             raise ValueError(f'{path}: noncanonical SINQ recipe')
         resolved[name] = p

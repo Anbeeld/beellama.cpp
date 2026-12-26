@@ -927,26 +927,6 @@ if (NOT QK_SINQ_FIXTURE_COUNT EQUAL 36)
 endif()
 add_test(NAME test-qk-sinq-numeric COMMAND test-qk-sinq-numeric ${QK_SINQ_FIXTURES})
 
-add_executable(test-sinq-activation test-sinq-activation.cpp)
-target_compile_features(test-sinq-activation PRIVATE cxx_std_17)
-target_link_libraries(test-sinq-activation PRIVATE llama-sinq-optimizer)
-add_test(NAME test-sinq-activation COMMAND test-sinq-activation)
-
-# Offline HF/native parity uses a tiny locally initialized Qwen3.5, never a downloaded model.
-if (GGML_CPU)
-    llama_build(test-sinq-activation-parity.cpp LINK llama ggml)
-    if (Python3_Interpreter_FOUND)
-        add_test(NAME test-sinq-activation-parity COMMAND ${Python3_EXECUTABLE}
-            ${PROJECT_SOURCE_DIR}/tests/test-sinq-activation-parity.py
-            --runner $<TARGET_FILE:test-sinq-activation-parity>
-            --output ${CMAKE_CURRENT_BINARY_DIR}/sinq-activation-parity
-            --storage-smoke)
-        set_tests_properties(test-sinq-activation-parity PROPERTIES
-            SKIP_RETURN_CODE 77 LABELS "python behavior cpu"
-            ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HF_HUB_OFFLINE=1;TRANSFORMERS_OFFLINE=1")
-    endif()
-endif()
-
 add_executable(test-sinq-parameters test-sinq-parameters.cpp)
 target_include_directories(test-sinq-parameters PRIVATE ../src ../vendor/nlohmann)
 target_compile_features(test-sinq-parameters PRIVATE cxx_std_17)
@@ -1014,10 +994,6 @@ if (GGML_METAL)
 endif()
 
 if (Python3_Interpreter_FOUND)
-    add_test(NAME test-sinq-reference-identity COMMAND ${Python3_EXECUTABLE}
-        ${PROJECT_SOURCE_DIR}/tests/test-sinq-reference-identity.py)
-    set_tests_properties(test-sinq-reference-identity PROPERTIES SKIP_RETURN_CODE 77
-        LABELS "python behavior cpu" ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;HF_HUB_OFFLINE=1;TRANSFORMERS_OFFLINE=1")
     if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
         set_tests_properties(test-qk-sinq-model PROPERTIES FIXTURES_SETUP sinq-synthetic-source)
         add_test(NAME test-sinq-direct-config-e2e COMMAND ${Python3_EXECUTABLE}
@@ -1026,18 +1002,11 @@ if (Python3_Interpreter_FOUND)
             --quantize $<TARGET_FILE:llama-quantize>)
         set_tests_properties(test-sinq-direct-config-e2e PROPERTIES FIXTURES_REQUIRED sinq-synthetic-source SKIP_RETURN_CODE 77)
     endif()
-    add_test(NAME test-sinq-exporter COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-sinq-exporter.py)
-    set_tests_properties(test-sinq-exporter PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     add_test(NAME test-qk-sinq-python-storage
         COMMAND ${Python3_EXECUTABLE} -m unittest discover -s ${PROJECT_SOURCE_DIR}/gguf-py/tests -p test_qk_sinq.py)
     set_tests_properties(test-qk-sinq-python-storage PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 endif()
 
-add_executable(test-sinq-awq-methods test-sinq-awq-methods.cpp)
-target_include_directories(test-sinq-awq-methods PRIVATE ../src)
-target_compile_features(test-sinq-awq-methods PRIVATE cxx_std_17)
-target_link_libraries(test-sinq-awq-methods PRIVATE llama-sinq-optimizer)
-add_test(NAME test-sinq-awq-methods COMMAND test-sinq-awq-methods)
 add_executable(test-sinq-candidates test-sinq-candidates.cpp)
 target_include_directories(test-sinq-candidates PRIVATE ../src)
 target_compile_features(test-sinq-candidates PRIVATE cxx_std_17)

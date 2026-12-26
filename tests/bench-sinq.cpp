@@ -1,7 +1,6 @@
 // Standalone scaling evidence, deliberately not a CTest performance gate.
 #include "llama-sinq.h"
 #include "sinq/sinq-native-codec.h"
-#include "sinq/sinq-local-score.h"
 #include "ggml-impl.h"
 #include "json.hpp"
 #include <algorithm>
@@ -35,14 +34,12 @@ int main(int argc,char ** argv) try {
         const int index=shape_index++;
         if(requested_shape>=0&&requested_shape!=index)continue;
         const auto n=shape.first,k=shape.second;
-        constexpr int samples=4,repetitions=3;
-        std::vector<float> w(size_t(n*k)),x(size_t(samples*k)),dq(w.size()),importance(size_t(k),1.f);
+        constexpr int repetitions=3;
+        std::vector<float> w(size_t(n*k)),importance(size_t(k),1.f);
         for (int64_t i=0;i<n*k;++i) w[size_t(i)]=std::sin(float(i)*.017f)*(.25f+float(i%k)/float(k));
-        for (int64_t i=0;i<samples*k;++i) x[size_t(i)]=std::cos(float(i)*.031f);
         const size_t bytes=size_t(n)*ggml_row_size(GGML_TYPE_Q4_K,k);
         std::vector<uint8_t> packed(bytes),reference_bytes;
         std::vector<ggml_fp16_t> scales,reference_scales;
-        std::vector<double> losses(size_t(n),0.),reference_l1,reference_mse;
         std::vector<std::thread> workers;
         const int64_t rows_per_chunk=std::max<int64_t>(1,16384/k);
         const int64_t tasks=(n+rows_per_chunk-1)/rows_per_chunk;
@@ -52,7 +49,7 @@ int main(int argc,char ** argv) try {
                 const auto measure=[&](const char * phase,int effective,const auto & work) {
                     const auto begin=std::chrono::steady_clock::now();work();
                     const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
-                    records.push_back({{"phase",phase},{"rows",n},{"columns",k},{"samples",samples},
+                    records.push_back({{"phase",phase},{"rows",n},{"columns",k},
                         {"threads",threads},{"effective_threads",effective},{"repeat",repeat},{"seconds",seconds},
                         {"elements",n*k},{"bytes_packed",bytes}});
                 };
@@ -82,22 +79,11 @@ int main(int argc,char ** argv) try {
                 records.back()["workers_spawned"]=launched;
                 if (reference_bytes.empty()) reference_bytes=packed;
                 check(packed==reference_bytes&&workers.empty(),"packing thread/repeat parity and cleanup");
-                for (int64_t row=0;row<n;++row) ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(
-                    packed.data()+row*ggml_row_size(GGML_TYPE_Q4_K,k),dq.data()+row*k,k);
-                for (const auto objective : {sinq::local_objective::output_l1,sinq::local_objective::output_mse}) {
-                    const bool l1=objective==sinq::local_objective::output_l1;
-                    measure(l1?"local_l1":"local_mse",int(std::min<int64_t>(threads,n)),[&] {
-                        sinq::output_scores(w.data(),dq.data(),scales.data(),n,k,x.data(),samples,objective,losses.data(),threads);
-                    });
-                    auto & reference=l1?reference_l1:reference_mse;
-                    if (reference.empty()) reference=losses;
-                    check(losses==reference,"local score thread/repeat parity");
-                }
             }
         }
     }
     const nlohmann::json result={{"schema_version",1},{"status","PASS"},{"repetitions",3},
-        {"scope","Standalone native phase scaling; exact F16, packed-byte and per-row score parity"},
+        {"scope","Standalone native phase scaling; exact F16 and packed-byte parity"},
         {"normalization",{{"strip_width",64},{"iterations",8},{"strength",.5}}},
         {"codec","q4_k"},{"records",records}};
     std::puts(result.dump(2).c_str());ggml_quantize_free();return 0;

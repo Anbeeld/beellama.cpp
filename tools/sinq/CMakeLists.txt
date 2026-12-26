@@ -18,8 +18,6 @@ if (LLAMA_BUILD_SINQ_OPTIMIZER)
     if (LLAMA_BUILD_TESTS AND Python3_Interpreter_FOUND)
         add_test(NAME test-sinq-native-bridge COMMAND ${Python3_EXECUTABLE}
             ${PROJECT_SOURCE_DIR}/tests/test-sinq-native-bridge.py --bridge $<TARGET_FILE:llama-sinq-native>)
-        add_test(NAME test-sinq-local-scoring COMMAND ${Python3_EXECUTABLE}
-            ${PROJECT_SOURCE_DIR}/tests/test-sinq-local-scoring.py --bridge $<TARGET_FILE:llama-sinq-native>)
         add_test(NAME test-sinq-optimizer-e2e COMMAND ${Python3_EXECUTABLE}
             ${PROJECT_SOURCE_DIR}/tests/test-sinq-optimizer-e2e.py --bin $<TARGET_FILE_DIR:llama-sinq-native>)
         set_tests_properties(test-sinq-native-bridge test-sinq-optimizer-e2e PROPERTIES

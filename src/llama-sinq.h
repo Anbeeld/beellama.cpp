@@ -83,7 +83,7 @@ bool llama_sinq_apply_strength(const std::vector<float> & factors, float strengt
 // shapes requiring more than that for one strip, without changing the width.
 // F16-round t BEFORE W/t:
 // serialized t and runtime compensation must be the identical diagonal matrix.
-// Optional unrounded strength-powered factors are for offline AWQ correction only.
+// Optional unrounded FP32 factors allow normalization reuse across strengths.
 bool llama_sinq_compute_scales(const void * source, ggml_type source_type,
                               int64_t rows, int64_t columns,
                               const llama_sinq_options & options, int threads,
