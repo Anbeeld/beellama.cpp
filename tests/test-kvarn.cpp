@@ -1580,8 +1580,9 @@ static void require_close_f16_rmse(
         const char *                     message);
 
 static void test_kvarn_split(enum ggml_backend_dev_type device, int tail, int count, bool block, bool swa = false,
-        std::vector<float> * reference = nullptr) {
-    auto * backend = init_test_backend(device, device == GGML_BACKEND_DEVICE_TYPE_CPU);
+        std::vector<float> * reference = nullptr, bool mixed = false) {
+    auto * backend = init_test_backend(device, device == GGML_BACKEND_DEVICE_TYPE_CPU ||
+            std::getenv("GGML_KVARN_TEST_SPLIT_ONLY"));
     if (!backend) {
         return;
     }
@@ -1614,7 +1615,9 @@ static void test_kvarn_split(enum ggml_backend_dev_type device, int tail, int co
         view->op_params[9] = 1;
         views[v] = ggml_permute(ctx, view, 0, 2, 1, 3);
     }
-    auto * out = ggml_flash_attn_ext(ctx, q, views[0], views[1], mask, 0.125f, 0, 0);
+    const float scale = mixed ? 0.196116f : 0.125f;
+    const float cap = mixed ? 2.0f : 0.0f;
+    auto * out = ggml_flash_attn_ext(ctx, q, views[0], views[1], mask, scale, 0, cap);
     out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_DOMAIN] = GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL;
     out->src[10] = current[0];
     out->src[11] = current[1];
@@ -1673,6 +1676,9 @@ static void test_kvarn_split(enum ggml_backend_dev_type device, int tail, int co
             auto * m = masks.data() + t*capacity;
             std::fill_n(m, capacity, ggml_fp32_to_fp16(-INFINITY));
             const int shift = swa ? 256 : 0;
+            if (mixed) {
+                m[start - 1] = 0;
+            }
             m[(probe + shift)%capacity] = m[((block ? first + count - 1 : first + t) + shift)%capacity] = 0;
             for (int d = 0; d < width; ++d) {
                 queries[t*width + d] = sample(2, first + t, d);
@@ -1713,15 +1719,26 @@ static void test_kvarn_split(enum ggml_backend_dev_type device, int tail, int co
                     apply_reference_kvarn_wht_head(prefix[v], width);
                 }
             }
-            double delta = 0;
+            double scores[3] = {};
             for (int d = 0; d < width; ++d) {
-                delta += sample(2, first + t, d)*(rounded(sample(0, p, d)) - prefix[0][d]);
+                const double qd = sample(2, first + t, d);
+                scores[0] += qd*prefix[0][d];
+                scores[1] += qd*rounded(sample(0, p, d));
+                if (mixed) {
+                    scores[2] += qd*rounded(sample(0, start - 1, d));
+                }
             }
-            const double w = 1/(1 + std::exp(delta/8));
+            double sum = 0;
+            for (int i = 0; i < (mixed ? 3 : 2); ++i) {
+                scores[i] *= scale;
+                scores[i] = std::exp(cap ? cap*std::tanh(scores[i]/cap) : scores[i]);
+                sum += scores[i];
+            }
             for (int d = 0; d < width; ++d) {
-                const double expected = w*prefix[1][d] + (1 - w)*rounded(sample(1, p, d));
+                const double expected = (scores[0]*prefix[1][d] + scores[1]*rounded(sample(1, p, d)) +
+                        scores[2]*rounded(sample(1, start - 1, d)))/sum;
                 require(std::abs(output[t*width + d] - expected) < 2e-5,
-                        "split KVarN softmax differs from scalar two-row oracle");
+                        "split KVarN softmax differs from scalar oracle");
             }
         }
         if (reference) {
@@ -6615,6 +6632,12 @@ static void test_headwide_multistream_store() {
 int main() {
     ggml_backend_load_all();
 
+    if (std::getenv("GGML_KVARN_TEST_SPLIT_ONLY")) {
+        test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_GPU, 128, 2, false, false, nullptr, true);
+        std::printf("test-kvarn: sealed/ring/current softcap OK\n");
+        return 0;
+    }
+
     if (std::getenv("GGML_KVARN_TEST_FA_PARAMS_ONLY") != nullptr) {
         test_flash_attn_kvarn_domain_isolated_gpu(4096);
         test_flash_attn_kvarn_domain_isolated_gpu(16384);
@@ -6714,6 +6737,9 @@ int main() {
     test_exact_tail_policy();
     test_kvarn_visibility_oracle();
     test_kvarn_swa_record_visibility();
+    for (auto device : { GGML_BACKEND_DEVICE_TYPE_CPU, GGML_BACKEND_DEVICE_TYPE_GPU }) {
+        test_kvarn_split(device, 128, 2, false, false, nullptr, true);
+    }
     test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_CPU, 0, 2, false);
     test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_GPU, 0, 2, false);
     // W=1024, first=1023. The physical order wraps during the block.

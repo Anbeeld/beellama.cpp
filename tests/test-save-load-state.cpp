@@ -1053,6 +1053,102 @@ static bool test_kvarn_partial_checkpoint_history(
     return true;
 }
 
+static bool test_kvarn_copy_and_reject(llama_model * model, const common_params & params, const llama_tokens & tokens) {
+    if (params.kvarn.type == LLAMA_KVARN_TYPE_DISABLED) {
+        return true;
+    }
+    const int32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    for (bool unified : { false, true }) {
+        for (auto type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            auto cp = common_context_params_to_llama(params);
+            cp.n_ctx = 1536;
+            cp.n_batch = cp.n_ubatch = 128;
+            cp.n_seq_max = 3;
+            cp.kv_unified = unified;
+            cp.kv_tail_config = nullptr;
+            cp.kv_tail_tokens = 128;
+            cp.kv_tail_type = type;
+            auto ctx = llama_context_ptr{llama_init_from_model(model, cp)};
+            if (!ctx) {
+                return false;
+            }
+            auto * mem = llama_get_memory(ctx.get());
+            const auto decode = [&](int seq, int pos, int count, bool poison = false, bool shared = false) {
+                common_batch batch(ctx.get());
+                for (int i = 0; i < count; ++i) {
+                    const auto token = tokens.empty() ? 1 : tokens[(pos + i)%tokens.size()];
+                    batch.add(poison ? (token + 1)%vocab : token, pos + i, seq, i == count - 1);
+                    if (shared && (!batch.add_seq(i, 1) || !batch.add_seq(i, 2))) {
+                        return false;
+                    }
+                }
+                return llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            };
+            if (!decode(0, 0, 127)) {
+                return false;
+            }
+            if (!decode(0, 127, 4)) {
+                return false;
+            }
+            const auto * logits = llama_get_logits_ith(ctx.get(), -1);
+            std::vector<float> expected(logits, logits + vocab);
+            const auto check = [&](int seq) {
+                if (llama_memory_seq_pos_max(mem, seq) != 126 || !decode(seq, 127, 4)) {
+                    return false;
+                }
+                const auto * actual = llama_get_logits_ith(ctx.get(), -1);
+                for (int i = 0; i < vocab; ++i) {
+                    if (!(std::abs(actual[i] - expected[i]) <= 1e-4f)) {
+                        LOG_ERR("%s: seq=%d unified=%d type=%s logit=%d got=%g expected=%g\n",
+                                __func__, seq, unified, ggml_type_name(type), i, actual[i], expected[i]);
+                        return false;
+                    }
+                }
+                return true;
+            };
+            llama_memory_clear(mem, true);
+            if (!decode(0, 0, 127)) {
+                return false;
+            }
+            // Reject the entire speculative batch after sealing group zero.
+            if (type == GGML_TYPE_F16) {
+                if (!decode(0, 127, 4, true) || !llama_memory_seq_rm(mem, 0, 127, -1) || !check(0)) {
+                    return false;
+                }
+                if (!unified && !llama_memory_seq_rm(mem, 0, 127, -1)) {
+                    return false;
+                }
+            }
+            // Fork a prefix twice with overlapping ranges in the unified arena.
+            // The final fork must observe the previous pending copy before decode.
+            if (unified) {
+                // A private continuation cannot fill a shared partial group.
+                // Match its physical group boundaries with a directly shared prompt.
+                llama_memory_clear(mem, true);
+                if (!decode(0, 0, 127, false, true) || !decode(2, 127, 4)) {
+                    return false;
+                }
+                logits = llama_get_logits_ith(ctx.get(), -1);
+                expected.assign(logits, logits + vocab);
+                llama_memory_clear(mem, true);
+                if (!decode(0, 0, 127)) {
+                    return false;
+                }
+                llama_memory_seq_cp(mem, 0, 1, 0, 96);
+                llama_memory_seq_cp(mem, 0, 1, 64, 127);
+            } else {
+                llama_memory_seq_cp(mem, 0, 1, 0, -1);
+            }
+            llama_memory_seq_cp(mem, 1, 2, 0, -1);
+            if (!check(2)) {
+                return false;
+            }
+        }
+    }
+    LOG("PASS: KVarN overlapping prefix, cross-stream and chained copies, zero accepted tokens\n");
+    return true;
+}
+
 static bool test_kvarn_unified_capacity(
         llama_model * model, const common_params & params, const llama_tokens & tokens) {
     if (params.kvarn.type == LLAMA_KVARN_TYPE_DISABLED) {
@@ -2002,6 +2098,10 @@ static test_suite run_save_load_tests_for_model(const std::string & model_path, 
         suite.results.assign(test_names.size(), test_status::SKIP);
         suite.results[0] = test_status::PASS;
         return suite;
+    }
+    if (!test_kvarn_copy_and_reject(model, params, tokens)) {
+        LOG_ERR("%s: KVarN copy or rejected-batch replay failed\n", __func__);
+        return fail_suite();
     }
     if (!test_kvarn_unified_capacity(model, params, tokens)) {
         return fail_suite();

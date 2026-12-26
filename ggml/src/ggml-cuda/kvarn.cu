@@ -3465,7 +3465,7 @@ static __device__ float kvarn_split_transform(float * shared, float x) {
 static __global__ void kvarn_split_attention(
         const float * q, int64_t qs, int64_t hs, const half * mask, int64_t ms,
         const int64_t * indices, const int64_t * positions, int n_kv, bool mapped, kvarn_split_side k, kvarn_split_side v,
-        int heads, int tail, bool block, float scale, float * out, int stream_start, int64_t q_stride, int64_t m_stride) {
+        int heads, int tail, bool block, float scale, float softcap, float * out, int stream_start, int64_t q_stride, int64_t m_stride) {
     extern __shared__ float shared[];
     const int t = blockIdx.y;
     const int h = blockIdx.x;
@@ -3510,7 +3510,8 @@ static __global__ void kvarn_split_attention(
             }
             __syncthreads();
         }
-        const float score = shared[0]*scale + bias;
+        const float dot = shared[0]*scale;
+        const float score = (softcap != 0 ? softcap*tanhf(dot) : dot) + bias;
         __syncthreads();
         const float next = fmaxf(maximum, score);
         const float old = expf(maximum - next);
@@ -3542,13 +3543,17 @@ void ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tenso
     };
     const auto * q = dst->src[0];
     const auto * mask = dst->src[3];
-    float scale;
+    float scale, softcap;
     memcpy(&scale, dst->op_params, sizeof(scale));
+    memcpy(&softcap, dst->op_params + 2, sizeof(softcap));
+    if (softcap != 0) {
+        scale /= softcap;
+    }
     kvarn_split_attention<<<dim3(q->ne[2], q->ne[1], q->ne[3]), q->ne[0], q->ne[0]*sizeof(float), ctx.stream()>>>(
             (const float *) q->data, q->nb[1]/sizeof(float), q->nb[2]/sizeof(float),
             (const half *) mask->data, mask->nb[1]/sizeof(half), (const int64_t *) k->src[1]->data,
             positions ? (const int64_t *) positions->data : nullptr, dst->src[1]->ne[1], k->op_params[14] != 0,
-            side(k), side(v), dst->src[1]->ne[2], k->op_params[12], k->op_params[13], scale, (float *) dst->data,
+            side(k), side(v), dst->src[1]->ne[2], k->op_params[12], k->op_params[13], scale, softcap, (float *) dst->data,
             stream_start, q->nb[3]/sizeof(float), mask->ne[3] == 1 ? 0 : mask->nb[3]/sizeof(half));
     CUDA_CHECK(cudaGetLastError());
 }

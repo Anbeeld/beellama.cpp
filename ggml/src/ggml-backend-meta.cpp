@@ -1062,6 +1062,16 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     auto handle_flash_attn_ext = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         GGML_ASSERT(tensor->src[3] == nullptr || src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        // Current K/V are [width, heads * slices, tokens]. The common
+        // ratio check below also checks their partition against Q and K/V.
+        if (!tensor->src[5] && (tensor->src[10] || tensor->src[11]) &&
+                tensor->src[1]->view_src && tensor->src[1]->view_src->op == GGML_OP_KVARN_VIEW) {
+            for (int i = 0; i < 2; ++i) {
+                const auto axis = src_ss[1 + i].axis;
+                GGML_ASSERT(tensor->src[10 + i] && src_ss[10 + i].axis ==
+                        (axis == GGML_BACKEND_SPLIT_AXIS_2 ? GGML_BACKEND_SPLIT_AXIS_1 : axis));
+            }
+        }
         // every device reads its K/V heads through the full row lists
         GGML_ASSERT(tensor->src[5] == nullptr || tensor->src[5]->type != GGML_TYPE_I32 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
@@ -1148,6 +1158,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
 
     auto handle_kvarn_cache = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        if (tensor->op == GGML_OP_KVARN_STORE && tensor->op_params[11]) {
+            // Retain's attention dependency has query heads, not KV slices.
+            // Only its per-rank proportions must match (checked below).
+            GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(split_states_equal(src_ss[0], src_ss[2]) && split_states_equal(src_ss[0], src_ss[3]));
+            GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1 ||
+                        src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            return src_ss[0];
+        }
         ggml_backend_meta_split_state result = {
             GGML_BACKEND_SPLIT_AXIS_NONE, {0}, {1}, 1
         };
@@ -2272,6 +2291,43 @@ static void ggml_backend_meta_buffer_reset(ggml_backend_buffer_t buffer) {
     }
 }
 
+// Copy whole rows of the same sharded tensor without gathering them on the host.
+// The last dimension indexes rows (tail slots or record/stage groups).
+static bool ggml_backend_meta_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    const auto * base = src->view_src;
+    if (!base || base != dst->view_src || !ggml_is_contiguous(base) ||
+            !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int dim = ggml_n_dims(base) - 1;
+    const auto axis = ggml_backend_meta_get_split_state(base, true).axis;
+    if (axis < 0 || axis >= dim || src->view_offs % base->nb[dim] ||
+            dst->view_offs % base->nb[dim] || ggml_nbytes(src) % base->nb[dim]) {
+        return false;
+    }
+    for (size_t j = 0; j < ggml_backend_meta_buffer_n_bufs(buffer); ++j) {
+        auto * rank = ggml_backend_meta_buffer_simple_tensor(base, j);
+        if (ggml_is_empty(rank)) {
+            continue;
+        }
+        const auto span = [&](size_t offset) {
+            ggml_tensor view = *rank;
+            view.view_src = rank;
+            view.view_offs = offset/base->nb[dim]*rank->nb[dim];
+            view.data = (char *) rank->data + view.view_offs;
+            view.ne[dim] = ggml_nbytes(src)/base->nb[dim];
+            for (int i = dim + 1; i < GGML_MAX_DIMS; ++i) {
+                view.nb[i] = view.nb[i-1]*view.ne[i-1];
+            }
+            return view;
+        };
+        auto from = span(src->view_offs);
+        auto to = span(dst->view_offs);
+        ggml_backend_tensor_copy(&from, &to);
+    }
+    return true;
+}
+
 static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
     /* .free_buffer     = */ ggml_backend_meta_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_meta_buffer_get_base,
@@ -2281,7 +2337,7 @@ static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
     /* .get_tensor      = */ ggml_backend_meta_buffer_get_tensor,
     /* .set_tensor_2d   = */ nullptr,
     /* .get_tensor_2d   = */ ggml_backend_meta_buffer_get_tensor_2d,
-    /* .cpy_tensor      = */ nullptr,
+    /* .cpy_tensor      = */ ggml_backend_meta_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_meta_buffer_clear,
     /* .reset           = */ ggml_backend_meta_buffer_reset,
     /* .set_tensor_n    = */ NULL,

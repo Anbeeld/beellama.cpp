@@ -12163,7 +12163,7 @@ static bool ggml_vk_kvarn_attn_tail_sources_supported(const ggml_tensor * dst) {
     if (k_tail == nullptr) {
         return v_tail == nullptr && tail_mask == nullptr &&
             query_order == nullptr && run_desc == nullptr &&
-            (!k_current || (k_current->type == GGML_TYPE_F32 && v_current->type == GGML_TYPE_F32 &&
+            ((!k_current && !v_current) || (k_current && v_current && k_current->type == GGML_TYPE_F32 && v_current->type == GGML_TYPE_F32 &&
              ggml_is_contiguous(k_current) && ggml_is_contiguous(v_current) &&
              k_current->ne[2] == q->ne[1] && v_current->ne[2] == q->ne[1]));
     }

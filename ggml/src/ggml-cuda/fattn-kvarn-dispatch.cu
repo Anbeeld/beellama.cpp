@@ -1063,7 +1063,7 @@ static bool kvarn_split_supported(const ggml_cuda_fattn_kvarn_plan & plan, const
     return plan.k.groups_per_stream == plan.v.groups_per_stream && (!plan.k.read_indirect || plan.k.indices->ne[1] == 4) &&
             q->ne[3] == plan.n_stream && q->ne[1] <= 65535 && q->nb[0] == sizeof(float) &&
             mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && !dst->src[4] && !dst->src[5] &&
-            !dst->op_params[1] && !dst->op_params[2] &&
+            !dst->op_params[1] &&
             plan.k.stage->op == GGML_OP_KVARN_STORE && plan.v.stage->op == GGML_OP_KVARN_STORE &&
             plan.k.stage->op_params[11] == 1 && plan.v.stage->op_params[11] == 1 &&
             dst->src[10] == plan.k.stage->src[0] && dst->src[11] == plan.v.stage->src[0] &&
@@ -1236,7 +1236,7 @@ bool ggml_cuda_flash_attn_ext_kvarn(
         }
         ggml_cuda_fattn_kvarn_record_entry(entry_path);
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        if (ggml_cuda_kvarn_verify_direct(ctx, dst, plan)) {
+        if (!dst->op_params[2] && ggml_cuda_kvarn_verify_direct(ctx, dst, plan)) {
             return true;
         }
 #endif

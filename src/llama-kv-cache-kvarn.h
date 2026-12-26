@@ -297,6 +297,8 @@ public:
     // A QSA model's index cache mirrors the attention cells row for row, so the
     // compact read plan (which reorders rows by physical record) cannot be used.
     void set_indexer_mirror(bool value) { indexer_mirror = value; }
+    bool uses_physical_ring_indices() const { return split_store && indexer_mirror && !swa && n_stream == 1 && n_seq_max > 1; }
+    bool uses_stage_indices() const { return uses_compact_read_indices() || uses_physical_ring_indices(); }
     bool uses_compact_read_indices() const { return !indexer_mirror && !swa && n_stream == 1 && n_seq_max > 1; }
     bool uses_native_attention(int32_t il) const;
     bool has_qualified_dflash_mask() const;
@@ -395,5 +397,6 @@ private:
     std::vector<layer> layers;
     std::unordered_map<int32_t, int32_t> map_layer_ids;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    llama_context * owner = nullptr; // non-owning, set before the first decode
     llama_kv_cache::stream_copy_info pending_stream_copies;
 };

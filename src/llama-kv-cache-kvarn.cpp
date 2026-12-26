@@ -162,31 +162,37 @@ constexpr uint32_t KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE = 3;
 
 bool llama_kvarn_split_supported(const llama_model & model, bool offload, bool mapped, uint32_t ubatch) {
     const auto & hp = model.hparams;
-    if (hp.attn_soft_cap || hp.f_max_alibi_bias != 0 || ubatch > 65535 || hp.n_layer_kv_from_start >= 0) {
+    if (hp.f_max_alibi_bias != 0 || ubatch > 65535 ||
+            (hp.n_layer_kv_from_start >= 0 && uint32_t(hp.n_layer_kv_from_start) < hp.n_layer_all)) {
         return false;
     }
     for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
         if (!hp.has_kv(il) || hp.is_recr(il)) {
             continue;
         }
-        if (model.self_attention_uses_explicit_bias(il) || hp.n_embd_head_k(il) != hp.n_embd_head_v(il)) {
+        if (model.layers.at(il).attn_sinks || model.self_attention_uses_explicit_bias(il) || hp.n_embd_head_k(il) != hp.n_embd_head_v(il)) {
             return false;
         }
         const auto dev = offload ? model.dev_layer(il) : nullptr;
         if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
             continue;
         }
-        const auto reg = ggml_backend_dev_backend_reg(dev);
-        if (!reg || ggml_backend_dev_is_meta(dev)) {
+        const bool meta = ggml_backend_dev_is_meta(dev);
+        const size_t count = meta ? ggml_backend_meta_device_count(dev) : 1;
+        if (!count) {
             return false;
         }
-        const std::string name = ggml_backend_reg_name(reg);
-        if (name == "Vulkan" && !mapped && hp.n_embd_head_k(il) >= 128 && ubatch <= 65408 &&
-                llama_kvarn_backend_supports_native_ops(dev)) {
-            continue;
-        }
-        if (name != "CUDA" && name != "HIP") {
-            return false;
+        for (size_t i = 0; i < count; ++i) {
+            const auto rank = meta ? ggml_backend_meta_device_get(dev, i) : dev;
+            const auto reg = ggml_backend_dev_backend_reg(rank);
+            const std::string name = reg ? ggml_backend_reg_name(reg) : "";
+            if (name == "Vulkan" && !mapped && hp.n_embd_head_k(il) >= 128 && ubatch <= 65408 &&
+                    llama_kvarn_backend_supports_native_ops(rank)) {
+                continue;
+            }
+            if (name != "CUDA" && name != "HIP") {
+                return false;
+            }
         }
     }
     return true;
@@ -763,7 +769,7 @@ bool llama_kv_cache_kvarn_context::uses_shared_live_indices() const {
 }
 
 bool llama_kv_cache_kvarn_context::uses_materialization_indices() const {
-    return uses_compact_read_indices() || uses_shared_live_indices();
+    return uses_compact_read_indices() || cache->uses_physical_ring_indices() || uses_shared_live_indices();
 }
 
 const std::vector<int64_t> & llama_kv_cache_kvarn_context::compact_read_plan() const {
@@ -1106,7 +1112,7 @@ ggml_tensor * llama_kv_cache_kvarn_context::build_input_kvarn_mat_idxs(ggml_cont
     // materialization can locate each stream's live stage group.
     const uint32_t n_indices = cache->is_swa() ? get_n_kv()*cache->get_kv_n_stream() :
             (uses_shared_live_indices() ? cache->get_kv_n_stream() : get_n_kv());
-    const bool mapped = uses_compact_read_indices() && uses_split_store();
+    const bool mapped = cache->uses_stage_indices() && uses_split_store();
     ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_indices, mapped ? 4 : 1);
     ggml_set_input(res);
     ggml_set_name(res, cache->is_swa() ?
@@ -1125,8 +1131,17 @@ void llama_kv_cache_kvarn_context::set_input_kvarn_mat_idxs(ggml_tensor * dst, c
         return;
     }
 
-    if (uses_compact_read_indices()) {
-        const auto & plan = compact_read_plan();
+    if (uses_compact_read_indices() || cache->uses_physical_ring_indices()) {
+        // QSA masks address physical cells. Keep holes in place while supplying
+        // the logical positions and stage slots needed by a shared ring.
+        std::vector<int64_t> physical;
+        if (cache->uses_physical_ring_indices()) {
+            physical.resize(get_n_kv());
+            for (size_t i = 0; i < physical.size(); ++i) {
+                physical[i] = i;
+            }
+        }
+        const auto & plan = cache->uses_physical_ring_indices() ? physical : compact_read_plan();
         GGML_ASSERT(plan.size() == size_t(dst->ne[0]));
         const auto * metadata = cache->get_metadata_cache();
         int64_t * data = static_cast<int64_t *>(dst->data);
@@ -1244,7 +1259,7 @@ void llama_kv_cache_kvarn_context::set_input_k_idxs(ggml_tensor * dst, const lla
         return;
     }
     base()->set_input_k_idxs(dst, ubatch);
-    if (cache->uses_compact_read_indices()) {
+    if (cache->uses_stage_indices()) {
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
         const auto & sinfo = current_sinfo();
         GGML_ASSERT(sinfo.n_stream() == 1 && !sinfo.stage_slots.empty() &&
@@ -1263,7 +1278,7 @@ void llama_kv_cache_kvarn_context::set_input_v_idxs(ggml_tensor * dst, const lla
         return;
     }
     base()->set_input_v_idxs(dst, ubatch);
-    if (cache->uses_compact_read_indices()) {
+    if (cache->uses_stage_indices()) {
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
         const auto & sinfo = current_sinfo();
         GGML_ASSERT(sinfo.n_stream() == 1 && !sinfo.stage_slots.empty() &&
@@ -1299,7 +1314,7 @@ void llama_kv_cache_kvarn_context::set_input_k_idxs_backend(ggml_tensor * dst, c
         ggml_backend_tensor_set(dst, data.data(), 0, data.size() * sizeof(int64_t));
         return;
     }
-    if (cache->uses_compact_read_indices()) {
+    if (cache->uses_stage_indices()) {
         const auto & sinfo = current_sinfo();
         GGML_ASSERT(sinfo.n_stream() == 1 && !sinfo.stage_slots.empty() &&
                 sinfo.stage_slots[0].size() == ubatch->n_tokens);
@@ -1327,7 +1342,7 @@ void llama_kv_cache_kvarn_context::set_input_v_idxs_backend(ggml_tensor * dst, c
         ggml_backend_tensor_set(dst, data.data(), 0, data.size() * sizeof(int64_t));
         return;
     }
-    if (cache->uses_compact_read_indices()) {
+    if (cache->uses_stage_indices()) {
         const auto & sinfo = current_sinfo();
         GGML_ASSERT(sinfo.n_stream() == 1 && !sinfo.stage_slots.empty() &&
                 sinfo.stage_slots[0].size() == ubatch->n_tokens);
@@ -1946,6 +1961,9 @@ llama_memory_context_ptr llama_kv_cache_kvarn::init_full() {
 }
 
 llama_memory_context_ptr llama_kv_cache_kvarn::init_update(llama_context * lctx, bool optimize) {
+    if (lctx) {
+        owner = lctx;
+    }
     return std::make_unique<llama_kv_cache_kvarn_context>(this, metadata->init_update(lctx, optimize), lctx);
 }
 
@@ -2236,6 +2254,12 @@ bool llama_kv_cache_kvarn::apply_pending_stream_copies(llama_context * lctx) {
     }
 
     GGML_ASSERT(pending_stream_copies.ssrc.size() == pending_stream_copies.sdst.size());
+    // Chained seq_cp/seq_rm calls flush outside memory_update. Fence the
+    // producer on its owning scheduler even in that case. The backend copy
+    // APIs below are synchronous, including their batched CUDA stream.
+    if (!lctx) {
+        lctx = owner;
+    }
     if (lctx) {
         llama_synchronize(lctx);
     }
@@ -2252,18 +2276,35 @@ bool llama_kv_cache_kvarn::apply_pending_stream_copies(llama_context * lctx) {
             if (!tensor || n_tail_copy == 0) {
                 continue;
             }
-            const size_t row_size = ggml_row_size(tensor->type, tensor->ne[0]);
-            std::vector<uint8_t> rows(n_tail_copy*row_size);
-            for (size_t i = 0; i < n_tail_copy; ++i) {
-                const int32_t slot = pending_stream_copies.tail_src_slots[i];
-                GGML_ASSERT(slot >= 0 && int64_t(slot) < tensor->ne[1]);
-                ggml_backend_tensor_get(tensor, rows.data() + i*row_size, size_t(slot)*row_size, row_size);
+            // prepare_seq_cp only copies between distinct per-sequence arenas.
+            // Logical ranges may overlap, but no destination can alias a source.
+            const auto & src = pending_stream_copies.tail_src_slots;
+            const auto & dst = pending_stream_copies.tail_dst_slots;
+            std::vector<ggml_tensor> views;
+            views.reserve(2*n_tail_copy);
+            std::vector<const ggml_tensor *> from;
+            std::vector<ggml_tensor *> to;
+            const auto span = [&](int32_t slot, size_t count) {
+                GGML_ASSERT(slot >= 0 && size_t(slot) + count <= size_t(tensor->ne[1]));
+                views.push_back(*tensor);
+                auto & view = views.back();
+                view.view_src = tensor;
+                view.view_offs = size_t(slot)*tensor->nb[1];
+                view.data = (char *) tensor->data + view.view_offs;
+                view.ne[1] = count;
+                view.nb[2] = view.nb[3] = count*tensor->nb[1];
+                return &view;
+            };
+            for (size_t i = 0; i < n_tail_copy;) {
+                size_t end = i + 1;
+                while (end < n_tail_copy && src[end] == src[end-1] + 1 && dst[end] == dst[end-1] + 1) {
+                    ++end;
+                }
+                from.push_back(span(src[i], end - i));
+                to.push_back(span(dst[i], end - i));
+                i = end;
             }
-            for (size_t i = 0; i < n_tail_copy; ++i) {
-                const int32_t slot = pending_stream_copies.tail_dst_slots[i];
-                GGML_ASSERT(slot >= 0 && int64_t(slot) < tensor->ne[1]);
-                ggml_backend_tensor_set(tensor, rows.data() + i*row_size, size_t(slot)*row_size, row_size);
-            }
+            ggml_backend_tensor_copy_n(from.data(), to.data(), from.size());
         }
     }
 
@@ -2487,7 +2528,7 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
         // Compact reads use allocator-owned slots. The fixed layout must also
         // preserve the previous group's F16 rows: suffix rollback can reopen a
         // sealed group, and attention/re-sealing then need its exact prefix.
-        const bool explicit_stage = !swa && uses_compact_read_indices();
+        const bool explicit_stage = !swa && uses_stage_indices();
         if (explicit_stage) {
             for (const uint32_t cell : source_cells) {
                 if (metadata->allocation_cell_stage_slot(cell) >= 0) {
@@ -2922,7 +2963,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
         std::vector<uint32_t> staged_groups;
         // Mirror both the allocator-owned compact stage and the fixed layout's
         // live/previous rollback window, including rows of sealed groups.
-        const bool explicit_stage = !swa && uses_compact_read_indices();
+        const bool explicit_stage = !swa && uses_stage_indices();
         if (explicit_stage) {
             for (const uint32_t cell : destination_cells) {
                 if (metadata_prepared->allocation_cell_stage_slot(cell) >= 0) {
@@ -3278,7 +3319,7 @@ ggml_tensor * llama_kv_cache_kvarn::store(
     result->op_params[8] = int32_t(tail_groups);
     result->op_params[11] = split_store ? 1 : 0;
     result->op_params[12] = int32_t(exact_tail_tokens);
-    result->op_params[14] = uses_compact_read_indices();
+    result->op_params[14] = uses_stage_indices();
     result->op_params[9] = 1; // commit every completed record before it leaves the live workspace
     return result;
 }
