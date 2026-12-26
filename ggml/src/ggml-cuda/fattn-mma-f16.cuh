@@ -1391,20 +1391,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     half  * tile_mask = (half *) (nstages > 1 ? tile_V + nbatch_fa * stride_tile_V : tile_V + nbatch_fa * stride_tile_KV_max);
     half * kvarn_smem = tile_mask + ncols1 * (nbatch_fa + 8);
 
-    constexpr bool cache_kvarn_record_axes =
-        type_K == GGML_CUDA_FATTN_KVARN_TYPE && type_V == GGML_CUDA_FATTN_KVARN_TYPE;
-    if constexpr (cache_kvarn_record_axes) {
-        static_assert(DKQ == DV, "rotated KVarN K/V axes require matching attention head dimensions");
-        constexpr int axis_tag_count = 2 * (DKQ / GGML_CUDA_FATTN_KVARN_DIM);
-        int * axis_group_tags = (int *) (kvarn_smem + 6 * DKQ);
-        if (threadIdx.x == 0 && threadIdx.y == 0) {
-            for (int i = 0; i < axis_tag_count; ++i) {
-                axis_group_tags[i] = -1;
-            }
-        }
-        __syncthreads();
-    }
-
     T_B_KQ    Q_B[(Q_in_reg ? DKQp/(2*T_B_KQ::J) : 1)];
 #if defined(TURING_MMA_AVAILABLE)
     T_C_VKQ VKQ_C[cols_per_warp == 8 ? DVp/T_C_VKQ::I : DVp/(2*T_C_VKQ::J)];
@@ -1488,6 +1474,22 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     }
 
     __syncthreads();
+
+    // Register-resident Q can temporarily overlap the KVarN axis tags.
+    // Initialize them after loading Q so padded zeros cannot mimic record 0.
+    constexpr bool cache_kvarn_record_axes =
+        type_K == GGML_CUDA_FATTN_KVARN_TYPE && type_V == GGML_CUDA_FATTN_KVARN_TYPE;
+    if constexpr (cache_kvarn_record_axes) {
+        static_assert(DKQ == DV, "rotated KVarN K/V axes require matching attention head dimensions");
+        constexpr int axis_tag_count = 2 * (DKQ / GGML_CUDA_FATTN_KVARN_DIM);
+        int * axis_group_tags = (int *) (kvarn_smem + 6 * DKQ);
+        if (threadIdx.x == 0 && threadIdx.y == 0) {
+            for (int i = 0; i < axis_tag_count; ++i) {
+                axis_group_tags[i] = -1;
+            }
+        }
+        __syncthreads();
+    }
 
     // Zero the pad columns of the K/V tiles once, the tile loads only write the first DKQ/2 (DV/2) half2 of a row.
     // Done after Q_B is loaded because tile_K may alias tile_Q.

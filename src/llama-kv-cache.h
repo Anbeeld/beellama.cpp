@@ -515,7 +515,7 @@ private:
     // independent cursor per logical sequence and select new groups whose
     // stage slot is not occupied by another live frontier.
     std::vector<uint32_t> allocation_seq_heads;
-    std::vector<int32_t> allocation_group_stage_slots;
+    std::vector<int32_t> allocation_group_stage_slots; // Zero-based slots, -1 for unstaged groups.
     uint32_t state_remap_group_size = 1;
     std::vector<std::pair<uint32_t, uint32_t>> state_cell_remap;
     uint32_t tail_write_levels = 0;

@@ -392,7 +392,7 @@ struct common_params_speculative_draft {
         /*.swa_value_bits      =*/ 0,
         /*.group               =*/ 128,
         /*.sinkhorn_iters      =*/ 16,
-        /*.sink_tokens         =*/ 128,
+        /*.sink_tokens         =*/ 0,
         /*.window_chunk        =*/ 2048,
         /*.fail_if_unsupported =*/ true,
     };
@@ -717,7 +717,7 @@ struct common_params {
         /*.swa_value_bits      =*/ 0,
         /*.group               =*/ 128,
         /*.sinkhorn_iters      =*/ 16,
-        /*.sink_tokens         =*/ 128,
+        /*.sink_tokens         =*/ 0,
         /*.window_chunk        =*/ 0,
         /*.fail_if_unsupported =*/ true,
     };

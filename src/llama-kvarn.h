@@ -226,9 +226,7 @@ bool llama_kvarn_reconcile_stage_slots(
         std::vector<int32_t> & group_slots);
 
 // Selects the most recent physical groups for every logical sequence from a
-// flat [sequence][group] matrix of maximum logical positions. Group zero
-// participates in recency selection but has a permanent stage slot, so it is
-// omitted from the returned assignable group set.
+// flat [sequence][group] matrix of maximum logical positions.
 std::vector<uint32_t> llama_kvarn_live_stage_groups(
         const std::vector<llama_pos> & latest_by_seq_group,
         uint32_t n_seq,
@@ -236,9 +234,8 @@ std::vector<uint32_t> llama_kvarn_live_stage_groups(
         uint32_t retained_per_seq);
 
 // Non-SWA groups whose live rows exist only in the F16 stage of a stream with
-// the fixed per-stream stage layout. Eager stores seal a group > 0 into its
-// record when the group's final cell is written; group 0 is the permanent
-// attention sink and is never sealed. `cells` are stream-local cell indices.
+// the fixed per-stream stage layout. Eager stores seal each group into its
+// record on the final cell. `cells` are stream-local cell indices.
 std::vector<uint32_t> llama_kvarn_stage_only_groups(const std::vector<uint32_t> & cells);
 
 std::vector<llama_kvarn_state_stage_cell> llama_kvarn_select_state_stage_cells(

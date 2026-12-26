@@ -7157,7 +7157,7 @@ struct ggml_tensor * ggml_kvarn_store(
     // op_params[8] carries tail_groups; default keeps legacy stage-1 behavior.
     ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_HEAD_SLICES, 1);
     ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_STAGE_GROUPS, stage_groups);
-    ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_TAIL_GROUPS, stage_groups - 1);
+    ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_TAIL_GROUPS, stage_groups);
     ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_EAGER_RECORDS, 0);
     return result;
 }
@@ -7205,7 +7205,7 @@ struct ggml_tensor * ggml_kvarn_view(
     ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_STAGE_GROUPS, stage_groups);
     int tail_groups = ggml_get_op_params_i32(stage_after_store, GGML_KVARN_OP_PARAM_TAIL_GROUPS);
     if (tail_groups <= 0) {
-        tail_groups = stage_groups - 1;
+        tail_groups = stage_groups;
     }
     ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_TAIL_GROUPS, tail_groups);
     ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_EAGER_RECORDS,
@@ -7256,7 +7256,7 @@ struct ggml_tensor * ggml_kvarn_materialize(
     ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_STAGE_GROUPS, stage_groups);
     int tail_groups = ggml_get_op_params_i32(stage_after_store, GGML_KVARN_OP_PARAM_TAIL_GROUPS);
     ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_TAIL_GROUPS,
-            tail_groups > 0 ? tail_groups : stage_groups - 1);
+            tail_groups > 0 ? tail_groups : stage_groups);
     ggml_set_op_params_i32(result, GGML_KVARN_OP_PARAM_EAGER_RECORDS,
             ggml_get_op_params_i32(stage_after_store, GGML_KVARN_OP_PARAM_EAGER_RECORDS));
     return result;

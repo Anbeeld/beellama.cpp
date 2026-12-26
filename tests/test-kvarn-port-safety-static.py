@@ -204,6 +204,8 @@ STATE_TEST = (ROOT / "tests/test-save-load-state.cpp").read_text(encoding="utf-8
 state_version = int(re.search(r"KVAR_N_STATE_VERSION\s*=\s*(\d+);", STATE).group(1))
 expected_version = int(re.search(r"version != (\d+)\)", STATE_TEST).group(1))
 unsupported_version = int(re.search(r"unsupported_version = (\d+);", STATE_TEST).group(1))
+assert state_version == 18 and "KVAR_N_STATE_VERSION_MIN = 18;" in STATE
+assert "legacy_version = 17;" in STATE_TEST and "rejects_field(1, legacy_version)" in STATE_TEST
 assert expected_version == state_version, \
     f"KVarN state test expects v{expected_version}, production writes v{state_version}"
 assert unsupported_version == state_version + 1, \

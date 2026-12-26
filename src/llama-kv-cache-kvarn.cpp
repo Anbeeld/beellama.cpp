@@ -151,9 +151,11 @@ constexpr uint32_t KVAR_N_STATE_MAGIC = 0x4e52564b; // "KVRN"
 // rotated-domain. Older states are rejected because their staged V rows may
 // otherwise be restored in the wrong domain. Version 5 added stage_groups
 // validation. Version 10 rejects states with the pre-dedup SWA record-ring layout.
-constexpr uint32_t KVAR_N_STATE_VERSION_MIN = 12;
 // Version 17 also retains sealed compact stage rows needed by suffix rollback.
-constexpr uint32_t KVAR_N_STATE_VERSION = 17;
+// Version 18 seals group zero and identifies the packed record layout explicitly.
+constexpr uint32_t KVAR_N_STATE_VERSION_MIN = 18;
+constexpr uint32_t KVAR_N_STATE_VERSION = 18;
+constexpr uint32_t KVAR_N_RECORD_VERSION = 1;
 constexpr uint32_t KVAR_N_STATE_RECORDS_FULL = 0;
 constexpr uint32_t KVAR_N_STATE_STAGE_ONLY_PARTIAL = 1;
 constexpr uint32_t KVAR_N_STATE_RECORDS_SELECTIVE = 2;
@@ -1376,12 +1378,10 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
     n_seq_max(n_seq_max),
     kv_size(kv_size),
     // Dynamic staging: size the lossless F16 ring from position semantics.
-    // Non-SWA keeps a permanent sink slot plus the scheduler-span tail. SWA has
-    // no sink, so every stage slot is part of the local tail.
     tail_groups(kvarn_stage_tail_groups(
         n_batch, n_ubatch, n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE,
         unified ? n_seq_max : 1u)),
-    stage_groups((n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) ? tail_groups : tail_groups + 1u),
+    stage_groups(tail_groups),
     swa(n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE),
     // SWA: the metadata window may span one more 128-token tile than its nominal
     // size, and a batched prefill needs the union of every row's sliding window.
@@ -2345,24 +2345,25 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
                 (!swa && n_stream == 1 ? KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE :
                     KVAR_N_STATE_RECORDS_FULL));
     io.write(&state_kind, sizeof(state_kind));
-    // Record both stage and workspace depth so SWA no-sink stages and
-    // non-SWA sink stages cannot be restored into each other's layout.
     io.write(&stage_groups, sizeof(stage_groups));
     io.write(&tail_groups, sizeof(tail_groups));
     const uint32_t has_exact_tail = exact_tail_tokens > 0 ? 1u : 0u;
     const int32_t state_exact_type = int32_t(exact_tail_type);
+    io.write(&KVAR_N_RECORD_VERSION, sizeof(KVAR_N_RECORD_VERSION));
+    io.write(&params.key_bits, sizeof(params.key_bits));
+    io.write(&params.value_bits, sizeof(params.value_bits));
+    io.write(&params.sinkhorn_iters, sizeof(params.sinkhorn_iters));
+    io.write(&exact_tail_tokens_requested, sizeof(exact_tail_tokens_requested));
+    for (const auto & layer : layers) {
+        io.write(&layer.il, sizeof(layer.il));
+        io.write(&layer.n_head_kv, sizeof(layer.n_head_kv));
+        io.write(&layer.head_dim_k, sizeof(layer.head_dim_k));
+        io.write(&layer.head_dim_v, sizeof(layer.head_dim_v));
+    }
+    io.write(&has_exact_tail, sizeof(has_exact_tail));
+    io.write(&exact_tail_tokens, sizeof(exact_tail_tokens));
+    io.write(&state_exact_type, sizeof(state_exact_type));
     if (io.layout_only()) {
-        io.write(&params.key_bits, sizeof(params.key_bits));
-        io.write(&params.value_bits, sizeof(params.value_bits));
-        io.write(&params.sink_tokens, sizeof(params.sink_tokens));
-        io.write(&exact_tail_tokens, sizeof(exact_tail_tokens));
-        io.write(&state_exact_type, sizeof(state_exact_type));
-        for (const auto & layer : layers) {
-            io.write(&layer.il, sizeof(layer.il));
-            io.write(&layer.n_head_kv, sizeof(layer.n_head_kv));
-            io.write(&layer.head_dim_k, sizeof(layer.head_dim_k));
-            io.write(&layer.head_dim_v, sizeof(layer.head_dim_v));
-        }
         return;
     }
 
@@ -2379,9 +2380,6 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
     }
     const auto exact_payload_runs = llama_kv_tail_contiguous_slot_runs(exact_payload_slots);
     const bool on_device = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0;
-    io.write(&has_exact_tail, sizeof(has_exact_tail));
-    io.write(&exact_tail_tokens, sizeof(exact_tail_tokens));
-    io.write(&state_exact_type, sizeof(state_exact_type));
     io.write(&n_exact_payloads, sizeof(n_exact_payloads));
 
     // n_groups_used is single-valued across all saved streams. This is correct
@@ -2458,9 +2456,10 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
     }
     const uint32_t n_selective_stage_cells = uint32_t(selective_stage_cells.size());
     io.write(&n_selective_stage_cells, sizeof(n_selective_stage_cells));
+    // Payloads follow source-cell order. Physical slots are local to the
+    // allocator and can change when another sequence releases a group.
     for (const auto & cell : selective_stage_cells) {
         io.write(&cell.source_cell, sizeof(cell.source_cell));
-        io.write(&cell.stage_row, sizeof(cell.stage_row));
     }
 
     std::vector<uint32_t> selective_record_groups;
@@ -2656,16 +2655,16 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     uint32_t n_layers;
     io.read(&magic, sizeof(magic));
     io.read(&version, sizeof(version));
+    if (magic == KVAR_N_STATE_MAGIC && version < KVAR_N_STATE_VERSION_MIN) {
+        throw std::runtime_error(format(
+            "incompatible KVarN cache state v%u: legacy states lack a sealed group-0 record; "
+            "rebuild the prompt cache with this build (v18)", version));
+    }
     io.read(&type, sizeof(type));
     io.read(&n_layers, sizeof(n_layers));
-    if (magic != KVAR_N_STATE_MAGIC || version > KVAR_N_STATE_VERSION ||
+    if (magic != KVAR_N_STATE_MAGIC || version != KVAR_N_STATE_VERSION ||
         type != params.type || n_layers != layers.size()) {
         throw std::runtime_error("incompatible KVarN cache state");
-    }
-    if (version < KVAR_N_STATE_VERSION_MIN) {
-        throw std::runtime_error(
-            "incompatible KVarN cache state version 11: canonical exact-tail payloads are absent; "
-            "re-save the prompt cache with this build");
     }
 
     uint32_t n_saved_streams;
@@ -2690,15 +2689,9 @@ void llama_kv_cache_kvarn::state_read_sinfo(
             state_kind != KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE) {
         throw std::runtime_error("invalid KVarN cache state kind");
     }
-    if (state_kind == KVAR_N_STATE_RECORDS_SELECTIVE && version < 15) {
-        throw std::runtime_error("KVarN selective record state predates its format version");
-    }
-    if (state_kind == KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE && version < 16) {
-        throw std::runtime_error("KVarN remappable full state predates its format version");
-    }
 
     // Full unified non-SWA state stores only live stage rows and remaps them by
-    // source cell. Older and SWA layouts still require identical stage depth.
+    // source cell. Other layouts still require identical stage depth.
     uint32_t saved_stage_groups;
     uint32_t saved_tail_groups;
     io.read(&saved_stage_groups, sizeof(saved_stage_groups));
@@ -2708,7 +2701,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     }
     const bool remappable_full_stage = state_kind == KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE;
     if (remappable_full_stage) {
-        if (swa || saved_tail_groups != saved_stage_groups - 1u) {
+        if (swa || saved_tail_groups != saved_stage_groups) {
             throw std::runtime_error("invalid remappable KVarN full-state stage layout");
         }
     } else if (saved_stage_groups != stage_groups) {
@@ -2722,6 +2715,25 @@ void llama_kv_cache_kvarn::state_read_sinfo(
             "KVarN cache tail depth mismatch: state has %u tail groups, cache has %u; "
             "re-save the prompt cache with this build",
             saved_tail_groups, tail_groups));
+    }
+
+    const auto check_field = [&](auto expected, const char * name) {
+        decltype(expected) saved;
+        io.read(&saved, sizeof(saved));
+        if (saved != expected) {
+            throw std::runtime_error(format("KVarN cache state %s mismatch", name));
+        }
+    };
+    check_field(KVAR_N_RECORD_VERSION, "record_version");
+    check_field(params.key_bits, "k_bits");
+    check_field(params.value_bits, "v_bits");
+    check_field(params.sinkhorn_iters, "sinkhorn_iters");
+    check_field(exact_tail_tokens_requested, "requested tail_tokens");
+    for (const auto & layer : layers) {
+        check_field(layer.il, "layer index");
+        check_field(layer.n_head_kv, "n_head_kv");
+        check_field(layer.head_dim_k, "head_dim_k");
+        check_field(layer.head_dim_v, "head_dim_v");
     }
 
     uint32_t has_exact_tail;
@@ -2766,22 +2778,17 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     llama_pos saved_pos_max;
     io.read(&saved_pos_max, sizeof(saved_pos_max));
 
-    std::vector<llama_kvarn_state_stage_cell> selective_stage_cells;
-    if (version >= 14) {
-        uint32_t n_selective_stage_cells;
-        io.read(&n_selective_stage_cells, sizeof(n_selective_stage_cells));
-        if (n_selective_stage_cells > uint64_t(saved_stage_groups)*KVAR_N_GROUP) {
-            throw std::runtime_error("invalid KVarN selective stage row count");
-        }
-        selective_stage_cells.resize(n_selective_stage_cells);
+    uint32_t n_selective_stage_cells;
+    io.read(&n_selective_stage_cells, sizeof(n_selective_stage_cells));
+    if (n_selective_stage_cells > uint64_t(saved_stage_groups)*KVAR_N_GROUP) {
+        throw std::runtime_error("invalid KVarN selective stage row count");
+    }
+    std::vector<uint32_t> selective_stage_cells(n_selective_stage_cells);
+    {
         std::set<uint32_t> source_cells;
-        std::set<uint32_t> stage_rows;
-        for (auto & cell : selective_stage_cells) {
-            io.read(&cell.source_cell, sizeof(cell.source_cell));
-            io.read(&cell.stage_row, sizeof(cell.stage_row));
-            if (uint64_t(cell.stage_row) >= uint64_t(saved_stage_groups)*KVAR_N_GROUP ||
-                    !source_cells.insert(cell.source_cell).second ||
-                    !stage_rows.insert(cell.stage_row).second) {
+        for (uint32_t & cell : selective_stage_cells) {
+            io.read(&cell, sizeof(cell));
+            if (!source_cells.insert(cell).second) {
                 throw std::runtime_error("invalid KVarN selective stage cell mapping");
             }
         }
@@ -2861,8 +2868,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
         const bool explicit_stage = !swa && uses_compact_read_indices();
         if (explicit_stage) {
             for (const uint32_t cell : destination_cells) {
-                if (version >= 17 ? metadata_prepared->allocation_cell_stage_slot(cell) >= 0 :
-                        metadata_prepared->allocation_cell_uses_stage(cell)) {
+                if (metadata_prepared->allocation_cell_stage_slot(cell) >= 0) {
                     staged_groups.push_back(cell/KVAR_N_GROUP);
                 }
             }
@@ -2882,13 +2888,13 @@ void llama_kv_cache_kvarn::state_read_sinfo(
         for (const auto & cell : desired) {
             desired_stage_rows.emplace(cell.source_cell, cell.stage_row);
         }
-        for (const auto & saved : selective_stage_cells) {
-            const auto remapped = state_cell_remap.find(saved.source_cell);
+        for (const uint32_t saved : selective_stage_cells) {
+            const auto remapped = state_cell_remap.find(saved);
             const uint32_t destination_cell = remapped != state_cell_remap.end() ?
-                    remapped->second : saved.source_cell;
+                    remapped->second : saved;
             const auto desired_row = desired_stage_rows.find(destination_cell);
             if (desired_row != desired_stage_rows.end()) {
-                install_stage_rows.emplace(saved.source_cell, desired_row->second);
+                install_stage_rows.emplace(saved, desired_row->second);
             }
         }
         if (install_stage_rows.size() != desired_stage_rows.size()) {
@@ -2980,14 +2986,14 @@ void llama_kv_cache_kvarn::state_read_sinfo(
                     state_kind == KVAR_N_STATE_RECORDS_SELECTIVE ||
                     state_kind == KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE) && version >= 14) {
                 const auto read_selective_row = [&](ggml_tensor * tensor,
-                                                     const llama_kvarn_state_stage_cell & cell) {
+                                                     uint32_t cell) {
                     const size_t row_size = tensor->nb[2];
                     uint64_t saved_size;
                     io.read(&saved_size, sizeof(saved_size));
                     if (saved_size != row_size) {
                         throw std::runtime_error("mismatched KVarN selective stage row size");
                     }
-                    const auto desired = install_stage_rows.find(cell.source_cell);
+                    const auto desired = install_stage_rows.find(cell);
                     const bool install = desired != install_stage_rows.end();
                     const size_t offset = install ? size_t(desired->second)*row_size : 0;
                     if (on_device) {
@@ -3004,7 +3010,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
                     }
                     selective_stage_bytes += install ? row_size : 0;
                 };
-                for (const auto & cell : selective_stage_cells) {
+                for (const uint32_t cell : selective_stage_cells) {
                     read_selective_row(layer.k_stage_stream[stream_dst], cell);
                     read_selective_row(layer.v_stage_stream[stream_dst], cell);
                 }
@@ -3041,7 +3047,6 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     auto prepared_owner = std::make_shared<std::unique_ptr<llama_kv_cache>>(std::move(metadata_prepared));
     const size_t exact_destination_runs = kvarn_exact_tail_destination_runs(exact_destinations);
     const char * log_function = __func__;
-    const uint32_t n_selective_stage_cells = uint32_t(selective_stage_cells.size());
     io.on_commit([this, prepared_owner, state_kind, version, n_exact_payloads,
                   n_selective_stage_cells, selective_stage_bytes,
                   log_function,

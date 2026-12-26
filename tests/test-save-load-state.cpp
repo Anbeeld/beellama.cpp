@@ -891,26 +891,38 @@ static bool test_kvarn_partial_checkpoint_history(
     if (kvarn_frame != std::string::npos) {
         std::memcpy(&version, checkpoint_b.data() + kvarn_frame + sizeof(uint32_t), sizeof(version));
     }
-    if (kvarn_frame == std::string::npos || version != 17) {
-        LOG_ERR("%s: expected KVarN partial checkpoint format v17, found v%u\n", __func__, version);
+    if (kvarn_frame == std::string::npos || version != 18) {
+        LOG_ERR("%s: expected KVarN partial checkpoint format v18, found v%u\n", __func__, version);
         return false;
     }
 
-    auto corrupt = checkpoint_b;
-    const uint32_t unsupported_version = 18;
-    std::memcpy(corrupt.data() + kvarn_frame + sizeof(uint32_t), &unsupported_version, sizeof(unsupported_version));
-    std::unique_ptr<llama_state_seq_restore_plan, decltype(&llama_state_seq_restore_plan_free)> corrupt_plan(
-            llama_state_seq_prepare_data_ext(
-                    context.get(), corrupt.data(), corrupt.size(), 0, partial_flags),
-            llama_state_seq_restore_plan_free);
-    if (corrupt_plan) {
-        LOG_ERR("%s: corrupt KVarN v17 frame produced a restore plan\n", __func__);
+    const uint32_t unsupported_version = 19;
+    const uint32_t legacy_version = 17;
+    const auto rejects_field = [&](size_t offset, uint32_t value) {
+        auto corrupt = checkpoint_b;
+        const size_t pos = kvarn_frame + offset*sizeof(uint32_t);
+        if (pos + sizeof(value) > corrupt.size()) {
+            return false;
+        }
+        std::memcpy(corrupt.data() + pos, &value, sizeof(value));
+        std::unique_ptr<llama_state_seq_restore_plan, decltype(&llama_state_seq_restore_plan_free)> corrupt_plan(
+                llama_state_seq_prepare_data_ext(
+                        context.get(), corrupt.data(), corrupt.size(), 0, partial_flags),
+                llama_state_seq_restore_plan_free);
+        return !corrupt_plan && llama_state_seq_set_data_ext(
+                context.get(), corrupt.data(), corrupt.size(), 0, partial_flags) == 0;
+    };
+    if (!rejects_field(1, legacy_version) || !rejects_field(1, unsupported_version)) {
+        LOG_ERR("%s: incompatible KVarN version was accepted\n", __func__);
         return false;
     }
-    if (llama_state_seq_set_data_ext(
-            context.get(), corrupt.data(), corrupt.size(), 0, partial_flags) != 0) {
-        LOG_ERR("%s: corrupt KVarN v15 frame was accepted\n", __func__);
-        return false;
+    // A single-stream frame has nine words through tail_groups. Corrupt the
+    // record version, K/V bits, iterations, requested tail and first K/V widths.
+    for (size_t offset : { 9u, 10u, 11u, 12u, 13u, 16u, 17u }) {
+        if (!rejects_field(offset, UINT32_MAX)) {
+            LOG_ERR("%s: incompatible KVarN header word %zu was accepted\n", __func__, offset);
+            return false;
+        }
     }
     if (llama_memory_seq_pos_max(llama_get_memory(context.get()), 0) != live_past - 1) {
         LOG_ERR("%s: rejected KVarN frame changed live metadata\n", __func__);
@@ -1037,7 +1049,7 @@ static bool test_kvarn_partial_checkpoint_history(
         LOG(" %.3f", time_ms);
     }
     LOG("\n");
-    LOG("\nPASS: KVarN v17 host partial checkpoints are transactional with a live body anchor\n");
+    LOG("\nPASS: KVarN v18 host partial checkpoints are transactional with a live body anchor\n");
     return true;
 }
 

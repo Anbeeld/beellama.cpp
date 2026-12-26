@@ -9999,7 +9999,7 @@ static void ggml_vk_kvarn_store(ggml_backend_vk_context * ctx, vk_context& subct
     const bool swa = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_STORE_SWA) != 0;
     const int stage_groups = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_STAGE_GROUPS);
     const int tail_groups_param = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_TAIL_GROUPS);
-    const int tail_groups = tail_groups_param > 0 ? tail_groups_param : stage_groups - 1;
+    const int tail_groups = tail_groups_param > 0 ? tail_groups_param : stage_groups;
     const bool eager_records = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_EAGER_RECORDS) != 0;
     GGML_ASSERT(ggml_vk_kvarn_valid_bits(bits));
     GGML_ASSERT(head_slices == 1 || head_slices == 2 || head_slices == 4);
@@ -10197,7 +10197,7 @@ static void ggml_vk_kvarn_materialize(ggml_backend_vk_context * ctx, vk_context&
     const bool swa = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_MAT_SWA) != 0;
     const int stage_groups = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_STAGE_GROUPS);
     const int tail_groups_param = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_TAIL_GROUPS);
-    const int tail_groups = tail_groups_param > 0 ? tail_groups_param : stage_groups - 1;
+    const int tail_groups = tail_groups_param > 0 ? tail_groups_param : stage_groups;
     const bool eager_records = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_EAGER_RECORDS) != 0;
     const bool read_indirect = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_READ_INDIRECT) != 0;
     GGML_ASSERT(ggml_vk_kvarn_valid_bits(bits) && stage_groups >= 2);
@@ -12059,7 +12059,7 @@ static bool ggml_vk_kvarn_attn_parse_side(
     const int stage_groups = ggml_get_op_params_i32(view, 7);
     const int tail_groups_param = ggml_get_op_params_i32(view, 8);
     const int tail_groups = tail_groups_param > 0 ?
-        tail_groups_param : stage_groups - 1;
+        tail_groups_param : stage_groups;
     const bool valid_bits = bits == 2 || bits == 3 || bits == 4 ||
         bits == 5 || bits == 6 || bits == 8;
     const ggml_tensor * records = view->src[0];

@@ -62,9 +62,7 @@ ggml_cuda_fattn_kvarn_vec_resolve(
     if (from_stage) {
         ref.source = GGML_CUDA_FATTN_KVARN_VEC_STAGE;
         const int stage_base = desc.stream * GGML_CUDA_FATTN_KVARN_DIM * desc.stage_groups;
-        ref.stage_pos = stage_base + (group == 0 ? ref.pos :
-            GGML_CUDA_FATTN_KVARN_DIM +
-            ((group - 1) % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + ref.pos);
+        ref.stage_pos = stage_base + (group % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + ref.pos;
     } else if (ggml_cuda_fattn_kvarn_group_from_record(desc, group)) {
         ref.source = GGML_CUDA_FATTN_KVARN_VEC_RECORD;
         ref.record_group = desc.stream * desc.groups_per_stream + group;

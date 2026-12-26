@@ -2621,9 +2621,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     }
                 }
             };
-            scan_live_group(0);
-            for (uint32_t group = 1; group < n_groups; ++group) {
-                if (stage_slots[group] > 0) {
+            for (uint32_t group = 0; group < n_groups; ++group) {
+                if (stage_slots[group] >= 0) {
                     scan_live_group(group);
                 }
             }
@@ -2646,7 +2645,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     append_fast = false;
                     break;
                 }
-                const int32_t slot = group == 0 ? 0 : stage_slots[group];
+                const int32_t slot = stage_slots[group];
                 if (slot < 0) {
                     append_fast = false;
                     break;
@@ -2753,7 +2752,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     }
                     continue;
                 }
-                const int32_t slot = group == 0 ? 0 : candidate_slots[group];
+                const int32_t slot = candidate_slots[group];
                 if (slot < 0) {
                     continue;
                 }
@@ -3038,10 +3037,8 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 GGML_ASSERT(sinfo.stage_slots[s].size() == sinfo.idxs[s].size());
                 const uint32_t group = idx/allocation_group_size;
                 const uint32_t slot = sinfo.stage_slots[s][ii];
-                if (group > 0) {
-                    GGML_ASSERT(slot > 0 && slot <= allocation_stage_groups);
-                    allocation_group_stage_slots[group] = int32_t(slot);
-                }
+                GGML_ASSERT(slot < allocation_stage_groups);
+                allocation_group_stage_slots[group] = int32_t(slot);
             }
 
             if (tail && !tail_preparing) {
@@ -5546,9 +5543,7 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
             uint32_t destination_group = UINT32_MAX;
             for (uint32_t pass = 0; pass < 2 && destination_group == UINT32_MAX; ++pass) {
                 for (uint32_t candidate = 0; candidate < n_groups; ++candidate) {
-                    // KVarN group zero is a permanent F16 sink with no sealed record.
-                    if ((allocation_group_size > 1 && (candidate == 0) != (source_group == 0)) ||
-                            (pass == 0 && candidate != source_group) ||
+                    if ((pass == 0 && candidate != source_group) ||
                             (pass == 1 && candidate == source_group) ||
                             reserved_groups.count(candidate) != 0) {
                         continue;
@@ -6660,9 +6655,6 @@ int32_t llama_kv_cache::allocation_cell_stage_slot(uint32_t cell) const {
         return -1;
     }
     const uint32_t group = cell/allocation_group_size;
-    if (group == 0) {
-        return 0;
-    }
     return group < allocation_group_stage_slots.size() ?
             allocation_group_stage_slots[group] : -1;
 }
@@ -6672,9 +6664,6 @@ bool llama_kv_cache::allocation_cell_uses_stage(uint32_t cell) const {
         return false;
     }
     const uint32_t group = cell/allocation_group_size;
-    if (group == 0) {
-        return true;
-    }
     for (const uint32_t head : allocation_seq_heads) {
         if (head != 0 && head%allocation_group_size != 0 &&
                 (head - 1u)/allocation_group_size == group) {

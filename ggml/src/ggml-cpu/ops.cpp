@@ -12601,10 +12601,10 @@ void ggml_compute_forward_kvarn_store(const ggml_compute_params * params, ggml_t
     // is a ping-pong over the most recent tiles.
     const bool swa = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_STORE_SWA) != 0;
     // Dynamic stage depth: op_params[7] carries stage_groups and op_params[8]
-    // carries tail_groups. Older direct callers fall back to stage_groups - 1.
+    // carries tail_groups. Older direct callers fall back to stage_groups.
     const int stage_groups = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_STAGE_GROUPS);
     const int tail_groups_param = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_TAIL_GROUPS);
-    const int tail_groups = tail_groups_param > 0 ? tail_groups_param : stage_groups - 1;
+    const int tail_groups = tail_groups_param > 0 ? tail_groups_param : stage_groups;
     const bool eager_records = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_EAGER_RECORDS) != 0;
     const int head_slices_param = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_HEAD_SLICES);
     const int head_slices = head_slices_param > 0 ? head_slices_param : 1;
@@ -12644,10 +12644,10 @@ void ggml_compute_forward_kvarn_store(const ggml_compute_params * params, ggml_t
 
         const int64_t stage_base = stream * 128 * stage_groups;
 
-        if (!eager_records && pos == 0 && (swa ? group >= tail_groups : group > tail_groups)) {
+        if (!eager_records && pos == 0 && group >= tail_groups) {
             const int64_t flush_group = group - tail_groups;
             const int64_t flush_ring = swa ? flush_group % groups_per_stream : flush_group;
-            const int64_t flush_slot = swa ? flush_group % stage_groups : 1 + ((flush_group - 1) % tail_groups);
+            const int64_t flush_slot = swa ? flush_group % stage_groups : flush_group % tail_groups;
             const int64_t flush_record_group = stream * groups_per_stream + flush_ring;
             for (int64_t h = 0; h < n_heads; ++h) {
                 uint8_t * record = (uint8_t *) records->data + h * records->nb[1] + flush_record_group * records->nb[2];
@@ -12656,7 +12656,7 @@ void ggml_compute_forward_kvarn_store(const ggml_compute_params * params, ggml_t
         }
 
         const int64_t stage_slot = assigned_slot >= 0 ? assigned_slot :
-            (swa ? group % stage_groups : (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+            (swa ? group % stage_groups : group % tail_groups);
         GGML_ASSERT(stage_slot >= 0 && stage_slot < stage_groups);
         const int64_t stage_pos = stage_base + stage_slot * 128 + pos;
         for (int64_t h0 = 0; h0 < n_heads; h0 += head_slices) {
@@ -12678,7 +12678,7 @@ void ggml_compute_forward_kvarn_store(const ggml_compute_params * params, ggml_t
             }
         }
 
-        if (eager_records && pos == KVAR_N_GROUP - 1 && (swa || group > 0)) {
+        if (eager_records && pos == KVAR_N_GROUP - 1) {
             const int64_t record_ring = swa ? group % groups_per_stream : group;
             const int64_t record_group = stream * groups_per_stream + record_ring;
             for (int64_t h = 0; h < n_heads; ++h) {
@@ -12701,7 +12701,7 @@ void ggml_compute_forward_kvarn_materialize(const ggml_compute_params * params, 
     const bool swa = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_MAT_SWA) != 0;
     const int stage_groups = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_STAGE_GROUPS);
     const int tail_groups_param = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_TAIL_GROUPS);
-    const int tail_groups = tail_groups_param > 0 ? tail_groups_param : stage_groups - 1;
+    const int tail_groups = tail_groups_param > 0 ? tail_groups_param : stage_groups;
     const bool eager_records = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_EAGER_RECORDS) != 0;
     const bool read_indirect = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_READ_INDIRECT) != 0;
     const int head_slices_param = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_HEAD_SLICES);
@@ -12779,23 +12779,22 @@ void ggml_compute_forward_kvarn_materialize(const ggml_compute_params * params, 
             if (explicitly_staged) {
                 from_stage = true;
                 const int64_t stage_slot = assigned_slot >= 0 ? assigned_slot :
-                    (group == 0 ? 0 : 1 + ((group - 1) % tail_groups));
+                    group % tail_groups;
                 stage_pos = stage_base + stage_slot*KVAR_N_GROUP + pos;
             } else if (read_indirect && !swa) {
                 from_stage = explicitly_staged;
                 from_record = !from_stage;
-                stage_pos = stage_base + (group == 0 ? pos :
-                    KVAR_N_GROUP + ((group - 1) % tail_groups) * KVAR_N_GROUP + pos);
+                stage_pos = stage_base + (group % tail_groups) * KVAR_N_GROUP + pos;
                 record_group = stream * groups_per_stream + group;
             } else if (eager_records) {
-                from_stage = (!swa && group == 0) || (group == live_group && live_pos < KVAR_N_GROUP - 1);
+                from_stage = (group == live_group && live_pos < KVAR_N_GROUP - 1);
                 const bool completed = group < live_group ||
                     (group == live_group && live_pos == KVAR_N_GROUP - 1);
                 from_record = !from_stage && completed && (swa ?
                     (group >= 0 && live_group - group < groups_per_stream) :
-                    (group > 0 && group < groups_per_stream));
+                    (group >= 0 && group < groups_per_stream));
                 stage_pos = stage_base + (swa ? group % stage_groups :
-                    (group == 0 ? 0 : 1 + ((group - 1) % tail_groups))) * KVAR_N_GROUP + pos;
+                    group % tail_groups) * KVAR_N_GROUP + pos;
                 record_group = stream * groups_per_stream + (swa ? group % groups_per_stream : group);
             } else if (swa) {
                 const int64_t stage_begin = live_group >= tail_groups - 1 ? live_group - (tail_groups - 1) : 0;
@@ -12805,11 +12804,10 @@ void ggml_compute_forward_kvarn_materialize(const ggml_compute_params * params, 
                 stage_pos = stage_base + (group % stage_groups) * KVAR_N_GROUP + pos;
                 record_group = stream * groups_per_stream + (group % groups_per_stream);
             } else {
-                from_stage = group == 0 || (group > 0 && group <= live_group &&
-                    group + (tail_groups - 1) >= live_group);
+                from_stage = group <= live_group &&
+                    group + (tail_groups - 1) >= live_group;
                 from_record = !from_stage && group < live_group && group < groups_per_stream;
-                stage_pos = stage_base + (group == 0 ? pos :
-                    KVAR_N_GROUP + ((group - 1) % tail_groups) * KVAR_N_GROUP + pos);
+                stage_pos = stage_base + (group % tail_groups) * KVAR_N_GROUP + pos;
                 record_group = stream * groups_per_stream + group;
             }
 
@@ -12898,7 +12896,7 @@ static bool kvarn_cpu_attn_parse_side(const ggml_tensor * tensor, kvarn_cpu_attn
     side.swa = ggml_get_op_params_i32(side.view, KVAR_N_OP_PARAM_MAT_SWA) != 0;
     side.stage_groups = ggml_get_op_params_i32(side.view, KVAR_N_OP_PARAM_STAGE_GROUPS);
     const int tail_groups = ggml_get_op_params_i32(side.view, KVAR_N_OP_PARAM_TAIL_GROUPS);
-    side.tail_groups = tail_groups > 0 ? tail_groups : side.stage_groups - 1;
+    side.tail_groups = tail_groups > 0 ? tail_groups : side.stage_groups;
     side.eager_records = ggml_get_op_params_i32(side.view, KVAR_N_OP_PARAM_EAGER_RECORDS) != 0;
     side.read_indirect = ggml_get_op_params_i32(side.view, KVAR_N_OP_PARAM_READ_INDIRECT) != 0;
     const int head_slices = ggml_get_op_params_i32(side.view, KVAR_N_OP_PARAM_HEAD_SLICES);
@@ -13009,24 +13007,22 @@ static kvarn_cpu_attn_ref kvarn_cpu_attn_resolve(
     if (explicitly_staged) {
         result.from_stage = true;
         const int64_t stage_slot = assigned_slot >= 0 ? assigned_slot :
-            (group == 0 ? 0 : 1 + ((group - 1) % side.tail_groups));
+            group % side.tail_groups;
         result.stage_pos = stage_base + stage_slot*KVAR_N_GROUP + position;
     } else if (side.read_indirect && !side.swa) {
         result.from_stage = explicitly_staged;
         result.from_record = !result.from_stage;
-        result.stage_pos = stage_base + (group == 0 ? position :
-            KVAR_N_GROUP + ((group - 1) % side.tail_groups) * KVAR_N_GROUP + position);
+        result.stage_pos = stage_base + (group % side.tail_groups) * KVAR_N_GROUP + position;
         result.record_group = stream * side.groups_per_stream + group;
     } else if (side.eager_records) {
-        result.from_stage = (!side.swa && group == 0) ||
-            (group == live_group && live_position < KVAR_N_GROUP - 1);
+        result.from_stage = (group == live_group && live_position < KVAR_N_GROUP - 1);
         const bool completed = group < live_group ||
             (group == live_group && live_position == KVAR_N_GROUP - 1);
         result.from_record = !result.from_stage && completed && (side.swa ?
             live_group - group < side.groups_per_stream :
-            group > 0 && group < side.groups_per_stream);
+            group >= 0 && group < side.groups_per_stream);
         result.stage_pos = stage_base + (side.swa ? group % side.stage_groups :
-            (group == 0 ? 0 : 1 + ((group - 1) % side.tail_groups))) *
+            group % side.tail_groups) *
             KVAR_N_GROUP + position;
         result.record_group = stream * side.groups_per_stream +
             (side.swa ? group % side.groups_per_stream : group);
@@ -13039,13 +13035,10 @@ static kvarn_cpu_attn_ref kvarn_cpu_attn_resolve(
         result.stage_pos = stage_base + (group % side.stage_groups) * KVAR_N_GROUP + position;
         result.record_group = stream * side.groups_per_stream + (group % side.groups_per_stream);
     } else {
-        result.from_stage = group == 0 ||
-            (group > 0 && group <= live_group &&
-             group + (side.tail_groups - 1) >= live_group);
+        result.from_stage = group <= live_group &&
+             group + (side.tail_groups - 1) >= live_group;
         result.from_record = !result.from_stage && group < live_group && group < side.groups_per_stream;
-        result.stage_pos = stage_base + (group == 0 ? position :
-            KVAR_N_GROUP + ((group - 1) % side.tail_groups) *
-            KVAR_N_GROUP + position);
+        result.stage_pos = stage_base + (group % side.tail_groups) * KVAR_N_GROUP + position;
         result.record_group = stream * side.groups_per_stream + group;
     }
     return result;

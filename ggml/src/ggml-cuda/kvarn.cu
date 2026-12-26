@@ -119,7 +119,7 @@ static int kvarn_resolve_stage_groups(const ggml_tensor * dst) {
 
 static int kvarn_resolve_tail_groups(const ggml_tensor * dst, int stage_groups) {
     const int tail_groups = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_TAIL_GROUPS);
-    return tail_groups > 0 ? tail_groups : stage_groups - 1;
+    return tail_groups > 0 ? tail_groups : stage_groups;
 }
 enum class kvarn_prof_kind : uint8_t {
     STORE_HI = 0,
@@ -1121,7 +1121,7 @@ static __device__ void kvarn_quantize_stage(
     // SWA uses a stage_groups-deep ping-pong over absolute tiles; unified
     // non-SWA callers carry an authoritative host-selected assignment.
     const int stage_slot = assigned_slot >= 0 ? assigned_slot :
-        (swa ? (stage_group % stage_groups) : (1 + ((stage_group - 1) % tail_groups)));
+        (swa ? (stage_group % stage_groups) : (stage_group % tail_groups));
     for (int i = threadIdx.x; i < KVAR_N_TILE_VALUES; i += blockDim.x) {
         const int row = i / KVAR_N_DIM;
         const int col = i % KVAR_N_DIM;
@@ -1149,7 +1149,7 @@ static __device__ float kvarn_stage_rotated_value(
         int col,
         int assigned_slot = -1) {
     const int stage_slot = (assigned_slot >= 0 ? assigned_slot :
-        (swa ? stage_group % stage_groups : 1 + ((stage_group - 1) % tail_groups))) * KVAR_N_DIM;
+        (swa ? stage_group % stage_groups : stage_group % tail_groups)) * KVAR_N_DIM;
     const int token = value ? row : col;
     const int dim = value ? col : row;
     const int stage_pos = stage_base + stage_slot + token;
@@ -1367,7 +1367,7 @@ static __global__ void kvarn_store_kernel_hishmem(
         const int group_global = (int) (idx / KVAR_N_DIM);
         const int pos = (int) (idx % KVAR_N_DIM);
         // SWA: idx is the absolute token position; records form an independent
-        // ring per encoded stream and there is no permanent group-0 sink.
+        // ring per encoded stream.
         const int stream = swa ? kvarn_swa_stream(encoded_idx) : group_global / groups_per_stream;
         const int group = swa ? group_global : group_global - stream * groups_per_stream;
         if (stream < 0 || stream >= n_stream || group < 0 || (!swa && group >= groups_per_stream)) {
@@ -1375,7 +1375,7 @@ static __global__ void kvarn_store_kernel_hishmem(
         }
 
         const int stage_base = stream * KVAR_N_DIM * stage_groups;
-        if (!eager_records && pos == 0 && (swa ? group >= tail_groups : group > tail_groups)) {
+        if (!eager_records && pos == 0 && group >= tail_groups) {
             const int flush_group = group - tail_groups;
             const int flush_ring = swa ? flush_group % groups_per_stream : flush_group;
             const int flush_record_group = stream * groups_per_stream + flush_ring;
@@ -1387,12 +1387,12 @@ static __global__ void kvarn_store_kernel_hishmem(
         shared[threadIdx.x] = current[(token * n_heads + head) * KVAR_N_DIM + threadIdx.x];
         kvarn_wht_128(shared);
         const int stage_slot = assigned_slot >= 0 ? assigned_slot :
-            (swa ? (group % stage_groups) : (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+            (swa ? (group % stage_groups) : group % tail_groups);
         const int stage_pos = stage_base + stage_slot * KVAR_N_DIM + pos;
         stage[(stage_pos * n_heads + head) * KVAR_N_DIM + threadIdx.x] =
             __float2half_rn(shared[threadIdx.x]);
         __syncthreads();
-        if (eager_records && pos == KVAR_N_DIM - 1 && (swa || group > 0)) {
+        if (eager_records && pos == KVAR_N_DIM - 1) {
             const int record_ring = swa ? group % groups_per_stream : group;
             const int record_group = stream * groups_per_stream + record_ring;
             uint8_t * record = records + ((int64_t) record_group * n_heads + head) * record_bytes;
@@ -1468,7 +1468,7 @@ static __global__ void kvarn_store_kernel_headwide(
         }
 
         const int stage_base = stream * KVAR_N_DIM * stage_groups;
-        if (!eager_records && pos == 0 && (swa ? group >= tail_groups : group > tail_groups)) {
+        if (!eager_records && pos == 0 && group >= tail_groups) {
             const int flush_group = group - tail_groups;
             const int flush_ring = swa ? flush_group % groups_per_stream : flush_group;
             const int flush_record_group = stream * groups_per_stream + flush_ring;
@@ -1491,7 +1491,7 @@ static __global__ void kvarn_store_kernel_headwide(
         kvarn_wht_cross_slices(values, head_slices);
 
         const int stage_slot = assigned_slot >= 0 ? assigned_slot :
-            (swa ? (group % stage_groups) : (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+            (swa ? (group % stage_groups) : group % tail_groups);
         const int stage_pos = stage_base + stage_slot * KVAR_N_DIM + pos;
         for (int slice = 0; slice < head_slices; ++slice) {
             const int head = head0 + slice;
@@ -1499,7 +1499,7 @@ static __global__ void kvarn_store_kernel_headwide(
                 __float2half_rn(values[slice]);
         }
         __syncthreads();
-        if (eager_records && pos == KVAR_N_DIM - 1 && (swa || group > 0)) {
+        if (eager_records && pos == KVAR_N_DIM - 1) {
             const int record_ring = swa ? group % groups_per_stream : group;
             const int record_group = stream * groups_per_stream + record_ring;
             for (int slice = 0; slice < head_slices; ++slice) {
@@ -1549,7 +1549,7 @@ static __global__ void kvarn_store_kernel_lowshmem(
         }
 
         const int stage_base = stream * KVAR_N_DIM * stage_groups;
-        if (!eager_records && pos == 0 && (swa ? group >= tail_groups : group > tail_groups)) {
+        if (!eager_records && pos == 0 && group >= tail_groups) {
             const int flush_group = group - tail_groups;
             const int flush_ring = swa ? flush_group % groups_per_stream : flush_group;
             const int flush_record_group = stream * groups_per_stream + flush_ring;
@@ -1572,7 +1572,7 @@ static __global__ void kvarn_store_kernel_lowshmem(
         kvarn_wht_cross_slices(values, head_slices);
 
         const int stage_slot = assigned_slot >= 0 ? assigned_slot :
-            (swa ? group % stage_groups : (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+            (swa ? group % stage_groups : group % tail_groups);
         const int stage_pos = stage_base + stage_slot * KVAR_N_DIM + pos;
         for (int slice = 0; slice < head_slices; ++slice) {
             const int head = head0 + slice;
@@ -1580,7 +1580,7 @@ static __global__ void kvarn_store_kernel_lowshmem(
                 __float2half_rn(values[slice]);
         }
         __syncthreads();
-        if (eager_records && pos == KVAR_N_DIM - 1 && (swa || group > 0)) {
+        if (eager_records && pos == KVAR_N_DIM - 1) {
             const int record_ring = swa ? group % groups_per_stream : group;
             const int record_group = stream * groups_per_stream + record_ring;
             for (int slice = 0; slice < head_slices; ++slice) {
@@ -1626,7 +1626,7 @@ static __global__ void kvarn_store_direct_flush_kernel(
     if (stream < 0 || stream >= n_stream || group < 0 || (!swa && group >= groups_per_stream) || pos != 0) {
         return;
     }
-    if (swa ? group < tail_groups : group <= tail_groups) {
+    if (group < tail_groups) {
         return;
     }
 
@@ -1686,7 +1686,7 @@ static __global__ void kvarn_store_direct_stage_kernel(
 
     const int stage_base = stream * KVAR_N_DIM * stage_groups;
     const int stage_slot = assigned_slot >= 0 ? assigned_slot :
-        (swa ? group % stage_groups : (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+        (swa ? group % stage_groups : group % tail_groups);
     const int stage_pos = stage_base + stage_slot*KVAR_N_DIM + pos;
     stage[((int64_t) stage_pos * n_heads + head) * KVAR_N_DIM + dim] =
         __float2half_rn(values[dim]);
@@ -1898,7 +1898,7 @@ static __global__ void kvarn_store_workspace_flush_kernel(
         const int group = group_global - group_stream * groups_per_stream;
         const int group_first_pos = (int) (group_first_idx % KVAR_N_DIM);
         const int group_count = KVAR_N_DIM - group_first_pos;
-        if (group_stream < 0 || group_stream >= n_stream || group < 1 ||
+        if (group_stream < 0 || group_stream >= n_stream || group < 0 ||
                 group >= groups_per_stream || group_token + group_count > tokens_per_stream ||
                 kvarn_index_cell(indices[token_base + group_token + group_count - 1]) !=
                         (int64_t) group_global * KVAR_N_DIM + KVAR_N_DIM - 1) {
@@ -1908,7 +1908,7 @@ static __global__ void kvarn_store_workspace_flush_kernel(
         const int stage_base = group_stream * KVAR_N_DIM * stage_groups;
         const int assigned_slot = kvarn_index_stage_slot(group_first_encoded);
         const int source_stage_slot = assigned_slot >= 0 ? assigned_slot :
-                1 + ((group - 1) % tail_groups);
+                group % tail_groups;
         kvarn_tile_elem_t * tile = (kvarn_tile_elem_t *) shared;
         for (int i = threadIdx.x; i < KVAR_N_TILE_VALUES; i += blockDim.x) {
             const int row = i / KVAR_N_DIM;
@@ -1957,7 +1957,7 @@ static __global__ void kvarn_store_workspace_flush_kernel(
             return;
         }
     }
-    if (swa ? record_group < 0 : (record_group < 1 || record_group >= groups_per_stream)) {
+    if (record_group < 0 || (!swa && record_group >= groups_per_stream)) {
         return;
     }
     if (swa) {
@@ -1976,7 +1976,7 @@ static __global__ void kvarn_store_workspace_flush_kernel(
     const int stage_base = stream * KVAR_N_DIM * stage_groups;
     const int flush_group_global = stream * groups_per_stream + record_group;
     int source_stage_slot = swa ? record_group % stage_groups :
-            1 + ((record_group - 1) % tail_groups);
+            record_group % tail_groups;
     // Delayed sealing reads the slot that the boundary group is about to
     // reuse, not the flushed group's modulo slot. Host stage assignments are
     // stable for live groups but need not follow that modulo mapping.
@@ -2070,7 +2070,7 @@ static __global__ void kvarn_store_workspace_commit_kernel(
                     const int assigned_slot = kvarn_index_stage_slot(encoded);
                     const int slot = assigned_slot >= 0 ? assigned_slot :
                             (swa ? group % stage_groups :
-                             (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+                             group % tail_groups);
                     if (slot == wanted_slot) {
                         selected_token = token_base + t;
                         selected_stream = stream;
@@ -2100,7 +2100,7 @@ static __global__ void kvarn_store_workspace_commit_kernel(
             const int assigned_slot = kvarn_index_stage_slot(encoded);
             const int slot = assigned_slot >= 0 ? assigned_slot :
                     (swa ? group % stage_groups :
-                     (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+                     group % tail_groups);
             if (slot == wanted_slot) {
                 best_t = t;
                 best_stream = stream;
@@ -2275,7 +2275,7 @@ static __device__ void kvarn_d64_quantize_stage(
     float * best_imbalance = row_std + KVAR_N_DIM;
     float * reduce = best_imbalance + 1;
     const int stage_slot = assigned_slot >= 0 ? assigned_slot :
-        (swa ? stage_group % stage_groups : 1 + ((stage_group - 1) % tail_groups));
+        (swa ? stage_group % stage_groups : stage_group % tail_groups);
     if (!tile_preloaded) {
         for (int i = threadIdx.x; i < rows * cols; i += blockDim.x) {
             const int row = i / cols;
@@ -2413,7 +2413,7 @@ static __global__ void kvarn_d64_store_kernel(
         const int group = swa ? group_global : group_global - stream * groups_per_stream;
         const int stage_base = stream * KVAR_N_DIM * stage_groups;
 
-        if (!eager_records && pos == 0 && (swa ? group >= tail_groups : group > tail_groups)) {
+        if (!eager_records && pos == 0 && group >= tail_groups) {
             const int flush_group = group - tail_groups;
             const int flush_ring = swa ? flush_group % groups_per_stream : flush_group;
             const int flush_record_group = stream * groups_per_stream + flush_ring;
@@ -2427,7 +2427,7 @@ static __global__ void kvarn_d64_store_kernel(
         }
         kvarn_wht_64_lane(row, threadIdx.x);
         const int stage_slot = assigned_slot >= 0 ? assigned_slot :
-            (swa ? group % stage_groups : (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+            (swa ? group % stage_groups : group % tail_groups);
         const int stage_pos = stage_base + stage_slot * KVAR_N_DIM + pos;
         if (threadIdx.x < 64) {
             stage[((int64_t) stage_pos * n_heads + head) * 64 + threadIdx.x] =
@@ -2435,7 +2435,7 @@ static __global__ void kvarn_d64_store_kernel(
         }
         __syncthreads();
 
-        if (eager_records && pos == KVAR_N_DIM - 1 && (swa || group > 0)) {
+        if (eager_records && pos == KVAR_N_DIM - 1) {
             const int record_ring = swa ? group % groups_per_stream : group;
             const int record_group = stream * groups_per_stream + record_ring;
             uint8_t * record = records + ((int64_t) record_group * n_heads + head) * record_bytes;
@@ -2523,8 +2523,7 @@ static __global__ void kvarn_d64_store_workspace_flush_kernel(
             return;
         }
     }
-    if (swa ? record_group < 0 :
-            (record_group < 1 || record_group >= groups_per_stream)) {
+    if (record_group < 0 || (!swa && record_group >= groups_per_stream)) {
         return;
     }
     if (swa) {
@@ -2540,7 +2539,7 @@ static __global__ void kvarn_d64_store_workspace_flush_kernel(
     const int flush_start = record_group * KVAR_N_DIM;
     const int stage_base = stream * KVAR_N_DIM * stage_groups;
     int source_stage_slot = swa ? record_group % stage_groups :
-        1 + ((record_group - 1) % tail_groups);
+        record_group % tail_groups;
     const int source_group = eager_records ? record_group : record_group + tail_groups;
     const int source_start = source_group * KVAR_N_DIM;
     const int source_token = source_start > start_local ? source_start - start_local : 0;
@@ -2630,7 +2629,7 @@ static __global__ void kvarn_d64_store_workspace_commit_kernel(
         const int assigned_slot = kvarn_index_stage_slot(encoded);
         const int slot = assigned_slot >= 0 ? assigned_slot :
             (swa ? group % stage_groups :
-             (group == 0 ? 0 : 1 + ((group - 1) % tail_groups)));
+             group % tail_groups);
         if (slot == wanted_slot) {
             selected_token = token_base + t;
             selected_stream = stream;
@@ -3369,17 +3368,17 @@ static __global__ void kvarn_d64_materialize_group_kernel(
     bool from_stage;
     bool from_record;
     if (eager_records) {
-        from_stage = group == 0 || (group == live_group && live_pos < KVAR_N_DIM - 1);
+        from_stage = (group == live_group && live_pos < KVAR_N_DIM - 1);
         const bool completed = group < live_group ||
             (group == live_group && live_pos == KVAR_N_DIM - 1);
-        from_record = !from_stage && completed && group > 0 && group < groups_per_stream;
+        from_record = !from_stage && completed && group >= 0 && group < groups_per_stream;
     } else {
-        from_stage = group == 0 || (group > 0 && group <= live_group &&
-            group + (tail_groups - 1) >= live_group);
+        from_stage = group <= live_group &&
+            group + (tail_groups - 1) >= live_group;
         from_record = !from_stage && group < live_group && group < groups_per_stream;
     }
     const int64_t stage_base = int64_t(stream) * KVAR_N_DIM * stage_groups;
-    const int stage_slot = group == 0 ? 0 : 1 + ((group - 1) % tail_groups);
+    const int stage_slot = group % tail_groups;
     const int64_t record_group = int64_t(stream) * groups_per_stream + group;
     const uint8_t * record = records + (record_group * n_heads + head) * record_bytes;
 
@@ -3474,22 +3473,21 @@ static __global__ void kvarn_materialize_kernel(
         if (explicitly_staged) {
             from_stage = true;
             const int64_t stage_slot = assigned_slot >= 0 ? assigned_slot :
-                (group == 0 ? 0 : 1 + ((group - 1) % tail_groups));
+                group % tail_groups;
             stage_pos = stage_base + stage_slot*KVAR_N_DIM + pos;
         } else if (read_indirect && !swa) {
             from_stage = explicitly_staged;
             from_record = !from_stage;
-            stage_pos = stage_base + (group == 0 ? pos :
-                KVAR_N_DIM + ((group - 1) % tail_groups) * KVAR_N_DIM + pos);
+            stage_pos = stage_base + (group % tail_groups) * KVAR_N_DIM + pos;
             record_group = int64_t(stream) * groups_per_stream + group;
         } else if (eager_records) {
-            from_stage = (!swa && group == 0) || (group == live_group && live_pos < KVAR_N_DIM - 1);
+            from_stage = (group == live_group && live_pos < KVAR_N_DIM - 1);
             const bool completed = group < live_group || (group == live_group && live_pos == KVAR_N_DIM - 1);
             from_record = !from_stage && completed && (swa ?
                 (group >= 0 && live_group - group < groups_per_stream) :
-                (group > 0 && group < groups_per_stream));
+                (group >= 0 && group < groups_per_stream));
             stage_pos = stage_base + (swa ? group % stage_groups :
-                (group == 0 ? 0 : 1 + ((group - 1) % tail_groups))) * KVAR_N_DIM + pos;
+                group % tail_groups) * KVAR_N_DIM + pos;
             record_group = int64_t(stream) * groups_per_stream + (swa ? group % groups_per_stream : group);
         } else if (swa) {
             const int64_t stage_begin = live_group >= tail_groups - 1 ? live_group - (tail_groups - 1) : 0;
@@ -3499,11 +3497,10 @@ static __global__ void kvarn_materialize_kernel(
             stage_pos = stage_base + (group % stage_groups) * KVAR_N_DIM + pos;
             record_group = int64_t(stream) * groups_per_stream + group % groups_per_stream;
         } else {
-            from_stage = group == 0 || (group > 0 && group <= live_group &&
-                group + (tail_groups - 1) >= live_group);
+            from_stage = group <= live_group &&
+                group + (tail_groups - 1) >= live_group;
             from_record = !from_stage && group < live_group && group < groups_per_stream;
-            stage_pos = stage_base + (group == 0 ? pos :
-                KVAR_N_DIM + ((group - 1) % tail_groups) * KVAR_N_DIM + pos);
+            stage_pos = stage_base + (group % tail_groups) * KVAR_N_DIM + pos;
             record_group = int64_t(stream) * groups_per_stream + group;
         }
         for (int slice = 0; slice < head_slices; ++slice) {

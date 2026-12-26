@@ -631,7 +631,7 @@ static void test(void) {
     assert(params.kvarn.value_bits == 2);
     assert(params.kvarn.swa_key_bits == 0);
     assert(params.kvarn.swa_value_bits == 0);
-    assert(params.kvarn.sink_tokens == 128);
+    assert(params.kvarn.sink_tokens == 0);
     assert(params.kvarn.sinkhorn_iters == 16);
     assert(params.kvarn.window_chunk == 4096);
     assert(params.kvarn.fail_if_unsupported);

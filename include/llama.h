@@ -232,7 +232,7 @@ extern "C" {
         int32_t swa_value_bits;
         int32_t group;
         int32_t  sinkhorn_iters;
-        int32_t  sink_tokens;
+        int32_t  sink_tokens; // Deprecated. Must be 0.
         uint32_t window_chunk; // CUDA prefill materialization window; 0 = environment/default
         bool     fail_if_unsupported;
     };

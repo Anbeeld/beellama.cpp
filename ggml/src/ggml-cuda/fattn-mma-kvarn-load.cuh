@@ -154,8 +154,7 @@ ggml_cuda_fattn_kvarn_resolve_token(
         from_stage = ggml_cuda_fattn_kvarn_group_from_stage(desc, group);
         from_record = ggml_cuda_fattn_kvarn_group_from_record(desc, group);
         const int stage_base = desc.stream * GGML_CUDA_FATTN_KVARN_DIM * desc.stage_groups;
-        stage_pos = stage_base + (group == 0 ? pos :
-            GGML_CUDA_FATTN_KVARN_DIM + ((group - 1) % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos);
+        stage_pos = stage_base + (group % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos;
         record_group = desc.stream * desc.groups_per_stream + group;
     }
 
@@ -238,8 +237,7 @@ static __device__ __forceinline__ float ggml_cuda_fattn_kvarn_load_rotated(
         from_stage = ggml_cuda_fattn_kvarn_group_from_stage(desc, group);
         from_record = ggml_cuda_fattn_kvarn_group_from_record(desc, group);
         const int stage_base = desc.stream * GGML_CUDA_FATTN_KVARN_DIM * desc.stage_groups;
-        stage_pos = stage_base + (group == 0 ? pos :
-            GGML_CUDA_FATTN_KVARN_DIM + ((group - 1) % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos);
+        stage_pos = stage_base + (group % desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos;
         record_group = desc.stream * desc.groups_per_stream + group;
     }
 

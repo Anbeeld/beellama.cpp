@@ -405,17 +405,9 @@ static void kvarn_unified_restore_requires_exclusive_stream() {
 
 static void kvarn_selective_state_owns_only_live_stage_rows() {
     const std::vector<uint32_t> selected = { 0, 3, 127, 128, 255, 256, 383, 384, 511, 640 };
-    const auto rows = llama_kvarn_select_state_stage_cells(selected, 641, 3, 2, false);
-    require(rows.size() == 4, "selective KVarN state copied sealed history rows");
-    const std::array<llama_kvarn_state_stage_cell, 4> expected = {{
-        { 0, 0 }, { 3, 3 }, { 127, 127 },
-        { 640, 128 },
-    }};
-    for (size_t i = 0; i < expected.size(); ++i) {
-        require(rows[i].source_cell == expected[i].source_cell &&
-                rows[i].stage_row == expected[i].stage_row,
-                "selective KVarN state stage mapping mismatch");
-    }
+    const auto rows = llama_kvarn_select_state_stage_cells(selected, 641, 2, 2, false);
+    require(rows.size() == 1 && rows.front().source_cell == 640 && rows.front().stage_row == 128,
+            "selective KVarN state stage mapping mismatch");
 
     const auto swa_rows = llama_kvarn_select_state_stage_cells(
             { 0, 127, 128, 255, 256, 383, 384 }, 385, 3, 3, true);
@@ -424,56 +416,51 @@ static void kvarn_selective_state_owns_only_live_stage_rows() {
             "selective SWA state did not retain exactly the live ring rows");
 
     const auto record_groups = llama_kvarn_select_state_record_groups(selected, rows, 8);
-    require(record_groups == std::vector<uint32_t>({ 1, 2, 3 }),
+    require(record_groups == std::vector<uint32_t>({ 0, 1, 2, 3 }),
             "selective KVarN state serialized a staged or stale record group");
 
     const std::vector<uint32_t> short_cells = { 0, 1, 127, 128 };
-    const auto short_stage = llama_kvarn_select_state_stage_cells(short_cells, 129, 3, 2, false);
+    const auto short_stage = llama_kvarn_select_state_stage_cells(short_cells, 129, 2, 2, false);
     require(llama_kvarn_select_state_record_groups(short_cells, short_stage, 8).empty(),
             "short selective KVarN state serialized stale compressed records");
 
     const std::vector<uint32_t> wrapped_cells = { 128, 255, 768, 769 };
     const std::vector<uint32_t> wrapped_stage_groups = { 6 };
     const auto wrapped_stage = llama_kvarn_select_state_stage_cells(
-            wrapped_cells, 770, 3, 2, false, &wrapped_stage_groups);
+            wrapped_cells, 770, 2, 2, false, &wrapped_stage_groups);
     require(wrapped_stage.size() == 2 && wrapped_stage[0].source_cell == 768 &&
-            wrapped_stage[1].source_cell == 769 && wrapped_stage[0].stage_row == 256,
+            wrapped_stage[1].source_cell == 769 && wrapped_stage[0].stage_row == 0,
             "selective KVarN state inferred stage provenance from physical record order");
 
     const std::vector<uint32_t> no_stage_groups;
     require(llama_kvarn_select_state_stage_cells(
-                wrapped_cells, 770, 3, 2, false, &no_stage_groups).empty(),
+                wrapped_cells, 770, 2, 2, false, &no_stage_groups).empty(),
             "selective KVarN state treated sealed records as live stage rows");
 }
 
 // Per-sequence (non-unified) streams have no allocation-owned stage slots.
-// Their F16-only rows are the permanent group-0 sink, which eager stores never
-// seal into a record, and an unsealed live group. A self-contained state must
-// carry exactly those rows plus every sealed record, like the 1,792-token
-// ordinary --cache-ram entry restored into a fresh or cleared slot.
-static void kvarn_per_stream_state_keeps_sink_and_unsealed_stage_rows() {
+// Only incomplete groups lack a sealed record. The last two groups also
+// retain exact rows so a suffix rollback can reopen the previous group.
+static void kvarn_per_stream_state_keeps_records_and_rollback_rows() {
     std::vector<uint32_t> aligned(1792);
     for (uint32_t cell = 0; cell < aligned.size(); ++cell) {
         aligned[cell] = cell;
     }
     const auto aligned_groups = llama_kvarn_stage_only_groups(aligned);
-    require(aligned_groups == std::vector<uint32_t>({ 0 }),
-            "per-stream KVarN state lost the group-0 sink or kept a sealed group in F16");
+    require(aligned_groups.empty(), "aligned KVarN stream retained a stage-only group");
     const auto aligned_rows = llama_kvarn_select_state_stage_cells(
-            aligned, 1792, 3, 2, false, &aligned_groups);
-    require(aligned_rows.size() == 128 && aligned_rows.front().stage_row == 0 &&
-            aligned_rows.back().source_cell == 127 && aligned_rows.back().stage_row == 127,
-            "per-stream KVarN state did not serialize the group-0 sink rows");
+            aligned, 1792, 2, 2, false, &aligned_groups);
+    require(aligned_rows.empty(), "sealed group zero still requires a stage-only row");
     std::vector<uint32_t> sealed;
-    for (uint32_t group = 1; group < 14; ++group) {
+    for (uint32_t group = 0; group < 14; ++group) {
         sealed.push_back(group);
     }
     require(llama_kvarn_select_state_record_groups(aligned, aligned_rows, 32) == sealed,
             "per-stream KVarN state did not serialize every sealed record");
     const auto aligned_rollback_rows = llama_kvarn_select_state_stage_cells(
-            aligned, 1792, 3, 2, false);
-    require(aligned_rollback_rows.size() == 384 &&
-            aligned_rollback_rows[128].source_cell == 1536 &&
+            aligned, 1792, 2, 2, false);
+    require(aligned_rollback_rows.size() == 256 &&
+            aligned_rollback_rows.front().source_cell == 1536 &&
             aligned_rollback_rows.back().source_cell == 1791,
             "per-stream KVarN state lost sealed F16 rows needed for suffix rollback");
 
@@ -482,19 +469,19 @@ static void kvarn_per_stream_state_keeps_sink_and_unsealed_stage_rows() {
         unaligned.push_back(cell);
     }
     const auto unaligned_groups = llama_kvarn_stage_only_groups(unaligned);
-    require(unaligned_groups == std::vector<uint32_t>({ 0, 14 }),
+    require(unaligned_groups == std::vector<uint32_t>({ 14 }),
             "per-stream KVarN state lost the unsealed live group");
     const auto unaligned_rows = llama_kvarn_select_state_stage_cells(
-            unaligned, 1799, 3, 2, false, &unaligned_groups);
-    require(unaligned_rows.size() == 135 && unaligned_rows[128].source_cell == 1792 &&
-            unaligned_rows[128].stage_row == 256 && unaligned_rows.back().stage_row == 262,
+            unaligned, 1799, 2, 2, false, &unaligned_groups);
+    require(unaligned_rows.size() == 7 && unaligned_rows.front().source_cell == 1792 &&
+            unaligned_rows.front().stage_row == 0 && unaligned_rows.back().stage_row == 6,
             "per-stream KVarN state mapped the unsealed group to the wrong stage slot");
     require(llama_kvarn_select_state_record_groups(unaligned, unaligned_rows, 32) == sealed,
             "per-stream KVarN state serialized a stale unsealed record");
     const auto unaligned_rollback_rows = llama_kvarn_select_state_stage_cells(
-            unaligned, 1799, 3, 2, false);
-    require(unaligned_rollback_rows.size() == 263 &&
-            unaligned_rollback_rows[128].source_cell == 1664 &&
+            unaligned, 1799, 2, 2, false);
+    require(unaligned_rollback_rows.size() == 135 &&
+            unaligned_rollback_rows.front().source_cell == 1664 &&
             unaligned_rollback_rows.back().source_cell == 1798,
             "per-stream KVarN state lost the previous or live rollback group");
 }
@@ -552,22 +539,21 @@ static void kvarn_compact_read_plan_skips_ownership_holes() {
 
 static void kvarn_live_stage_groups_match_recent_position_order() {
     const llama_pos none = std::numeric_limits<llama_pos>::min();
-    // Two sequences, five physical groups. Group zero participates in the
-    // recent-two selection but is not backed by an assignable stage slot.
+    // Two sequences, five physical groups, two retained groups per sequence.
     std::vector<llama_pos> latest = {
         100, 90, 80, none, none,
         none, 70, 70, 60, none,
     };
 
     const auto live = llama_kvarn_live_stage_groups(latest, 2, 5, 2);
-    require(live == std::vector<uint32_t>({ 1, 2 }),
+    require(live == std::vector<uint32_t>({ 0, 1, 2 }),
             "live stage selection must preserve position/group tie ordering and group-zero semantics");
 
     // Updating an older physical group with a newer logical position must
     // promote it without requiring an ordered map allocation.
     latest[3] = 110;
     const auto promoted = llama_kvarn_live_stage_groups(latest, 2, 5, 2);
-    require(promoted == std::vector<uint32_t>({ 1, 2, 3 }),
+    require(promoted == std::vector<uint32_t>({ 0, 1, 2, 3 }),
             "flat live-stage metadata must promote a reused group by logical position");
 }
 
@@ -588,7 +574,7 @@ static void kvarn_stage_assignment_is_collision_free_and_stable() {
     std::vector<int32_t> assignments;
     require(llama_kvarn_reconcile_stage_slots({ 1, 9 }, 32, 2, assignments),
             "explicit KVarN stage assignment rejected available capacity");
-    require(assignments.size() == 32 && assignments[1] > 0 && assignments[9] > 0 &&
+    require(assignments.size() == 32 && assignments[1] >= 0 && assignments[9] >= 0 &&
             assignments[1] != assignments[9],
             "groups that collide under modulo still alias an explicit stage slot");
 
@@ -606,9 +592,15 @@ static void kvarn_stage_assignment_is_collision_free_and_stable() {
     require(assignments == before_failure,
             "failed KVarN stage planning mutated live ownership");
 
+    require(llama_kvarn_reconcile_stage_slots({ 0, 1 }, 32, 2, assignments) &&
+            assignments[0] == released_slot && assignments[1] == stable_slot,
+            "group zero displaced a live owner instead of using the released slot");
+    require(llama_kvarn_decode_stage_slot(llama_kvarn_encode_stage_cell(0, 0)) == 0,
+            "explicit slot zero was confused with absent stage provenance");
+
     std::vector<int32_t> remapped(32, -1);
     remapped[9] = 7;
-    require(llama_kvarn_reconcile_stage_slots({ 9 }, 32, 1, remapped) && remapped[9] == 1,
+    require(llama_kvarn_reconcile_stage_slots({ 9 }, 32, 1, remapped) && remapped[9] == 0,
             "KVarN state remap retained an invalid process-local stage slot");
 }
 
@@ -821,7 +813,7 @@ static void test_runtime_validation() {
     require(llama_kvarn_validate_runtime(invalid, supported) != nullptr, "mismatched preset bits accepted");
 
     invalid = llama_kvarn_params_for_type(LLAMA_KVARN_K4V2_G128);
-    invalid.sink_tokens = 0;
+    invalid.sink_tokens = 128;
     require(llama_kvarn_validate_runtime(invalid, supported) != nullptr, "unsupported sink tokens accepted");
 
     auto requirements = supported;
@@ -1291,7 +1283,7 @@ static std::vector<ggml_fp16_t> test_kvarn_reference_decode(
     }
 
     const int groups_per_stream = (int) (records->ne[2] / total_streams);
-    int tail_groups = stage_groups - 1;
+    int tail_groups = stage_groups;
     const int explicit_tail_groups = stage != nullptr ? stage->op_params[8] : 0;
     if (explicit_tail_groups > 0) {
         tail_groups = explicit_tail_groups;
@@ -1366,11 +1358,10 @@ static std::vector<ggml_fp16_t> test_kvarn_reference_decode(
                     stage_pos    = stage_base + (group % stage_groups) * 128 + pos;
                     record_group = (int64_t) stream * groups_per_stream + (group % groups_per_stream);
                 } else {
-                    from_stage  = group == 0 ||
-                                  (group > 0 && group <= live_group &&
-                                   group + (tail_groups - 1) >= live_group);
+                    from_stage  = group <= live_group &&
+                                   group + (tail_groups - 1) >= live_group;
                     from_record = !from_stage && group < live_group;
-                    stage_pos    = stage_base + (group == 0 ? pos : 128 + ((group - 1) % tail_groups) * 128 + pos);
+                    stage_pos    = stage_base + (group % tail_groups) * 128 + pos;
                     record_group = (int64_t) stream * groups_per_stream + group;
                 }
                 // Eager stores publish completed groups immediately, even
@@ -1378,7 +1369,7 @@ static std::vector<ggml_fp16_t> test_kvarn_reference_decode(
                 if (stage->op_params[9] != 0) {
                     const bool incomplete_live = group == live_group &&
                         (swa ? live_positions[out_stream] < 127 : n_kv % 128 != 0);
-                    from_stage = (!swa && group == 0) || incomplete_live;
+                    from_stage = incomplete_live;
                     from_record = !from_stage && group <= live_group &&
                         (swa ? live_group - group < groups_per_stream : group < groups_per_stream);
                 }
@@ -1497,13 +1488,13 @@ static void test_cache_ops(
 
     ggml_tensor * current = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, record_dim, n_heads, n_tokens);
     ggml_tensor * indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
-    ggml_tensor * stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, record_dim, n_heads, 384);
+    ggml_tensor * stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, record_dim, n_heads, 256);
     ggml_tensor * records = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, record_bytes, n_heads, 4);
 
-    ggml_tensor * stored = ggml_kvarn_store(ctx, current, indices, stage, records, bits, 16, value, 3);
+    ggml_tensor * stored = ggml_kvarn_store(ctx, current, indices, stage, records, bits, 16, value, 2);
     stored->op_params[5] = head_slices;
     ggml_tensor * materialized = ggml_kvarn_materialize(
-            ctx, records, stored, indices, n_tokens, 0, 1, bits, value, 3);
+            ctx, records, stored, indices, n_tokens, 0, 1, bits, value, 2);
     materialized->op_params[5] = head_slices;
 
     ggml_cgraph * graph = ggml_new_graph(ctx);
@@ -1539,13 +1530,15 @@ static void test_cache_ops(
 
     std::vector<ggml_fp16_t> stage_probe(record_dim);
     ggml_backend_tensor_get(stored, stage_probe.data(), 0, stage_probe.size()*sizeof(ggml_fp16_t));
-    std::vector<float> rotated_probe(input.begin(), input.begin() + n_heads*record_dim);
+    // Group 2 has reused group 0's slot. Its first row is token 256.
+    const auto probe_row = input.begin() + 256*n_heads*record_dim;
+    std::vector<float> rotated_probe(probe_row, probe_row + n_heads*record_dim);
     apply_reference_kvarn_wht_head(rotated_probe.data(), n_heads*record_dim);
     require(std::abs(ggml_fp16_to_fp32(stage_probe[0]) - rotated_probe[0]) < 0.01f,
             "KVarN stage did not retain rotated-domain rows");
 
     const std::vector<float> output = test_kvarn_reference_decode_f32(
-            records, stored, idx, n_tokens, 0, 1, bits, value, 3, false, false, head_slices);
+            records, stored, idx, n_tokens, 0, 1, bits, value, 2, false, false, head_slices);
     std::vector<ggml_fp16_t> materialized_data(ggml_nelements(materialized));
     ggml_backend_tensor_get(materialized, materialized_data.data(), 0, ggml_nbytes(materialized));
     require(materialized_data.size() == output.size(), "materialized KVarN output shape mismatch");
@@ -1567,7 +1560,7 @@ static void test_cache_ops(
         require(false, "materialized KVarN output mismatch");
     }
 
-    double sink_error = 0.0;
+    double first_group_error = 0.0;
     double compressed_error = 0.0;
     double previous_tail_error = 0.0;
     double live_tail_error = 0.0;
@@ -1576,7 +1569,7 @@ static void test_cache_ops(
             const double diff = double(input[t * n_heads * record_dim + d]) -
                     double(output[t * n_heads * record_dim + d]);
             if (t < 128) {
-                sink_error += diff * diff;
+                first_group_error += diff * diff;
             } else if (t < 256) {
                 compressed_error += diff * diff;
             } else if (t < 384) {
@@ -1586,16 +1579,16 @@ static void test_cache_ops(
             }
         }
     }
-    sink_error = std::sqrt(sink_error / (128 * record_dim));
+    first_group_error = std::sqrt(first_group_error / (128 * record_dim));
     compressed_error = std::sqrt(compressed_error / (128 * record_dim));
     previous_tail_error = std::sqrt(previous_tail_error / (128 * record_dim));
     live_tail_error = std::sqrt(live_tail_error / record_dim);
     const double compressed_limit = bits == 2 ? 1.0 : (bits == 3 ? 0.4 : 0.25);
-    if (sink_error >= 0.01 || compressed_error >= compressed_limit || previous_tail_error >= 0.01 || live_tail_error >= 0.01) {
-        std::fprintf(stderr, "KVarN reconstruction: bits=%d record_dim=%d value=%d sink=%g compressed=%g previous=%g live=%g\n",
-            bits, record_dim, value ? 1 : 0, sink_error, compressed_error, previous_tail_error, live_tail_error);
+    if (first_group_error >= compressed_limit || compressed_error >= compressed_limit || previous_tail_error >= 0.01 || live_tail_error >= 0.01) {
+        std::fprintf(stderr, "KVarN reconstruction: bits=%d record_dim=%d value=%d group0=%g compressed=%g previous=%g live=%g\n",
+            bits, record_dim, value ? 1 : 0, first_group_error, compressed_error, previous_tail_error, live_tail_error);
     }
-    require(sink_error < 0.01, "sink reconstruction error too high");
+    require(first_group_error < compressed_limit, "group zero reconstruction error too high");
     require(compressed_error < compressed_limit, "compressed reconstruction error too high");
     require(previous_tail_error < 0.01, "previous tail reconstruction error too high");
     require(live_tail_error < 0.01, "live tail reconstruction error too high");
@@ -1634,12 +1627,13 @@ static void test_cache_ops_multi_stream(enum ggml_backend_dev_type device_type, 
 
     ggml_tensor * current = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, n_heads, n_tokens);
     ggml_tensor * indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
-    ggml_tensor * stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 128, n_heads, 384 * n_stream);
+    constexpr int stage_groups = 2;
+    ggml_tensor * stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 128, n_heads, 128 * stage_groups * n_stream);
     ggml_tensor * records = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, record_bytes, n_heads, n_groups_per_stream * n_stream);
 
-    ggml_tensor * stored = ggml_kvarn_store(ctx, current, indices, stage, records, bits, 16, false, 3);
+    ggml_tensor * stored = ggml_kvarn_store(ctx, current, indices, stage, records, bits, 16, false, stage_groups);
     ggml_tensor * materialized = ggml_kvarn_materialize(
-            ctx, records, stored, indices, n_tokens_per_stream, 0, n_stream, bits, false, 3);
+            ctx, records, stored, indices, n_tokens_per_stream, 0, n_stream, bits, false, stage_groups);
     materialized->op_params[4] = 1;
 
     // MTP shares persistent KVarN records after the target store graph has
@@ -1648,7 +1642,7 @@ static void test_cache_ops_multi_stream(enum ggml_backend_dev_type device_type, 
     ggml_tensor * shared_live_indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_stream);
     ggml_tensor * shared_materialized = ggml_kvarn_materialize(
             ctx, records, stage, shared_live_indices,
-            n_tokens_per_stream, 0, n_stream, bits, false, 3);
+            n_tokens_per_stream, 0, n_stream, bits, false, stage_groups);
     shared_materialized->op_params[4] = 1;
 
     ggml_cgraph * graph = ggml_new_graph(ctx);
@@ -1693,9 +1687,9 @@ static void test_cache_ops_multi_stream(enum ggml_backend_dev_type device_type, 
             "shared multi-stream KVarN graph compute failed");
 
     const std::vector<float> output = test_kvarn_reference_decode_f32(
-            records, stored, idx, n_tokens_per_stream, 0, n_stream, bits, false, 3);
+            records, stored, idx, n_tokens_per_stream, 0, n_stream, bits, false, stage_groups);
     const std::vector<ggml_fp16_t> rotated_reference = test_kvarn_reference_decode(
-            records, stored, idx, n_tokens_per_stream, 0, n_stream, bits, false, 3, true);
+            records, stored, idx, n_tokens_per_stream, 0, n_stream, bits, false, stage_groups, true);
     std::vector<ggml_fp16_t> rotated_actual(ggml_nelements(materialized));
     ggml_backend_tensor_get(materialized, rotated_actual.data(), 0, ggml_nbytes(materialized));
     require_close_f16_rmse(rotated_reference, rotated_actual, 2e-3f,
@@ -1706,7 +1700,7 @@ static void test_cache_ops_multi_stream(enum ggml_backend_dev_type device_type, 
             "shared multi-stream KVarN materialization mismatch");
 
     for (int s = 0; s < n_stream; ++s) {
-        double sink_error = 0.0;
+        double first_group_error = 0.0;
         double compressed_error = 0.0;
         double previous_tail_error = 0.0;
         double live_tail_error = 0.0;
@@ -1716,7 +1710,7 @@ static void test_cache_ops_multi_stream(enum ggml_backend_dev_type device_type, 
                 const size_t output_off = size_t(s * n_tokens_per_stream + t) * 128 + d;
                 const double diff = double(input[input_off]) - double(output[output_off]);
                 if (t < 128) {
-                    sink_error += diff * diff;
+                    first_group_error += diff * diff;
                 } else if (t < 256) {
                     compressed_error += diff * diff;
                 } else if (t < 384) {
@@ -1726,11 +1720,11 @@ static void test_cache_ops_multi_stream(enum ggml_backend_dev_type device_type, 
                 }
             }
         }
-        sink_error = std::sqrt(sink_error / (128 * 128));
+        first_group_error = std::sqrt(first_group_error / (128 * 128));
         compressed_error = std::sqrt(compressed_error / (128 * 128));
         previous_tail_error = std::sqrt(previous_tail_error / (128 * 128));
         live_tail_error = std::sqrt(live_tail_error / 128);
-        require(sink_error < 0.01, "multi-stream sink reconstruction error too high");
+        require(first_group_error < 0.25, "multi-stream group zero reconstruction error too high");
         require(compressed_error < 0.25, "multi-stream compressed reconstruction error too high");
         require(previous_tail_error < 0.01, "multi-stream previous tail reconstruction error too high");
         require(live_tail_error < 0.01, "multi-stream live tail reconstruction error too high");
@@ -1880,7 +1874,7 @@ static std::vector<ggml_fp16_t> test_store_reference_output(
         int            start_idx,
         bool           discontinuous_indices = false,
         bool           seed_stage = true,
-        int            stage_groups = 3,
+        int            stage_groups = 2,
         int            head_slices = 1,
         int            striped_group_stride = 0,
         bool           eager_records = false,
@@ -1941,9 +1935,9 @@ static std::vector<ggml_fp16_t> test_store_reference_output(
                             logical_idx % 128 :
                     logical_idx + (discontinuous_indices && t >= n_tokens_per_stream / 2 ? 1 : 0);
             const uint32_t cell = uint32_t(s * n_groups_per_stream * 128 + local_idx);
-            if (explicit_stage_slots && local_idx >= 128) {
+            if (explicit_stage_slots) {
                 const uint32_t group = uint32_t(local_idx / 128);
-                const uint32_t slot = 1u + (group % uint32_t(stage_groups - 1));
+                const uint32_t slot = (group + 1u) % uint32_t(stage_groups);
                 idx[s * n_tokens_per_stream + t] = llama_kvarn_encode_store_cell(cell, slot);
             } else {
                 idx[s * n_tokens_per_stream + t] = int64_t(cell);
@@ -2543,11 +2537,9 @@ static std::vector<float> test_native_flash_attention_output(
         }
         idx[i] = explicit_stage_slot >= 0 ?
             llama_kvarn_encode_store_cell(
-                    uint32_t(i), i/128 == 0 ? 0u : uint32_t(explicit_stage_slot)) : i;
+                    uint32_t(i), uint32_t(explicit_stage_slot)) : i;
         read_idx[i] = indirect_offset != 0 ?
             (i + indirect_offset) % (n_kv * n_stream) :
-            explicit_stage_slot >= 0 && i/128 == 0 ?
-                llama_kvarn_encode_stage_cell(uint32_t(i), 0u) :
             explicit_stage_slot >= 0 && live_group_incomplete && i/128 == live_group ?
                 llama_kvarn_encode_stage_cell(uint32_t(i), uint32_t(explicit_stage_slot)) : i;
     }
@@ -2747,7 +2739,7 @@ static std::vector<float> test_native_flash_attention_segmented_output(
     require(segment_tokens > 0 && (segment_tokens % 128) == 0, "segmented native FA: segment size must be tile aligned");
     const int slices = head_dim / 128;
     const int record_heads = n_kv_heads * slices;
-    const int tail_groups = tail_groups_override > 0 ? tail_groups_override : stage_groups - 1;
+    const int tail_groups = tail_groups_override > 0 ? tail_groups_override : stage_groups;
     require(tail_groups > 0 && tail_groups <= stage_groups,
             "segmented native FA: invalid tail_groups override");
     const int groups_per_stream = std::max(4, (n_kv + 127) / 128 + (swa ? 2 : 0));
@@ -3033,7 +3025,7 @@ static void require_segmented_raw_roundtrip(
     require(n_kv <= n_tokens, "segmented raw roundtrip: view cannot exceed stored tokens");
     const int slices = head_dim / 128;
     const int record_heads = n_heads * slices;
-    const int tail_groups = tail_groups_override > 0 ? tail_groups_override : stage_groups - 1;
+    const int tail_groups = tail_groups_override > 0 ? tail_groups_override : stage_groups;
     require(tail_groups > 0 && tail_groups <= stage_groups,
             "segmented raw roundtrip: invalid tail_groups override");
     const int groups_per_stream = std::max(4, (swa ? (n_kv + 127) / 128 + 2 : (n_tokens + 127) / 128));
@@ -4442,7 +4434,7 @@ static void test_native_flash_attention_gpu() {
     }
 
     {
-        // stage_groups=4 gives tail_groups=3, which is the direct SWA safety guard.
+        // Four SWA slots satisfy the direct path safety guard.
         constexpr int head_dim = 256;
         constexpr int n_kv_heads = 4;
         constexpr int n_segments = 8;
@@ -5179,12 +5171,12 @@ static void test_store_paths_gpu() {
 
     for (bool value : { false, true }) {
         for (bool eager : { false, true }) {
-            const auto reference = test_store_segmented_output(gpu_backend, 4, value, 2, 1, 1024, 64, 3, eager);
+            const auto reference = test_store_segmented_output(gpu_backend, 4, value, 2, 1, 1024, 64, 2, eager);
             for (int ubatch : { 128, 256 }) {
                 if (store_stats_reset && store_stats_get) {
                     store_stats_reset();
                 }
-                const auto output = test_store_segmented_output(gpu_backend, 4, value, 2, 1, 1024, ubatch, 3, eager);
+                const auto output = test_store_segmented_output(gpu_backend, 4, value, 2, 1, 1024, ubatch, 2, eager);
                 require(output == reference, "KVarN small-head workspace store differs from segmented fallback");
                 if (store_stats_reset && store_stats_get) {
                     auto stats = make_test_kvarn_store_route_stats();
@@ -5202,7 +5194,7 @@ static void test_store_paths_gpu() {
 // Validates the GPU/CPU rotated reference decode: emitting K_rot (skip the
 // inverse-WHT) and then applying R on the host must reproduce normal original-
 // domain decode (X_orig = R*K_rot). The same store feeds both, so this
-// holds for sink/record/stage groups alike.
+// holds for record/stage groups alike.
 static void test_rotated_decode_transform_consistency(enum ggml_backend_dev_type device_type, bool required) {
     ggml_backend_t backend = init_test_backend(device_type, required);
     if (backend == nullptr) {
@@ -5295,14 +5287,7 @@ static void test_rotated_decode_transform_consistency(enum ggml_backend_dev_type
     ggml_backend_free(backend);
 }
 
-// W2 dynamic-stage-depth test: verifies the store path honors
-// stage_groups carried in op_params[7] instead of the legacy three-slot stride.
-// Writes 768 tokens (6 groups) through a 5-deep stage (tail_groups=4)
-// and checks reconstruction of sink, compressed, previous-tail, and live-tail
-// groups. Writing 6 groups with stage_groups=5 forces group 5 to reuse transient
-// slot 1, flushing the completed group 1 to records — exercising the dynamic
-// tail_groups flush predicate (group > tail_groups instead of group > 2) and
-// the slot reuse modulo (1 + ((group - 1) % tail_groups)).
+// Six groups through four slots force two delayed flushes, starting at group zero.
 static void test_cache_ops_dynamic_stage(enum ggml_backend_dev_type device_type, bool required, int bits) {
     ggml_backend_t backend = init_test_backend(device_type, required);
     if (backend == nullptr) {
@@ -5319,7 +5304,7 @@ static void test_cache_ops_dynamic_stage(enum ggml_backend_dev_type device_type,
 
     constexpr int n_tokens = 768;     // 6 complete groups (0..5)
     constexpr int n_heads   = 1;
-    constexpr int stage_groups = 5;   // tail_groups = 4
+    constexpr int stage_groups = 4;
     // 8 record groups per stream (kv_size = 1024) — enough to hold 6 groups with
     // room for the flush ring to grow without collision.
     constexpr int n_groups_per_stream = 8;
@@ -5364,16 +5349,8 @@ static void test_cache_ops_dynamic_stage(enum ggml_backend_dev_type device_type,
     const std::vector<float> output = test_kvarn_reference_decode_f32(
             records, stored, idx, n_tokens, 0, 1, bits, false, stage_groups);
 
-    // Group decomposition for n_tokens=768, stage_groups=5, tail_groups=4:
-    //   group 0: tokens   0..127  (permanent sink, slot 0)
-    //   group 1: tokens 128..255  (transient slot 1, flushed to records when group 5 begins)
-    //   group 2: tokens 256..383  (transient slot 2)
-    //   group 3: tokens 384..511  (transient slot 3)
-    //   group 4: tokens 512..639  (transient slot 4)
-    //   group 5: tokens 640..767  (reuses transient slot 1, group 1 must be in records)
-    // live_group after processing = 5. Stage holds groups 2..5 (tail_groups=4 groups);
-    // group 1 comes from records; group 0 is the sink.
-    double sink_error = 0.0;          // group 0
+    // Groups 4 and 5 reuse slots 0 and 1. Groups 0 and 1 must come from records.
+    double first_group_error = 0.0;   // group 0
     double compressed_error = 0.0;    // group 1 (flushed to records)
     double stage_transit_error = 0.0; // groups 2, 3, 4, 5 (in stage transient slots)
     for (int t = 0; t < n_tokens; ++t) {
@@ -5381,7 +5358,7 @@ static void test_cache_ops_dynamic_stage(enum ggml_backend_dev_type device_type,
         for (int d = 0; d < 128; ++d) {
             const double diff = double(input[t * 128 + d]) - double(output[t * 128 + d]);
             if (group == 0) {
-                sink_error += diff * diff;
+                first_group_error += diff * diff;
             } else if (group == 1) {
                 compressed_error += diff * diff;
             } else {
@@ -5389,10 +5366,10 @@ static void test_cache_ops_dynamic_stage(enum ggml_backend_dev_type device_type,
             }
         }
     }
-    sink_error          = std::sqrt(sink_error          / (128 * 128));
+    first_group_error   = std::sqrt(first_group_error   / (128 * 128));
     compressed_error   = std::sqrt(compressed_error    / (128 * 128));
     stage_transit_error = std::sqrt(stage_transit_error / (128 * 512));
-    require(sink_error < 0.01,          "dynamic-stage: sink reconstruction error too high");
+    require(first_group_error < 0.25,   "dynamic-stage: group zero reconstruction error too high");
     require(compressed_error < 0.25,   "dynamic-stage: compressed reconstruction error too high");
     require(stage_transit_error < 0.01, "dynamic-stage: in-stage transient reconstruction error too high");
 
@@ -5412,7 +5389,7 @@ static void test_cache_ops_dynamic_stage(enum ggml_backend_dev_type device_type,
 
 // W2 unaligned-start persistence test: first store a prefix into stage/records,
 // then run a second store whose first absolute index is inside an already-open
-// non-sink group. Reference decode covers the whole logical range, while the
+// group. Reference decode covers the whole logical range, while the
 // live-group input is only the second store's indices, matching the production
 // non-SWA contract.
 static void test_unaligned_start(enum ggml_backend_dev_type device_type, bool required,
@@ -5430,13 +5407,13 @@ static void test_unaligned_start(enum ggml_backend_dev_type device_type, bool re
     ggml_context * ctx = ggml_init(params);
     require(ctx != nullptr, "unaligned-start: failed to initialize ggml context");
 
-    // Start the second store inside group 1 so the unaligned group is non-sink.
+    // Start the second store inside group 1.
     // For stage_groups 3 and 5, these cases also cross enough boundaries to
-    // reuse a transient slot and flush group 1 from the second store.
+    // reuse a transient slot and flush group 0 from the second store.
     const int second_start = 128 + start_offset;
     const int total_tokens = second_start + n_tokens;
     constexpr int n_heads = 1;
-    const int tail_groups = stage_groups - 1;
+    const int tail_groups = stage_groups;
     const int bits = 4;
     const int last_group = (total_tokens - 1) / 128;
     const int n_groups_per_stream = std::max(8, last_group + 1);
@@ -5531,7 +5508,7 @@ static void test_unaligned_start(enum ggml_backend_dev_type device_type, bool re
         require(false, "unaligned-start: max reconstruction error too high");
     }
 
-    if (last_group > tail_groups) {
+    if (last_group >= tail_groups) {
         std::vector<uint8_t> record_data(ggml_nbytes(records));
         ggml_backend_tensor_get(records, record_data.data(), 0, record_data.size());
         const int flushed_group = last_group - tail_groups;
@@ -5548,9 +5525,9 @@ static void test_unaligned_start(enum ggml_backend_dev_type device_type, bool re
 }
 
 // Eager unaligned-start coverage at the production non-SWA stage depth
-// (stage_groups=2 => tail_groups=1). The second store is large enough to take
+// (stage_groups=tail_groups=2). The second store is large enough to take
 // the CUDA/Vulkan bulk workspace path (>= 3 * 128 tokens) and begins inside an
-// already-open non-sink group. That straddling group completes inside the
+// already-open group. That straddling group completes inside the
 // second store, so it must reach `records`.
 static void test_eager_unaligned_start(enum ggml_backend_dev_type device_type, bool required,
                                        int start_offset, int n_tokens, int bits) {
@@ -5559,7 +5536,7 @@ static void test_eager_unaligned_start(enum ggml_backend_dev_type device_type, b
         return;
     }
 
-    const int stage_groups = int(llama_kvarn_non_swa_tail_groups(0, 0) + 1);
+    const int stage_groups = int(llama_kvarn_non_swa_tail_groups(0, 0));
     constexpr int n_heads = 1;
 
     ggml_init_params params = {
@@ -5704,21 +5681,11 @@ static void test_eager_unaligned_start(enum ggml_backend_dev_type device_type, b
     ggml_backend_free(backend);
 }
 
-// Investigation: does a partial rollback into an already-sealed group leak the
-// newer group's stage rows into that group's record?
-//
-// Sequence (all stores are small, so they take the per-token path that decode
-// and speculative rollback use):
-//   1. seal group 1 completely            -> stage slot 1 holds group 1
-//   2. write the first `p` tokens of group 2 -> slot 1 positions [0,p) now hold group 2
-//   3. roll back and re-complete group 1 from offset q > p
-// Step 3 rewrites slot 1 positions [q,128) and re-seals group 1 from the whole
-// slot, so positions [0,p) are sourced from group 2 if the leak is real.
-//
-// The control run performs steps 1 and 3 only. Group 1's record must be
-// byte-identical between the two runs; any difference is the leak.
+// Seal a group, optionally write p rows of its successor, then reopen the
+// original group at q > p. Both runs must produce identical packed bytes.
+// Reusing the same slot would overwrite the surviving prefix at [0, p).
 static std::vector<uint8_t> kvarn_reseal_after_rollback_record(
-        ggml_backend_t backend, bool write_next_group, int p, int q, int bits, int stage_groups) {
+        ggml_backend_t backend, bool write_next_group, int p, int q, int bits, int stage_groups, int group) {
     constexpr int n_heads = 1;
     const int record_bytes = int(llama_kvarn_packed_bytes(128 * 128, bits) + 3 * 128 * sizeof(ggml_fp16_t));
 
@@ -5755,7 +5722,7 @@ static std::vector<uint8_t> kvarn_reseal_after_rollback_record(
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     require(buffer != nullptr, "reseal: failed to allocate tensors");
 
-    // Group 1 rows, the next group's rows, and the refilled tail are all
+    // The original rows, the next group's rows, and the refilled tail are all
     // deliberately far apart so a leak cannot be mistaken for quantization noise.
     auto orig = [](int pos, int d) { return std::sin(float(pos) * 0.031f) + std::cos(float(d) * 0.017f); };
     auto next = [](int pos, int d) { return 6.0f + 3.0f * std::sin(float(pos * 7 + d) * 0.11f); };
@@ -5764,16 +5731,16 @@ static std::vector<uint8_t> kvarn_reseal_after_rollback_record(
     std::vector<float>   g1_data(128 * 128), nxt_data(128 * std::max(1, n_next)), tail_data(128 * n_tail);
     std::vector<int64_t> g1_i(128), nxt_i(std::max(1, n_next)), tail_i(n_tail);
     for (int t = 0; t < 128; ++t) {
-        g1_i[t] = 128 + t;
+        g1_i[t] = group*128 + t;
         for (int d = 0; d < 128; ++d) { g1_data[t * 128 + d] = orig(t, d); }
     }
     for (int t = 0; t < n_next; ++t) {
-        nxt_i[t] = 256 + t;
+        nxt_i[t] = (group + 1)*128 + t;
         for (int d = 0; d < 128; ++d) { nxt_data[t * 128 + d] = next(t, d); }
     }
     if (n_next == 0) { nxt_i[0] = -1; }
     for (int t = 0; t < n_tail; ++t) {
-        tail_i[t] = 128 + q + t;
+        tail_i[t] = group*128 + q + t;
         for (int d = 0; d < 128; ++d) { tail_data[t * 128 + d] = refill(q + t, d); }
     }
 
@@ -5792,11 +5759,11 @@ static std::vector<uint8_t> kvarn_reseal_after_rollback_record(
 
     std::vector<uint8_t> all(ggml_nbytes(records));
     ggml_backend_tensor_get(records, all.data(), 0, all.size());
-    std::vector<uint8_t> group1(all.begin() + record_bytes, all.begin() + 2 * record_bytes);
+    std::vector<uint8_t> record(all.begin() + group*record_bytes, all.begin() + (group + 1)*record_bytes);
 
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
-    return group1;
+    return record;
 }
 
 static void test_reseal_after_partial_rollback(enum ggml_backend_dev_type device_type, bool required) {
@@ -5808,7 +5775,7 @@ static void test_reseal_after_partial_rollback(enum ggml_backend_dev_type device
     constexpr int bits = 6;
     const int q = 126;
 
-    // Expected rotated-domain contents of group 1 after the rollback: the
+    // Expected rotated-domain contents of the reopened group after the rollback: the
     // surviving original prefix, then the refilled tail.
     auto orig   = [](int pos, int d) { return std::sin(float(pos) * 0.031f) + std::cos(float(d) * 0.017f); };
     auto refill = [](int pos, int d) { return -4.0f + std::cos(float(pos * 3 + d) * 0.09f); };
@@ -5834,23 +5801,27 @@ static void test_reseal_after_partial_rollback(enum ggml_backend_dev_type device
 
     // Track the production stage depth rather than hard-coding it, so this test
     // follows llama_kvarn_non_swa_tail_groups if that policy ever changes.
-    const int stage_groups = int(llama_kvarn_non_swa_tail_groups(0, 0)) + 1;
+    const int stage_groups = int(llama_kvarn_non_swa_tail_groups(0, 0));
 
-    for (int p : { 1, 4, 16 }) {
-        const auto control = kvarn_reseal_after_rollback_record(backend, false, p, q, bits, stage_groups);
-        const auto leaked  = kvarn_reseal_after_rollback_record(backend, true,  p, q, bits, stage_groups);
-        size_t diff = 0;
-        for (size_t i = 0; i < control.size(); ++i) {
-            diff += control[i] != leaked[i] ? 1 : 0;
-        }
-        if (diff != 0) {
-            std::fprintf(stderr,
-                    "reseal-rollback[%s]: stage_groups=%d p=%2d -> %zu/%zu record bytes differ | "
-                    "leaked rows [0,%d) rmse %.4f -> %.4f | untouched rows [%d,%d) rmse %.4f -> %.4f\n",
-                    dev, stage_groups, p, diff, control.size(),
-                    p, rmse_over(control, 0, p), rmse_over(leaked, 0, p),
-                    p, q, rmse_over(control, p, q), rmse_over(leaked, p, q));
-            require(false, "reseal-rollback: reopening a sealed group leaked the newer group's stage rows");
+    for (int group : { 0, 1 }) {
+        for (int p : { 1, 4, 16 }) {
+            const auto control = kvarn_reseal_after_rollback_record(backend, false, p, q, bits, stage_groups, group);
+            const auto leaked  = kvarn_reseal_after_rollback_record(backend, true,  p, q, bits, stage_groups, group);
+            require(std::any_of(control.begin(), control.end(), [](uint8_t v) { return v != 0; }),
+                    "reseal-rollback: completed record is empty");
+            size_t diff = 0;
+            for (size_t i = 0; i < control.size(); ++i) {
+                diff += control[i] != leaked[i] ? 1 : 0;
+            }
+            if (diff != 0) {
+                std::fprintf(stderr,
+                        "reseal-rollback[%s]: stage_groups=%d p=%2d -> %zu/%zu record bytes differ | "
+                        "leaked rows [0,%d) rmse %.4f -> %.4f | untouched rows [%d,%d) rmse %.4f -> %.4f\n",
+                        dev, stage_groups, p, diff, control.size(),
+                        p, rmse_over(control, 0, p), rmse_over(leaked, 0, p),
+                        p, q, rmse_over(control, p, q), rmse_over(leaked, p, q));
+                require(false, "reseal-rollback: reopening a sealed group leaked the newer group's stage rows");
+            }
         }
     }
     ggml_backend_free(backend);
@@ -6427,7 +6398,7 @@ int main() {
     kvarn_unified_save_requires_exclusive_stream();
     kvarn_unified_restore_requires_exclusive_stream();
     kvarn_selective_state_owns_only_live_stage_rows();
-    kvarn_per_stream_state_keeps_sink_and_unsealed_stage_rows();
+    kvarn_per_stream_state_keeps_records_and_rollback_rows();
     kvarn_compact_read_plan_skips_ownership_holes();
     kvarn_live_stage_groups_match_recent_position_order();
     kvarn_planning_reservations_preserve_group_ownership();
@@ -6500,7 +6471,7 @@ int main() {
         test_cache_ops(GGML_BACKEND_DEVICE_TYPE_CPU, true, 4, head_slices);
         test_cache_ops(GGML_BACKEND_DEVICE_TYPE_GPU, false, 4, head_slices);
     }
-    // W2 dynamic stage-depth coverage: stage_groups=5 (tail_groups=4).
+    // W2 dynamic stage-depth coverage: stage_groups=tail_groups=4.
     test_cache_ops_dynamic_stage(GGML_BACKEND_DEVICE_TYPE_CPU, true, 4);
     test_cache_ops_dynamic_stage(GGML_BACKEND_DEVICE_TYPE_GPU, false, 4);
     test_eager_completed_record(GGML_BACKEND_DEVICE_TYPE_CPU, true);

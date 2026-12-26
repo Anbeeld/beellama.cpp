@@ -239,8 +239,7 @@ static __global__ void ggml_cuda_fattn_kvarn_window_dequant_tiled_kernel(
 
         if (k_from_stage) {
             const int stage_base = k_desc.stream * GGML_CUDA_FATTN_KVARN_DIM * k_desc.stage_groups;
-            const int stage_pos_base = stage_base + (group == 0 ? pos_base :
-                GGML_CUDA_FATTN_KVARN_DIM + ((group - 1) % k_desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos_base);
+            const int stage_pos_base = stage_base + (group % k_desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos_base;
             uint32_t rem = active_mask;
             while (rem != 0u) {
                 const int t = __ffs(rem) - 1;
@@ -321,8 +320,7 @@ static __global__ void ggml_cuda_fattn_kvarn_window_dequant_tiled_kernel(
 
         if (v_from_stage) {
             const int stage_base = v_desc.stream * GGML_CUDA_FATTN_KVARN_DIM * v_desc.stage_groups;
-            v_stage_pos_base = stage_base + (group == 0 ? pos_base :
-                GGML_CUDA_FATTN_KVARN_DIM + ((group - 1) % v_desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos_base);
+            v_stage_pos_base = stage_base + (group % v_desc.tail_groups) * GGML_CUDA_FATTN_KVARN_DIM + pos_base;
         } else if (v_from_record) {
             const int v_record_group = v_desc.stream * v_desc.groups_per_stream + group;
             v_record = v_desc.records +

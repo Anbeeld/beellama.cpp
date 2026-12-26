@@ -35,8 +35,9 @@ def main() -> None:
     for diagnostic in ("seq_pos_min", "seq_pos_max", "earliest_exact", "meta_can_seq_rm"):
         assert diagnostic in seq_rm, f"KVarN removal refusal omits {diagnostic} diagnostics"
 
+    assert "stage_groups(tail_groups)" in source
     tests = KVAR_N_TEST.read_text(encoding="utf-8")
-    assert "llama_kvarn_non_swa_tail_groups(0, 0) + 1" in tests, (
+    assert "int(llama_kvarn_non_swa_tail_groups(0, 0));" in tests, (
         "eager-workspace coverage must derive the production non-SWA stage depth"
     )
 

@@ -68,7 +68,7 @@ static __device__ __forceinline__ int ggml_cuda_fattn_kvarn_stage_pos(
     const int stage_base = desc.stream*GGML_CUDA_FATTN_KVARN_DIM*desc.stage_groups;
     const int stage_slot = assigned_slot >= 0 ? assigned_slot :
         (desc.swa ? group%desc.stage_groups :
-            (group == 0 ? 0 : 1 + ((group - 1)%desc.tail_groups)));
+            group % desc.tail_groups);
     return stage_base + stage_slot*GGML_CUDA_FATTN_KVARN_DIM + pos;
 }
 
@@ -76,18 +76,11 @@ static __device__ __forceinline__ bool ggml_cuda_fattn_kvarn_group_from_stage(
         const ggml_cuda_fattn_kvarn_desc & desc,
         const int group) {
     if (desc.eager_records) {
-        if (!desc.swa && group == 0) {
-            return true;
-        }
         return group == desc.live_group && desc.live_pos < GGML_CUDA_FATTN_KVARN_DIM - 1;
     }
-    if (desc.swa) {
-        const int stage_begin = desc.live_group >= (desc.tail_groups - 1) ?
-            desc.live_group - (desc.tail_groups - 1) : 0;
-        return group >= stage_begin && group <= desc.live_group;
-    }
-    return group == 0 ||
-        (group > 0 && group <= desc.live_group && group + (desc.tail_groups - 1) >= desc.live_group);
+    const int stage_begin = desc.live_group >= (desc.tail_groups - 1) ?
+        desc.live_group - (desc.tail_groups - 1) : 0;
+    return group >= stage_begin && group <= desc.live_group;
 }
 
 static __device__ __forceinline__ bool ggml_cuda_fattn_kvarn_group_from_record(
@@ -103,7 +96,7 @@ static __device__ __forceinline__ bool ggml_cuda_fattn_kvarn_group_from_record(
             return false;
         }
         return desc.swa ? desc.live_group - group < desc.groups_per_stream :
-            group > 0 && group < desc.groups_per_stream;
+            group < desc.groups_per_stream;
     }
     if (desc.swa) {
         const int distance = desc.live_group - group;
@@ -234,7 +227,7 @@ static inline bool ggml_cuda_fattn_kvarn_unwrap_view(
     side.record_dim = int(side.stage->ne[0]);
     side.stage_groups = ggml_get_op_params_i32(cur, GGML_CUDA_FATTN_KVARN_OP_PARAM_STAGE_GROUPS);
     const int tail_groups_param = ggml_get_op_params_i32(cur, GGML_CUDA_FATTN_KVARN_OP_PARAM_TAIL_GROUPS);
-    side.tail_groups = tail_groups_param > 0 ? tail_groups_param : side.stage_groups - 1;
+    side.tail_groups = tail_groups_param > 0 ? tail_groups_param : side.stage_groups;
 
     if (!ggml_cuda_fattn_kvarn_valid_bits(side.bits) || side.n_stream <= 0 || side.stage_groups < 2 ||
             side.tail_groups <= 0 || side.tail_groups > side.stage_groups ||

@@ -196,7 +196,7 @@ llama_kvarn_params llama_kvarn_default_params() {
         /*.swa_value_bits      =*/ 0,
         /*.group               =*/ 128,
         /*.sinkhorn_iters      =*/ 16,
-        /*.sink_tokens         =*/ 128,
+        /*.sink_tokens         =*/ 0,
         /*.window_chunk        =*/ 0,
         /*.fail_if_unsupported =*/ true,
     };
@@ -247,6 +247,9 @@ const llama_kvarn_type_desc * llama_kvarn_type_desc_from_type(llama_kvarn_type t
 const char * llama_kvarn_validate_runtime(
         const llama_kvarn_params & params,
         const llama_kvarn_runtime_requirements & requirements) {
+    if (params.sink_tokens != 0) {
+        return "KVarN sink_tokens is deprecated and must be 0";
+    }
     if (params.type == LLAMA_KVARN_TYPE_DISABLED) {
         return nullptr;
     }
@@ -276,9 +279,6 @@ const char * llama_kvarn_validate_runtime(
     }
     if (params.sinkhorn_iters <= 0) {
         return "KVarN requires at least one Sinkhorn iteration";
-    }
-    if (params.sink_tokens != 128) {
-        return "KVarN currently requires exactly 128 unquantized sink tokens";
     }
     if (!requirements.attention_supported) {
         return "KVarN is not supported by this attention/cache path";
@@ -407,18 +407,18 @@ bool llama_kvarn_reconcile_stage_slots(
 
     std::vector<bool> live(group_capacity, false);
     for (uint32_t group : live_groups) {
-        if (group == 0 || group >= group_capacity || live[group]) {
+        if (group >= group_capacity || live[group]) {
             return false;
         }
         live[group] = true;
     }
 
     std::vector<int32_t> planned(group_capacity, -1);
-    std::vector<bool> used(stage_slot_capacity + 1u, false);
+    std::vector<bool> used(stage_slot_capacity, false);
     if (group_slots.size() == group_capacity) {
         for (uint32_t group : live_groups) {
             const int32_t slot = group_slots[group];
-            if (slot > 0 && uint32_t(slot) <= stage_slot_capacity && !used[size_t(slot)]) {
+            if (slot >= 0 && uint32_t(slot) < stage_slot_capacity && !used[size_t(slot)]) {
                 planned[group] = slot;
                 used[size_t(slot)] = true;
             }
@@ -426,10 +426,10 @@ bool llama_kvarn_reconcile_stage_slots(
     }
 
     for (uint32_t group : live_groups) {
-        if (planned[group] > 0) {
+        if (planned[group] >= 0) {
             continue;
         }
-        const auto free = std::find(used.begin() + 1, used.end(), false);
+        const auto free = std::find(used.begin(), used.end(), false);
         if (free == used.end()) {
             return false;
         }
@@ -472,9 +472,7 @@ std::vector<uint32_t> llama_kvarn_live_stage_groups(
             }
         }
         for (const auto & entry : recent) {
-            if (entry.second > 0) {
-                live.push_back(entry.second);
-            }
+            live.push_back(entry.second);
         }
     }
     std::sort(live.begin(), live.end());
@@ -487,7 +485,7 @@ std::vector<uint32_t> llama_kvarn_stage_only_groups(const std::vector<uint32_t> 
     std::set<uint32_t> groups;
     for (const uint32_t cell : present) {
         const uint32_t group = cell/KVAR_N_GROUP;
-        if (group == 0 || present.count(group*KVAR_N_GROUP + (KVAR_N_GROUP - 1u)) == 0) {
+        if (present.count(group*KVAR_N_GROUP + (KVAR_N_GROUP - 1u)) == 0) {
             groups.insert(group);
         }
     }
@@ -505,8 +503,7 @@ std::vector<llama_kvarn_state_stage_cell> llama_kvarn_select_state_stage_cells(
     if (live_cell_max_p1 == 0) {
         return {};
     }
-    if (stage_groups < 2 || tail_groups == 0 || tail_groups > stage_groups ||
-            (!swa && tail_groups >= stage_groups)) {
+    if (stage_groups < 2 || tail_groups != stage_groups) {
         throw std::invalid_argument("invalid KVarN state stage layout");
     }
 
@@ -516,7 +513,7 @@ std::vector<llama_kvarn_state_stage_cell> llama_kvarn_select_state_stage_cells(
     const std::set<uint32_t> explicit_staged = staged_groups == nullptr ? std::set<uint32_t>{} :
             std::set<uint32_t>(staged_groups->begin(), staged_groups->end());
     std::vector<llama_kvarn_state_stage_cell> result;
-    result.reserve(std::min<size_t>(source_cells.size(), size_t(KVAR_N_GROUP)*(tail_groups + 1u)));
+    result.reserve(std::min<size_t>(source_cells.size(), size_t(KVAR_N_GROUP)*tail_groups));
     for (uint32_t cell : source_cells) {
         if (cell >= live_cell_max_p1) {
             throw std::invalid_argument("KVarN state source cell exceeds the live stream extent");
@@ -525,17 +522,16 @@ std::vector<llama_kvarn_state_stage_cell> llama_kvarn_select_state_stage_cells(
         const uint32_t pos = cell%KVAR_N_GROUP;
         const bool staged = swa ? group >= stage_begin && group <= live_group :
                 (staged_groups != nullptr ? explicit_staged.count(group) != 0 :
-                    group == 0 || (group > 0 && group >= stage_begin && group <= live_group));
+                    group >= stage_begin && group <= live_group);
         if (!staged) {
             continue;
         }
         int32_t assigned_slot = -1;
         if (!swa && group_stage_slots != nullptr && group < group_stage_slots->size()) {
-            assigned_slot = group == 0 ? 0 : group_stage_slots->at(group);
+            assigned_slot = group_stage_slots->at(group);
         }
         const uint32_t slot = assigned_slot >= 0 ? uint32_t(assigned_slot) :
-                (swa ? group%stage_groups :
-                    (group == 0 ? 0 : 1 + ((group - 1)%tail_groups)));
+                group%tail_groups;
         if (slot >= stage_groups) {
             throw std::invalid_argument("invalid KVarN explicit stage assignment");
         }

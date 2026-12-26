@@ -74,7 +74,7 @@ inline uint32_t llama_kvarn_non_swa_tail_groups(uint32_t n_batch, uint32_t n_uba
     // window served from F16, so it does not move the cache away from the
     // reference's single-incomplete-group semantics. That holds because records
     // are eager: ggml_cuda_fattn_kvarn_group_from_stage() ignores tail_groups on
-    // the eager path and serves the sink plus the live group alone. Perplexity
+    // the eager path and serves only the incomplete live group. Perplexity
     // is unchanged between depth 1 and 2 (7.1898 either way, Qwen3.6-27B kvarn6
     // at 4K). On the delayed path from_stage() DOES widen with tail_groups, so
     // anything that turns eager records off must revisit this value.
@@ -312,11 +312,9 @@ public:
     // Reference-faithful staging keeps one incomplete 128-token group lossless.
     // Completed records are committed eagerly, so physical ubatch size does not
     // change the logical exact suffix.
-    //   non-SWA tail_groups = 2 rollback-safe transient slots
+    //   non-SWA tail_groups = 2 rollback-safe slots per sequence
     //   SWA tail_groups     = 2 physical wrap-safety slots
-    //   stage_groups        = tail_groups + 1 for non-SWA, tail_groups for SWA
-    // The +1 is only the permanent sink slot for non-SWA. SWA has no sink slot,
-    // so both F16 slots are physical quantization workspace. The SWA record ring
+    // Every stage slot belongs to the tail. The SWA record ring
     // carries the active ubatch span because early query rows can still attend
     // older window groups after later rows advance the ring.
     uint32_t get_stage_groups() const { return stage_groups; }
@@ -390,7 +388,7 @@ private:
     // Declaration order matters: stage_groups depends on tail_groups, so
     // tail_groups must be declared first (C++ initializes members in order).
     const uint32_t tail_groups;   // non-SWA scheduler span; SWA fixed local tail
-    const uint32_t stage_groups;   // F16 stage depth (non-SWA sink + tail; SWA tail only)
+    const uint32_t stage_groups;   // F16 stage depth
     const bool swa;
     bool indexer_mirror = false;   // set when an index-aware QSA cache mirrors this one
     const uint32_t n_groups_per_stream;
