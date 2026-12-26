@@ -37,14 +37,6 @@ class CorporaTest(unittest.TestCase):
         limits.update(kwargs)
         return lock_corpora(self.sources, self.parts, self.output, **limits)
 
-    def bindings(self, manifest, validation=True):
-        def stage(role):
-            return dict(manifest_sha256=digest({'capture': role}),
-                        token_sha256=manifest['partitions'][role]['token_sha256'],
-                        token_count=manifest['partitions'][role]['token_count'],
-                        corpus_sha256=digest({'serialization': role}))
-        return dict(calibration=stage('calibration'), validation=stage('validation') if validation else None)
-
     def write_manifest(self, value, *, checksum=True):
         value = copy.deepcopy(value)
         if checksum:
@@ -66,11 +58,10 @@ class CorporaTest(unittest.TestCase):
         self.assertNotIn(str(self.source), encoded)
         self.assertNotIn('private-label', encoded)
         self.assertEqual(self.output.read_bytes(), canonical_json(manifest))
-        bindings = self.bindings(manifest)
-        identity = bind_corpora(manifest, bindings, self.tokens[6:9])
+        identity = bind_corpora(manifest, self.tokens[6:9])
         self.assertEqual(identity['manifest_sha256'], manifest['checksum'])
-        self.assertEqual(identity, bind_corpora(load_corpora(self.output), bindings, self.tokens[6:9]))
-        self.assertIsNone(bind_corpora(None, bindings))
+        self.assertEqual(identity, bind_corpora(load_corpora(self.output), self.tokens[6:9]))
+        self.assertIsNone(bind_corpora(None))
 
     def test_ordered_multiple_slices_and_label_path_independence(self):
         self.parts['selection'] = [dict(source='private-label', start=8, end=9),
@@ -84,20 +75,11 @@ class CorporaTest(unittest.TestCase):
         result = lock_corpora({'new-label': other}, parts, self.root/'other.json', max_tokens=100, max_output_bytes=10000, max_files=10)
         self.assertEqual(result, manifest)
 
-    def test_optional_validation_and_reserved_validation(self):
+    def test_only_selection_required(self):
+        self.parts = {'selection': self.parts['selection']}
         manifest = self.lock()
-        self.assertIsNone(bind_corpora(manifest, self.bindings(manifest, False))['validation'])
-        self.output.unlink()
-        del self.parts['validation']
-        manifest = self.lock()
-        self.assertIsNone(manifest['partitions']['validation'])
-        self.assertIsNotNone(bind_corpora(manifest, self.bindings(manifest, False)))
-        self.output.unlink()
-        self.parts['validation'] = None
-        self.assertEqual(self.lock(), manifest)
-        bindings = self.bindings(manifest, False)
-        bindings['validation'] = dict(manifest_sha256='1'*64, token_sha256='2'*64)
-        with self.assertRaises(ValueError): bind_corpora(manifest, bindings)
+        self.assertIsNone(manifest['partitions']['final_test'])
+        bind_corpora(manifest, self.tokens[6:9])
 
     def test_all_cross_role_overlaps_and_duplicates_no_write(self):
         for role in ('calibration', 'validation', 'final_test'):
@@ -151,7 +133,7 @@ class CorporaTest(unittest.TestCase):
             self.parts['selection'] = [chunk]
             with self.assertRaises(ValueError): self.lock()
             self.assertFalse(self.output.exists())
-        for role in ('calibration', 'selection', 'final_test'):
+        for role in ('selection',):
             for value in (None, []):
                 self.parts = copy.deepcopy(original); self.parts[role] = value
                 with self.assertRaises(ValueError): self.lock()
@@ -219,7 +201,7 @@ class CorporaTest(unittest.TestCase):
         value = copy.deepcopy(manifest); value['partitions']['selection']['token_count'] += 1; corruptions.append(value)
         value = copy.deepcopy(manifest); value['partitions']['selection']['chunks'][0]['end'] = 99; corruptions.append(value)
         value = copy.deepcopy(manifest); value['partitions']['selection']['chunks'][0]['start'] = 2; value['partitions']['selection']['token_count'] = 7; corruptions.append(value)
-        value = copy.deepcopy(manifest); value['partitions']['final_test'] = None; corruptions.append(value)
+        value = copy.deepcopy(manifest); value['partitions']['selection'] = None; corruptions.append(value)
         value = copy.deepcopy(manifest); value['sources'][next(iter(value['sources']))]['token_count'] = 0; corruptions.append(value)
         value = copy.deepcopy(manifest); key = next(iter(value['sources'])); value['sources'][key.upper()] = value['sources'].pop(key); corruptions.append(value)
         value = copy.deepcopy(manifest); value['partitions']['selection']['chunks'][0]['token_source_sha256'] = '0'*64; corruptions.append(value)
@@ -234,21 +216,12 @@ class CorporaTest(unittest.TestCase):
         self.output.write_text('{"schema_version":1,"schema_version":1}')
         with self.assertRaises(ValueError): load_corpora(self.output)
 
-    def test_binding_rejects_stale_capture_and_wrong_native_stream(self):
-        manifest = self.lock(); good = self.bindings(manifest)
-        for role in ('calibration', 'validation'):
-            for field, value in (('token_sha256', '0'*64), ('manifest_sha256', 'malformed'), ('token_count', 4)):
-                bindings = copy.deepcopy(good); bindings[role][field] = value
-                with self.assertRaises(ValueError): bind_corpora(manifest, bindings)
+    def test_binding_rejects_wrong_native_stream(self):
+        manifest = self.lock()
         for tokens in (self.tokens[7:9]+self.tokens[6:7], self.tokens[6:8], [1, True, 2], [2**31, 1, 2]):
-            with self.assertRaises(ValueError): bind_corpora(manifest, good, tokens)
-        unknown_count = copy.deepcopy(good); del unknown_count['calibration']['token_count']
-        self.assertIsNotNone(bind_corpora(manifest, unknown_count, self.tokens[6:9]))
-        ordinary=bind_corpora(manifest, {'calibration':None,'validation':None},self.tokens[6:9])
-        self.assertIsNone(ordinary['calibration'])
-        with self.assertRaises(ValueError):bind_corpora(manifest,{'calibration':None,'validation':None},self.tokens[6:8])
+            with self.assertRaises(ValueError): bind_corpora(manifest, tokens)
         value = copy.deepcopy(manifest); value['checksum'] = '0'*64
-        with self.assertRaises(ValueError): bind_corpora(value, good)
+        with self.assertRaises(ValueError): bind_corpora(value)
 
 
 if __name__ == '__main__':

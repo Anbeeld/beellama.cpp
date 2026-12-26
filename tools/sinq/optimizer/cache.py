@@ -14,7 +14,7 @@ import gguf
 from .resources import canonical_json, digest, file_digest, record_cache
 from .schemas import read_json
 
-_REQUIRED = {'source_sha256','tensor_name','shape','source_qtype','qtype','input_sha256','recipe_sha256','imatrix_sha256','codec','sinq','generator','activation','producer'}
+_REQUIRED = {'source_sha256','tensor_name','shape','source_qtype','qtype','input_sha256','recipe_sha256','imatrix_sha256','codec','sinq','generator','producer'}
 
 
 def _valid_scales(values):
@@ -35,14 +35,20 @@ def validate_provenance(p):
         sha(p[k])
     if p['imatrix_sha256'] is not None:
         sha(p['imatrix_sha256'])
-    for k in ('binary_sha256','source_sha256'):
-        sha(p['producer'][k])
-    if not p['codec'] or p['codec'].get('implementation') != 'ggml':
+    producer = p['producer']
+    if not isinstance(producer,dict) or set(producer)!={'binary_sha256','source_sha256','runtime_sha256'}:
+        raise ValueError('invalid native producer fingerprint')
+    for value in producer.values():
+        sha(value)
+    codec = p['codec']
+    if (not isinstance(codec,dict) or set(codec)!={'implementation','chunk_rows','rows_per_expert'}
+            or codec['implementation']!='ggml' or type(codec['chunk_rows']) is not int or codec['chunk_rows']<=0
+            or type(codec['rows_per_expert']) is not int or codec['rows_per_expert']<=0):
         raise ValueError('actual GGML codec provenance required')
     if not isinstance(p['tensor_name'], str) or not p['tensor_name'] or p['tensor_name'].endswith('.sinq_scale2'):
         raise ValueError('invalid base tensor name')
     shape = p['shape']
-    if len(shape) != 2 or any(type(n) is not int or n <= 0 for n in shape):
+    if not isinstance(shape,list) or len(shape)!=2 or any(type(n) is not int or n<=0 for n in shape) or codec['rows_per_expert']!=shape[0]:
         raise ValueError('expected positive row-major matrix shape')
     try:
         q = gguf.GGMLQuantizationType[p['qtype']]
@@ -58,7 +64,7 @@ def validate_provenance(p):
             raise ValueError('invalid SINQ provenance')
         if s['strip_width'] not in (4,8,16,32,64,128,256,512) or shape[1] % s['strip_width'] or s['iterations'] not in (4,8,16):
             raise ValueError('invalid SINQ width/iterations')
-        if not np.isfinite(s['strength']) or not 0 <= s['strength'] <= 1 or s['algorithm'] != 'sinkhorn_log' or not s['numerics']:
+        if type(s['strength']) not in (int,float) or not np.isfinite(s['strength']) or not 0 <= s['strength'] <= 1 or s['algorithm'] != 'sinkhorn_log' or not s['numerics']:
             raise ValueError('invalid SINQ semantics')
     from .schemas import parameters
     g = p['generator']
@@ -69,13 +75,6 @@ def validate_provenance(p):
         if parameters(g)!=g:raise ValueError('noncanonical generator parameters')
         if any(g[key]!=s[key] for key in ('strip_width','iterations','strength')):
             raise ValueError('generator/normalization parameter mismatch')
-        if g['generator']=='awq' and p['activation'] is None:
-            raise ValueError('activation-bound generator requires provenance')
-        if g['generator']=='sinq' and p['activation'] is not None:
-            raise ValueError('ordinary SINQ has no calibration dependency')
-    if p['activation'] is not None:
-        for k in ('source_sha256','split_sha256'):
-            sha(p['activation'][k])
     return shape[0]*shape[1]//block*size
 
 
@@ -506,7 +505,7 @@ class CandidateStore:
             values = np.frombuffer(scales, dtype='<f2')
             if len(scales) != p['shape'][1]*2 or not _valid_scales(values):
                 raise ValueError('invalid serialized F16 diagonal')
-        desc = {'schema_version':2,'provenance':p,'payload':hashlib.sha256(payload).hexdigest(),'payload_bytes':len(payload),'scales':None if scales is None else hashlib.sha256(scales).hexdigest(),'scale_bytes':0 if scales is None else len(scales)}
+        desc = {'schema_version':3,'provenance':p,'payload':hashlib.sha256(payload).hexdigest(),'payload_bytes':len(payload),'scales':None if scales is None else hashlib.sha256(scales).hexdigest(),'scale_bytes':0 if scales is None else len(scales)}
         desc['configuration_id']=digest(p)
         desc['payload_id']=digest({'payload':desc['payload'],'scales':desc['scales']})
         desc['semantic_transform']='stock' if scales is None else 'f16_input_diagonal'
@@ -547,7 +546,7 @@ class CandidateStore:
         if path.stat().st_size > min(self.max_bytes, 1 << 20):
             raise ValueError('descriptor budget exceeded')
         desc = read_json(path, max_bytes=min(self.max_bytes, 1 << 20))
-        if desc.get('schema_version') != 2 or digest(desc) != key:
+        if set(desc) != {'schema_version','provenance','payload','payload_bytes','scales','scale_bytes','configuration_id','payload_id','semantic_transform'} or desc.get('schema_version') != 3 or digest(desc) != key:
             raise ValueError('candidate descriptor hash/schema mismatch')
         p = desc['provenance']
         size = validate_provenance(p)

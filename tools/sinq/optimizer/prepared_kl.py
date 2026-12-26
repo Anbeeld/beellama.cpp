@@ -129,7 +129,7 @@ class PreparedGroupwiseEvaluator:
 
     @property
     def validator(self):
-        from .stages import _validator
+        from .native_codec import _validator
         # Independent ordinary native loader, not the persistent adapter.
         return _validator(self.native_loader,threads=self.oracle.threads)
 

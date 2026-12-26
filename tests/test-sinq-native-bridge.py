@@ -35,30 +35,25 @@ def spec(width=64, iterations=16, strength=1., **kw):
 class Bridge(unittest.TestCase):
     def test_normalization_cache_equivalence_and_eviction(self):
         with tempfile.TemporaryDirectory(prefix='sinq-cache-equivalence-') as tmp:
-            d=Path(tmp);n,k,samples=7,256,3
+            d=Path(tmp);n,k=7,256
             w=np.sin(np.arange(n*k,dtype=np.float32)*.17).reshape(n,k)
-            x=np.cos(np.arange(samples*k,dtype=np.float32)*.31).reshape(samples,k)
-            w.tofile(d/'w.bin');x.tofile(d/'x.bin');(x*.75).tofile(d/'v.bin')
+            w.tofile(d/'w.bin')
             base=[spec(width,it,s) for width in (32,64,128) for it in (4,8,16) for s in (0.,.5,1.)]
-            # Revisit old keys beyond the four-entry FIFO, including both AWQ modes.
-            candidates=base+[dict(s,generator='awq',correction='weight_activation',alpha=.5,**{'lambda':.75}) for s in base]+[
-                dict(base[1],generator='awq',correction='activation_only',alpha=.5,**{'lambda':1.}),
-                dict(base[1],generator='awq',correction='weight_activation',alpha=.5,**{'lambda':0.})]
+            candidates=base+[spec(32,4,.25),spec(32,4,.75)]
             cfg=dict(schema_version=2,operation='generate',weights=str(d/'w.bin'),rows=n,columns=k,
-                codec='q5_0',activations=str(d/'x.bin'),samples=samples,validation=str(d/'v.bin'),validation_samples=samples,
-                held_out=True,objective='output_mse',workspace_bytes=8<<20,max_output_bytes=8<<20,candidates=candidates)
+                codec='q5_0',workspace_bytes=8<<20,max_output_bytes=8<<20,candidates=candidates)
             references=[]
             for i,candidate in enumerate(candidates):
                 directory=d/f'isolated-{i}'
                 r=request(dict(cfg,output=str(directory),threads=1,candidates=[candidate]),d)['candidates'][0]
-                references.append((digest(directory/'candidate-0.f16'),digest(directory/'candidate-0.bin'),r['train_score'],r['validation_score']))
+                references.append((digest(directory/'candidate-0.f16'),digest(directory/'candidate-0.bin')))
             for threads in (1,32):
                 directory=d/f'grid-{threads}';result=request(dict(cfg,output=str(directory),threads=threads),d)
                 self.assertLess(result['normalization_calls'],sum(c['strength']!=0 for c in candidates))
                 self.assertGreater(result['normalization_cache_hits'],0)
                 self.assertLessEqual(result['workspace_bytes'],cfg['workspace_bytes'])
                 for i,r in enumerate(result['candidates']):
-                    self.assertEqual((digest(directory/f'candidate-{i}.f16'),digest(directory/f'candidate-{i}.bin'),r['train_score'],r['validation_score']),references[i])
+                    self.assertEqual((digest(directory/f'candidate-{i}.f16'),digest(directory/f'candidate-{i}.bin')),references[i])
 
     def test_plan_config(self):
         with tempfile.TemporaryDirectory(prefix='sinq-plan-') as tmp:
@@ -101,8 +96,8 @@ class Bridge(unittest.TestCase):
             self.assertEqual([c['parameters'] for c in result['candidates']],candidates)
             self.assertEqual(len({c['payload'] for c in result['candidates']}),72)
             for item in result['candidates']:
-                self.assertIsNone(item['train_score'])
-                self.assertIsNone(item['validation_score'])
+                self.assertNotIn('train_score',item)
+                self.assertNotIn('validation_score',item)
                 u=np.fromfile(d/'out'/item['scales'],dtype='<f2').astype(np.float32)
                 self.assertTrue(np.all(np.isfinite(u)&(u>0)))
                 if item['parameters']['strength']==0:
@@ -113,7 +108,8 @@ class Bridge(unittest.TestCase):
                             codec='q5_0',output=str(d/f"oracle-{item['index']}"),threads=1)
                 stock=request(oracle,d)
                 self.assertEqual(digest(d/'out'/item['payload']),digest(Path(oracle['output'])/stock['payload']))
-            invalid=[{**cfg,'strip_width':64},{**cfg,'schema_version':1},{**cfg,'max_shortlist':1},
+            invalid=[{**cfg,'activations':'removed'},{**cfg,'operation':'score'},{**cfg,'operation':'score-many'},
+                     {**cfg,'strip_width':64},{**cfg,'schema_version':1},{**cfg,'max_shortlist':1},
                      {**cfg,'rows':3.5},{**cfg,'workspace_bytes':-1},{**cfg,'columns':510},
                      {**cfg,'candidates':[]},{**cfg,'candidates':[spec(48)]},
                      {**cfg,'candidates':[spec(64,7)]},{**cfg,'candidates':[spec(strength=1.1)]},
@@ -128,20 +124,18 @@ class Bridge(unittest.TestCase):
             request(cfg,d,raw=text.replace('"schema_version": 2','"schema_version": 2, "schema_version": 2'),ok=False)
             request(cfg,d,raw=text.replace('"strength": 0.0','"strength": 1e999',1),ok=False)
 
-    def test_actual_codecs_and_rescore(self):
+    def test_actual_codecs_and_decode(self):
         codecs=('iq1_s','iq1_m','iq2_xxs','iq2_xs','iq2_s','iq3_xxs','iq3_s','iq4_nl','iq4_xs','q2_k','q3_k','q4_k','q5_k','q4_0','q4_1','q5_0','q5_1','q6_k','q8_0')
         with tempfile.TemporaryDirectory(prefix='sinq-bridge-') as tmp:
-            d=Path(tmp);n,k,samples=3,256,4
+            d=Path(tmp);n,k=3,256
             w=np.sin(np.arange(n*k,dtype=np.float32)*.17).reshape(n,k)
-            x=np.cos(np.arange(samples*k,dtype=np.float32)*.31).reshape(samples,k)
-            w.tofile(d/'w.bin');x.tofile(d/'x.bin');np.ones(k,dtype='<f4').tofile(d/'im.bin')
-            awq=lambda correction,alpha,lam:{**spec(strength=.75),'generator':'awq','correction':correction,'alpha':alpha,'lambda':lam}
-            candidates=[spec(strength=.75),awq('weight_activation',.5,1.),awq('weight_activation',.5,.5),awq('activation_only',.5,.5),awq('activation_only',0.,1.),awq('weight_activation',.2,0.)]
+            w.tofile(d/'w.bin');np.ones(k,dtype='<f4').tofile(d/'im.bin')
+            candidates=[spec(strength=s) for s in (0.,.25,.5,.75)]+[spec(width,strength=0.) for width in (16,32)]
             for codec in codecs:
                 with self.subTest(codec=codec):
                     work=d/codec;work.mkdir()
                     cfg=dict(schema_version=2,operation='generate',weights=str(d/'w.bin'),source_type='f32',
-                             activations=str(d/'x.bin'),samples=samples,importance=str(d/'im.bin'),rows=n,columns=k,
+                             importance=str(d/'im.bin'),rows=n,columns=k,
                              codec=codec,output=str(work/'out'),threads=4,workspace_bytes=4<<20,max_output_bytes=4<<20,candidates=candidates)
                     result=request(cfg,work)
                     self.assertEqual(len(result['candidates']),6);self.assertEqual(result['encode_count'],6)
@@ -163,16 +157,6 @@ class Bridge(unittest.TestCase):
                         request(dec,work);request({**dec,'scales':str(scales),'output':str(effective)},work)
                         decoded=np.fromfile(raw,dtype='<f4').reshape(n,k)
                         np.testing.assert_array_equal(np.fromfile(effective,dtype='<f4').reshape(n,k),(decoded*u).astype(np.float32))
-                        original_hash=digest(packed)
-                        for objective in ('output_l1','output_mse'):
-                            score=dict(schema_version=2,operation='score',weights=str(d/'w.bin'),activations=str(d/'x.bin'),samples=samples,
-                                       payload=str(packed),scales=str(scales),rows=n,columns=k,codec=codec,objective=objective,
-                                       output=str(work/f"score-{item['index']}-{objective}.json"),threads=4)
-                            scored=request(score,work)
-                            error=x.astype(np.float64)@(decoded.astype(np.float64)*u.astype(np.float64)-w.astype(np.float64)).T
-                            expected=float(np.abs(error).mean() if objective=='output_l1' else (error**2).mean())
-                            self.assertAlmostEqual(scored['train_score'],expected,delta=1e-11)
-                            self.assertEqual(scored['encode_count'],0);self.assertEqual(original_hash,digest(packed))
                     # Endpoint equal payloads retain distinct parameter descriptors/paths.
                     for index in (4,5):
                         self.assertNotEqual(result['candidates'][index]['parameters'],result['candidates'][0]['parameters'])

@@ -16,7 +16,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'gguf-py')]
 import gguf
 from tools.sinq.optimizer.kl import NativeKLEvaluator
 from tools.sinq.optimizer.resources import digest, file_digest
-from tools.sinq.optimizer.selector import Group, State, coordinate_descent
+from tools.sinq.optimizer.kl import ROW_FIELDS, score_rows, verify_reference_policy
 
 
 class ProvenanceTests(unittest.TestCase):
@@ -82,13 +82,13 @@ class ProvenanceTests(unittest.TestCase):
                 self.interrupt_model = None
                 raise TimeoutError('synthetic native interruption')
             value = (3 - self.models.index(model)) / 10
-            rows = [dict(input_index=i, context_position=i % 2, target_token=token, kld=value)
+            rows = [dict(input_index=i, context_position=i % 2, target_token=token, kld=value, base_nll=1., candidate_nll=2., top1_agree=1, candidate_top1=3)
                     for i, token in enumerate(self.tokens[1:])]
             if self.rows_mutation:
                 self.rows_mutation(rows)
             output = Path(args[args.index('--kld-token-output') + 1])
             with output.open('w', newline='') as stream:
-                writer = csv.DictWriter(stream, fieldnames=['input_index', 'context_position', 'target_token', 'kld'], delimiter='\t')
+                writer = csv.DictWriter(stream, fieldnames=ROW_FIELDS, delimiter='\t')
                 writer.writeheader()
                 writer.writerows(rows)
         log = (b'offloaded 0/2 layers to GPU\n' if '--no-op-offload' in args else
@@ -160,6 +160,10 @@ class ProvenanceTests(unittest.TestCase):
             'last target': lambda rows: rows[-1].update(target_token=0),
             'missing target': lambda rows: rows.pop(),
             'extra target': lambda rows: rows.append(dict(rows[-1])),
+            'base nll': lambda rows: rows[0].update(base_nll='nan'),
+            'candidate nll': lambda rows: rows[0].update(candidate_nll='inf'),
+            'agreement': lambda rows: rows[0].update(top1_agree=2),
+            'top1': lambda rows: rows[0].update(candidate_top1=8),
             'nan': lambda rows: rows[-1].update(kld='nan'),
             'positive infinity': lambda rows: rows[-1].update(kld='inf'),
             'negative infinity': lambda rows: rows[-1].update(kld='-inf'),
@@ -174,42 +178,68 @@ class ProvenanceTests(unittest.TestCase):
         self.rows_mutation = None
         self.assertEqual(evaluator.evaluate(self.models[1], self.corpus, reference), .2)
 
-    def test_interrupted_cuda_checkpoint_reuses_scores_and_rejects_changed_policy(self):
-        evaluator = self.evaluator()
-        reference, manifest = self.reference(evaluator)
-        provenance = dict(policy=evaluator.policy, reference_sha256=file_digest(reference),
-                          reference_manifest=digest(manifest), source_sha256=file_digest(self.models[0]))
-        initial = State.create({'weight': '0'}, provenance)
-        groups = [Group('weight', ('weight',), ({'weight': '1'}, {'weight': '2'}))]
-        checkpoint = self.directory / 'checkpoint.json'
 
-        def evaluate(state):
-            model = self.models[int(dict(state.assignment)['weight'])]
-            return evaluator.evaluate(model, self.corpus, reference)
+    def test_interrupted_evaluation_and_resume(self):
+        evaluator=self.evaluator()
+        reference,_=self.reference(evaluator)
+        cache=self.directory/'scores'
+        def score(model,limit=0):
+            return evaluator.evaluate(model,self.corpus,reference,cache_directory=cache,ctx_limit=limit)
+        score(self.models[1])
+        self.interrupt_model=self.models[2]
+        with self.assertRaises(TimeoutError):score(self.models[2])
+        self.assertEqual(len(list(cache.iterdir())),1)
+        self.assertEqual(score(self.models[1]),.2)
+        self.assertEqual(score(self.models[2]),.1)
+        self.assertEqual(self.evaluations,[self.models[1],self.models[2],self.models[2]])
+        key=evaluator.last_execution['evaluation_id']
+        score(self.models[2],2)
+        self.assertNotEqual(key,evaluator.last_execution['evaluation_id'])
+        self.assertEqual(len(list(cache.iterdir())),3)
+        with self.assertRaises(ValueError):
+            self.evaluator(cache_type_k='f16').evaluate(self.models[1],self.corpus,reference,cache_directory=cache)
 
-        self.interrupt_model = self.models[2]
-        with self.assertRaisesRegex(TimeoutError, 'synthetic native interruption'):
-            coordinate_descent(initial, groups, evaluate, checkpoint=checkpoint)
-        saved = json.loads(checkpoint.read_bytes())
-        self.assertEqual(len(saved['scores']), 2)
-        self.assertEqual(saved['trace'][-1]['status'], 'failed')
-        result = coordinate_descent(initial, groups, evaluate, checkpoint=checkpoint)
-        self.assertEqual(dict(result.state.assignment), {'weight': '2'})
-        self.assertEqual(result.score, .1)
-        self.assertEqual(result.evaluations, 3)
-        self.assertEqual(self.evaluations.count(self.models[0]), 1)
-        self.assertEqual(self.evaluations.count(self.models[1]), 1)
-        self.assertEqual(self.evaluations.count(self.models[2]), 2)
-        before = list(self.evaluations)
-        repeated = coordinate_descent(initial, groups, evaluate, checkpoint=checkpoint)
-        self.assertEqual(repeated.state, result.state)
-        self.assertEqual(self.evaluations, before)
-        changed = State.create({'weight': '0'}, dict(provenance, policy=self.evaluator(flash_attention='off').policy))
-        with self.assertRaisesRegex(ValueError, 'checkpoint provenance'):
-            coordinate_descent(changed, groups, evaluate, checkpoint=checkpoint)
-        self.assertEqual(self.evaluations, before)
-        self.assert_payload_integrity()
+    def test_sparse_rows(self):
+        header=dict(context=5,vocabulary=15,tokens=list(range(14)))
+        path=self.directory/'tokens.tsv'
+        rows=[[i,i%5,i+1,i,0,1,0,2] for i in (0,1,5,6,10,11)]
+        def write(items):
+            with path.open('w',newline='') as stream:
+                writer=csv.writer(stream,delimiter='\t')
+                writer.writerow(ROW_FIELDS)
+                writer.writerows(items)
+        write(rows)
+        result=score_rows(path,header,2)
+        self.assertEqual(result['score'],5.5)
+        self.assertEqual(result['logical_consumed_bytes'],24+56+6*40)
+        for bad in (rows[:-1],rows[::-1],rows+[rows[0]]):
+            write(bad)
+            with self.assertRaises(ValueError):score_rows(path,header,2)
+        for n in (-1,1,True,2**31):
+            with self.assertRaises(ValueError):score_rows(path,header,n)
+
+    def test_selector_reference_policy_and_source(self):
+        from tools.sinq.optimizer.kl import _kl_evaluator
+        evaluator=self.evaluator('cpu')
+        reference,manifest=self.reference(evaluator)
+        executable=self.directory/('llama-perplexity.exe' if sys.platform=='win32' else 'llama-perplexity')
+        executable.write_bytes(self.executable.read_bytes())
+        config=dict(source=self.models[0],selection=self.corpus,bin_dir=self.directory,
+                    execution=dict(backend='cpu',devices=[],context=2,batch=2,microbatch=2,threads=1,
+                                   cache_type_k='bf16',cache_type_v='bf16',flash_attention='on'),
+                    limits=dict(timeout_seconds=10),reference=dict(file=reference,manifest=str(reference)+'.json'))
+        self.assertEqual(_kl_evaluator(config,max_tokens=8).policy,manifest['policy'])
+        with self.assertRaises(ValueError):_kl_evaluator(dict(config,source=self.models[1]),max_tokens=8)
+
+    def test_prepared_device_exception(self):
+        origin=self.evaluator().policy
+        self.gpu_uuid='GPU-aaaaaaaa-204c-4054-14a8-5b97ae4f16fd'
+        peer=self.evaluator().policy
+        with self.assertRaises(ValueError):verify_reference_policy(origin,peer)
+        verify_reference_policy(origin,peer,prepared=True,reference_policy_sha256=digest(origin))
+        for other in (dict(peer,threads=2),dict(peer,gpu=dict(peer['gpu'],driver='changed'))):
+            with self.assertRaises(ValueError):
+                verify_reference_policy(origin,other,prepared=True,reference_policy_sha256=digest(origin))
 
 
-if __name__ == '__main__':
-    unittest.main()
+if __name__=='__main__':unittest.main()

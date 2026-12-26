@@ -9,11 +9,8 @@ import sys
 from .resources import file_digest, observe_phase
 
 
-_REQUIRED_DEPENDENCIES = (
-    'numpy', 'torch', 'transformers', 'safetensors', 'gguf', 'huggingface-hub',
-)
-_TREES = ('tools/sinq/optimizer', 'gguf-py/gguf', 'conversion')
-_FILES = ('tools/sinq/export_activations.py', 'convert_hf_to_gguf.py')
+_REQUIRED_DEPENDENCIES = ('numpy', 'gguf')
+_TREES = ('tools/sinq/optimizer', 'gguf-py/gguf')
 
 
 def _checked(root, path):
@@ -115,12 +112,6 @@ def implementation_fingerprint(root=None):
         if not any(path.suffix == '.py' for path in sources):
             raise ValueError('empty implementation tree: ' + name)
         paths.extend(sources)
-    for name in _FILES:
-        path = root / name
-        _checked(root, path)
-        if not path.is_file():
-            raise ValueError('missing implementation file: ' + name)
-        paths.append(path)
     files = {}
     for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
         files[path.relative_to(root).as_posix()] = file_digest(path)

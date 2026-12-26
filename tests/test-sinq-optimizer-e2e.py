@@ -75,8 +75,7 @@ def workflow(d,binaries):
     binary=lambda name:str(binaries/(name+suffix))
     bridge=binary('llama-sinq-native');loader=binary('llama-sinq-model');quantizer=binary('llama-quantize')
     narrow_discovery(d,binaries)
-    spec=importlib.util.spec_from_file_location('fixture',ROOT/'tests/test-sinq-groupwise-kl.py')
-    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    import sinq_test_fixture as module
     source=d/'source.gguf';module.native_fixture(source)
     names=['blk.0.ffn_up.weight','blk.0.ssm_out.weight','blk.1.attn_output.weight']
     tensors=gguf.GGUFReader(source)

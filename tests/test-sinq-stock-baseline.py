@@ -31,7 +31,7 @@ class BaselineTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('SINQ_NATIVE_BIN'),'requires native CPU binaries')
     def test_native_reencode_closure_and_mismatch(self):
-        spec=importlib.util.spec_from_file_location('fixture',ROOT/'tests/test-sinq-groupwise-kl.py'); fixture=importlib.util.module_from_spec(spec); spec.loader.exec_module(fixture)
+        import sinq_test_fixture as fixture
         binaries=Path(os.environ['SINQ_NATIVE_BIN']); suffix='.exe' if os.name=='nt' else ''; quantizer=binaries/('llama-quantize'+suffix)
         with tempfile.TemporaryDirectory() as directory:
             d=Path(directory); source=d/'source.gguf'; fixture.native_fixture(source)

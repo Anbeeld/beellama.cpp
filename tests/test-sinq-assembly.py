@@ -46,12 +46,11 @@ class AssemblyTest(unittest.TestCase):
 
     def test_removed_anchor_inputs_are_not_public_assembly_config(self):
         from tools.sinq.optimizer.schemas import validate_config
-        c=dict(schema_version=2,inputs=dict(source_gguf='s',candidate_manifest='c',native_loader='l'),
-            selection=dict(assignment={'a':'id'}),limits=dict(workspace_bytes=1024,max_artifact_bytes=1024,max_files=16),
-            output=dict(gguf='assembled.gguf'))
+        from importlib import import_module
+        selector_config = import_module('test-sinq-optimizer-contract').config
         for key in ('anchor_gguf','anchor_manifest','allocation_audit'):
-            bad={**c,'inputs':{**c['inputs'],key:'old.json'}}
-            with self.subTest(key=key),self.assertRaises(ValueError):validate_config(bad,'assemble')
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_config({**selector_config(),key:'old.json'})
 
     def test_bytes_namespace_stock_and_alias(self):
         with tempfile.TemporaryDirectory() as d:
@@ -71,7 +70,7 @@ class AssemblyTest(unittest.TestCase):
             r=gguf.GGUFReader(d/'stock.gguf');self.assertFalse(any(k.startswith('beellama.qk_sinq.') for k in r.fields));r.data._mmap.close()
             with self.assertRaises(ValueError):assemble(base,base,s,{name:key},native_validate=lambda path:None)
 
-    def test_three_groups_all_stock_sinq_awq_states(self):
+    def test_three_groups_stock_two_sinq_states(self):
         with tempfile.TemporaryDirectory() as d:
             d=Path(d);base=d/'base.gguf';names=['blk.0.ffn_down.weight','blk.0.attn_q.weight','blk.0.ssm_out.weight']
             values=np.ones((2,256),dtype='<f2');w=gguf.GGUFWriter(base,'qwen35')
@@ -85,7 +84,7 @@ class AssemblyTest(unittest.TestCase):
                 for state in range(3):
                     spec=dict(p)
                     if state==0:spec.update(sinq=None,generator={'generator':'stock'})
-                    elif state==2:spec.update(generator={**p['generator'],'generator':'awq','correction':'weight_activation','alpha':.5,'lambda':1.},activation={'source_sha256':before,'split_sha256':before})
+                    elif state==2:spec.update(generator=dict(p['generator'],strength=.5),sinq=dict(p['sinq'],strength=.5))
                     choices[name].append(s.put(spec,packed,None if state==0 else np.full(256,1+state/4,dtype='<f2').tobytes()))
             for number,states in enumerate(itertools.product(range(3),repeat=3)):
                 assignment={name:choices[name][state] for name,state in zip(names,states)}
@@ -112,8 +111,7 @@ class AssemblyTest(unittest.TestCase):
     def test_complete_stock_baseline_preserves_unselected_quantized_bytes(self):
         import re
         from tools.sinq.optimizer.baseline import lock_baseline
-        spec=importlib.util.spec_from_file_location('baseline_fixture',ROOT/'tests/test-sinq-groupwise-kl.py')
-        fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+        import sinq_test_fixture as fixture
         binaries=Path(os.environ['SINQ_NATIVE_BIN']);suffix='.exe' if os.name=='nt' else ''
         quantizer=binaries/('llama-quantize'+suffix);env=dict(os.environ,OMP_NUM_THREADS='32',MKL_NUM_THREADS='32',CUDA_VISIBLE_DEVICES='')
         def run(args):
@@ -139,6 +137,10 @@ class AssemblyTest(unittest.TestCase):
             config=d/'direct.json';config.write_text(json.dumps(dict(schema_version=2,defaults=dict(generator='sinq',strip_width=64,iterations=16,strength=1.0),targets=dict(include=selected))))
             run(common+['--sinq-config',config,source,conditioned,'Q8_0','32'])
             r=gguf.GGUFReader(conditioned);data={t.name:t for t in r.tensors};expected=inventory(stock)
+            for name,(q,shape,payload) in expected.items():
+                original_shape=original[name][1]
+                self.assertEqual(shape+[1]*(4-len(shape)),original_shape+[1]*(4-len(original_shape)))
+                expected[name]=(q,original_shape,payload)
             for name in ['token_embd.weight','output.weight']+selected:self.assertEqual(expected[name][0],'Q5_0')
             store=CandidateStore(d/'cache');assignment={}
             for name in selected:
@@ -146,6 +148,7 @@ class AssemblyTest(unittest.TestCase):
                 p.update(source_sha256=file_digest(source),input_sha256=hashlib.sha256(raw).hexdigest(),source_qtype=q,
                     shape=list(reversed(shape)),qtype=recipe[name],recipe_sha256=manifest['recipe_sha256'])
                 p['sinq'].update(strength=1.,numerics='serialized-f16-diagonal');p['generator']['strength']=1.
+                p['codec']['rows_per_expert']=p['shape'][0]
                 p['producer']['binary_sha256']=file_digest(quantizer)
                 assignment[name]=store.put(p,data[name].data.tobytes(),data[name+'.sinq_scale2'].data.tobytes())
             r.data._mmap.close();output=d/'assembled.gguf'
@@ -169,8 +172,7 @@ class AssemblyTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('SINQ_NATIVE_BIN'),'requires native CPU binaries')
     def test_actual_native_payload_and_loader(self):
-        spec=importlib.util.spec_from_file_location('kl_fixture',Path(__file__).with_name('test-sinq-groupwise-kl.py'))
-        fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+        import sinq_test_fixture as fixture
         binaries=Path(os.environ['SINQ_NATIVE_BIN']);suffix='.exe' if os.name=='nt' else ''
         env=dict(os.environ,OMP_NUM_THREADS='32',MKL_NUM_THREADS='32',CUDA_VISIBLE_DEVICES='')
         with tempfile.TemporaryDirectory() as d:
@@ -184,6 +186,7 @@ class AssemblyTest(unittest.TestCase):
                 tensor=next(t for t in reader.tensors if t.name==name);scales=next(t for t in reader.tensors if t.name==name+'.sinq_scale2')
                 p=m.provenance(name);p.update(source_sha256=file_digest(source),input_sha256=hashlib.sha256(next(t for t in original.tensors if t.name==name).data.tobytes()).hexdigest(),shape=[512,256],source_qtype='F32',qtype=q)
                 p['sinq'].update(strength=1.,numerics='serialized-f16-diagonal');p['generator']['strength']=1.
+                p['codec']['rows_per_expert']=p['shape'][0]
                 p['producer']['binary_sha256']=file_digest(binary);key=store.put(p,tensor.data.tobytes(),scales.data.tobytes())
                 reader.data._mmap.close();original.data._mmap.close()
                 def load(path):

@@ -71,6 +71,18 @@ class ExecutionTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'CUDA'):self.cuda()
         with patch('subprocess.run',side_effect=self.native):e=self.cuda()
         with patch('subprocess.run',return_value=subprocess.CompletedProcess([],1,b'',b'out of memory')),self.assertRaises(RuntimeError):e._run('m','c','r','t')
+    def test_uuid_deadline_and_sparse_flag(self):
+        from tools.sinq.optimizer.kl import resolve_cuda_devices
+        with patch('subprocess.run',side_effect=self.native) as run:
+            with self.assertRaises(RuntimeError):resolve_cuda_devices([0,GPU])
+            e=NativeKLEvaluator(self.exe,execution=dict(backend='cuda',cuda_device=GPU))
+            e._run('m','c','r','t',ctx_limit=2)
+            args=run.call_args.args[0]
+            self.assertEqual(args[args.index('--ppl-full-ctx-limit')+1],'2')
+            self.assertEqual(e.gpu['index'],0)
+            e.deadline_ns=0
+            with self.assertRaises(TimeoutError):e._run('m','c','r','t')
+
     def test_invalid_policy(self):
         for p in ([],{'backend':'other'},{'backend':'cpu','cuda_device':0},{'backend':'cuda'},{'backend':'cuda','cuda_device':True},{'cache_type_k':'garbage'},{'flash_attention':'yes'},{'gpu_layers':0},{'cublas_compute_type':'garbage'}):
             with self.subTest(p=p),self.assertRaises(ValueError):NativeKLEvaluator(self.exe,execution=p)

@@ -1,4 +1,4 @@
-"""Locked original token occurrences, independent of capture serialization and paths.
+"""Locked original token occurrences, independent of serialization and paths.
 
 Source and stage hashes cover raw little-endian uint32 token bytes. Chunks retain
 explicit concatenation order; independence is disjoint original source indices,
@@ -18,7 +18,7 @@ import tempfile
 from .resources import canonical_json, digest, reject_alias
 
 ROLES = ('calibration', 'validation', 'selection', 'final_test')
-_REQUIRED = frozenset(('calibration', 'selection', 'final_test'))
+_REQUIRED = frozenset(('selection',))
 _BLOCK = 1 << 20
 _HASH = re.compile(r'[0-9a-f]{64}\Z')
 
@@ -76,7 +76,7 @@ def _validate(manifest):
         stage = manifest['partitions'][role]
         if stage is None:
             if role in _REQUIRED:
-                raise ValueError('calibration, selection and final_test partitions are required')
+                raise ValueError('selection partition is required')
             continue
         _fields(stage, {'token_sha256', 'token_count', 'chunks'})
         _hash(stage['token_sha256'])
@@ -171,7 +171,7 @@ def lock_corpora(token_sources, partitions, output, *, max_tokens, max_output_by
         raise ValueError('nonempty corpus token_sources mapping required')
     if len(token_sources)+1 > max_files:
         raise ValueError('corpus file budget exceeded')
-    _fields(partitions, _REQUIRED, {'validation'})
+    _fields(partitions, _REQUIRED, set(ROLES) - _REQUIRED)
     paths = {}
     counts = {}
     for label, path in token_sources.items():
@@ -186,7 +186,7 @@ def lock_corpora(token_sources, partitions, output, *, max_tokens, max_output_by
         raise FileExistsError('corpus output already exists')
     # Validate caller ranges before any token scan or mapping.
     for role, chunks in partitions.items():
-        if chunks is None and role == 'validation':
+        if chunks is None and role not in _REQUIRED:
             continue
         if not isinstance(chunks, list) or not chunks:
             raise ValueError('nonempty corpus role partitions required')
@@ -254,40 +254,12 @@ def load_corpora(path):
     return _validate(value)
 
 
-def bind_corpora(manifest, bindings, selection_tokens=None):
-    """Bind actual captured token digests, optionally checking native alignment.
-
-    None means no corpus lock was supplied. Otherwise return a path-free identity
-    with manifest_sha256 (the lock checksum), calibration and validation capture
-    bindings. Capture manifest_sha256 identifies the capture, NOT this lock;
-    corpus_sha256, if present, is serialization provenance, not token identity.
-    Known counts must match; returned bindings always include the stage count.
-    """
+def bind_corpora(manifest, selection_tokens=None):
+    """Verify native selection alignment without reading held-out text."""
     if manifest is None:
         return None
     manifest = _validate(manifest)
-    _fields(bindings, {'calibration', 'validation'})
     result = {'manifest_sha256': manifest['checksum']}
-    for role in ('calibration', 'validation'):
-        binding = bindings[role]
-        stage = manifest['partitions'][role]
-        if binding is None:
-            result[role] = None
-            continue
-        if stage is None:
-            raise ValueError('captured validation has no reserved corpus partition')
-        _fields(binding, {'manifest_sha256', 'token_sha256'}, {'token_count', 'corpus_sha256'})
-        _hash(binding['manifest_sha256'])
-        _hash(binding['token_sha256'])
-        if 'corpus_sha256' in binding:
-            _hash(binding['corpus_sha256'])
-        if binding['token_sha256'] != stage['token_sha256']:
-            raise ValueError(role+' capture token digest does not match corpus partition')
-        if 'token_count' in binding:
-            _integer(binding['token_count'])
-            if binding['token_count'] != stage['token_count']:
-                raise ValueError(role+' capture token count does not match corpus partition')
-        result[role] = dict(binding, token_count=stage['token_count'])
     if selection_tokens is not None:
         stage = manifest['partitions']['selection']
         if not isinstance(selection_tokens, list) or len(selection_tokens) != stage['token_count']:

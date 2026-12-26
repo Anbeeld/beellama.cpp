@@ -26,10 +26,9 @@ class ImplementationTest(unittest.TestCase):
         self.paths = [
             'tools/sinq/optimizer/cache.py', 'tools/sinq/optimizer/resources.py',
             'tools/sinq/optimizer/schemas.py', 'tools/sinq/optimizer/nested/helper.py',
-            'tools/sinq/export_activations.py', 'gguf-py/gguf/gguf_writer.py',
+            'gguf-py/gguf/gguf_writer.py',
             'gguf-py/gguf/gguf_reader.py', 'gguf-py/gguf/quants.py',
-            'gguf-py/gguf/py.typed', 'conversion/base.py',
-            'conversion/nested/helper.py', 'convert_hf_to_gguf.py',
+            'gguf-py/gguf/py.typed',
         ]
         for name in self.paths:
             path = self.root / name
@@ -67,7 +66,7 @@ class ImplementationTest(unittest.TestCase):
         before = self.fingerprint()
         dependencies = before['versions']['dependencies']
         self.assertEqual(dependencies['numpy'], '2.0')
-        for name in ('torch', 'transformers', 'safetensors', 'gguf', 'huggingface-hub'):
+        for name in ('gguf',):
             self.assertIsNone(dependencies[name])
         with patch.object(implementation.metadata, 'distributions', return_value=[
                 Distribution('numpy', '2.0'), Distribution('indirect-helper', '1.1')]):
@@ -122,8 +121,7 @@ class ImplementationTest(unittest.TestCase):
         self.assertEqual(before, self.fingerprint())
 
     def test_missing_required_inputs_fail_closed(self):
-        for name in ('tools/sinq/optimizer', 'gguf-py/gguf', 'conversion',
-                     'tools/sinq/export_activations.py', 'convert_hf_to_gguf.py'):
+        for name in implementation._TREES:
             with self.subTest(name=name):
                 path = self.root / name
                 moved = path.with_name(path.name + '.saved')

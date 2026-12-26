@@ -1,5 +1,4 @@
 """Bounded generation input authentication and imatrix-reader lifetimes."""
-import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -15,7 +14,10 @@ from tools.sinq.optimizer import generate as generation,prepared,generation_stat
 
 
 def write_imatrix(path,names):
-    writer=gguf.GGUFWriter(path,'qwen35')
+    writer=gguf.GGUFWriter(path,'imatrix')
+    writer.add_array('imatrix.datasets',['synthetic'])
+    writer.add_uint32('imatrix.chunk_count',1)
+    writer.add_uint32('imatrix.chunk_size',2)
     for name in names:
         writer.add_tensor(name+'.in_sum2',np.full(256,4,dtype='<f4'))
         writer.add_tensor(name+'.counts',np.array([2],dtype='<f4'))
@@ -23,6 +25,25 @@ def write_imatrix(path,names):
 
 
 class ImportanceReaderTests(unittest.TestCase):
+    def test_topology_precedence_and_ambiguity(self):
+        def roles(layer,names):
+            return [f'blk.{layer}.{name}.weight' for name in names.split()]
+        separate=roles(0,'attn_q attn_k attn_v attn_output')
+        fused=roles(1,'attn_qkv attn_q_norm attn_k_norm attn_output')
+        recurrent=roles(2,'attn_qkv attn_gate ssm_conv1d ssm_out')
+        gated=roles(3,'attn_qkv_gate ssm_conv1d ssm_out')
+        names=separate+fused+recurrent+gated+roles(4,'ffn_up')
+        meta={'qwen35.block_count':5,'qwen35.nextn_predict_layers':1,
+              'qwen35.attention.recurrent_layers':[0,0,1,1,0],'qwen35.full_attention_interval':1}
+        self.assertEqual(generation.classify_blocks(meta,names),['full_attention']*2+['recurrent_ssm']*2)
+        self.assertEqual(generation.classify_blocks({'qwen35.block_count':2,'qwen35.full_attention_interval':2},
+                         roles(0,'attn_qkv attn_gate ssm_conv1d ssm_out')+fused),['recurrent_ssm','full_attention'])
+        for bad in (names[1:],names+roles(1,'ssm_out'),names+roles(2,'attn_output'),roles(0,'attn_qkv')):
+            with self.assertRaises(ValueError):generation.classify_blocks(meta,bad)
+        for flags in ([0,0,1,1,1],[0,0],1):
+            with self.assertRaises(ValueError):
+                generation.classify_blocks({**meta,'qwen35.attention.recurrent_layers':flags},names)
+
     def test_guarded_runtime_identity_preserves_original_dictionary(self):
         from tools.sinq.optimizer.implementation import native_runtime_fingerprint
         from tools.sinq.optimizer.resources import file_digest
@@ -55,16 +76,88 @@ class ImportanceReaderTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('SINQ_NATIVE_BIN'),'local native binaries not configured')
 class GenerationSessionTests(unittest.TestCase):
     def setUp(self):
-        spec=importlib.util.spec_from_file_location('generation_resume_fixture',ROOT/'tests/test-sinq-generation-resume.py')
-        fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
-        fixture.NativeGenerationResumeTests.setUp(self)
-        self.config.pop('activation_manifest')
-        self.config['resolved_candidates']=[s for s in self.config['resolved_candidates'] if s['generator']=='sinq']
-        self.imatrix=self.d/'imatrix.gguf';write_imatrix(self.imatrix,self.names)
-        self.config['native_quantizer']['imatrix_path']=str(self.imatrix)
+        from sinq_test_fixture import native_fixture
+        from importlib import import_module
+        selector_config = import_module('test-sinq-optimizer-contract').config
+        from tools.sinq.optimizer.baseline import resolve_stock
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.d=Path(temp.name)
+        self.output=self.d/'bank'
+        source=self.d/'source.gguf'
+        native_fixture(source)
+        self.names=['blk.0.ffn_up.weight','blk.1.attn_output.weight']
+        self.imatrix=self.d/'imatrix.gguf'
+        write_imatrix(self.imatrix,self.names)
+        types=self.d/'allocation.txt'
+        types.write_text(r'^blk\.0\.ffn_up\.weight$=q5_0'+'\n'+r'^blk\.1\.attn_output\.weight$=q4_k'+'\n.*=f32')
+        binaries=Path(os.environ['SINQ_NATIVE_BIN'])
+        suffix='.exe' if os.name=='nt' else ''
+        self.config=dict(selector_config(),source=str(source),bin_dir=str(binaries),
+                         native_bridge=str(binaries/('llama-sinq-native'+suffix)),
+                         allocation=dict(types=str(types)),imatrix=str(self.imatrix),output_directory=str(self.output))
+        self.config['stock_baseline_manifest']=str(resolve_stock(self.config,self.d/'stock'))
+        self.proposals=[{name:dict(generator='sinq',strip_width=32,iterations=4,strength=s)
+                        for name in self.names} for s in (.5,.75)]
+
+    def test_incremental_resume_and_batching(self):
+        real=generation.native_codec.request
+        with patch.object(generation.native_codec,'request',wraps=real) as calls:
+            first=generation.generate(self.config,self.proposals)
+            self.assertEqual(calls.call_count,4)
+            self.assertEqual(len(calls.call_args.args[1]['candidates']),2)
+            calls.reset_mock()
+            repeated=generation.generate(self.config,self.proposals,resume=self.output)
+            calls.assert_not_called()
+            self.assertEqual(first,repeated)
+            self.proposals[0][self.names[0]]['strength']=.4
+            extended=generation.generate(self.config,self.proposals,resume=self.output)
+            self.assertEqual(calls.call_count,1)
+        self.assertEqual(extended['assignments'][1],first['assignments'][1])
+        self.assertNotEqual(extended['registry_sha256'],first['registry_sha256'])
+        self.assertEqual(first['inventory'][self.names[0]]['shape'],[512,256])
+        self.assertEqual(first['inventory'][self.names[0]]['actual_bpw'],5.5)
+        self.assertEqual(first['inventory'][self.names[1]]['qtype'],'Q4_K')
+        self.assertEqual(first['inventory'][self.names[0]]['block_kind'],'recurrent_ssm')
+        self.assertEqual(first['inventory'][self.names[1]]['block_kind'],'full_attention')
+
+        from tools.sinq.optimizer.assembly import assemble_config
+        from tools.sinq.optimizer.run_state import checkpoint,load_checkpoint
+        from tools.sinq.optimizer.resources import atomic_write,canonical_json
+        identity=dict(checksum='a'*64,generation_identity_sha256=first['generation_identity_sha256'])
+        saved=checkpoint(identity,'standard',1,first,dict(committed_rung=2))
+        path=self.d/'progress.json'
+        atomic_write(path,canonical_json(saved),max_bytes=4096)
+        self.assertEqual(load_checkpoint(path,identity,first,'thorough'),saved)
+        with self.assertRaises(ValueError):load_checkpoint(path,identity,extended,'standard')
+        with self.assertRaises(ValueError):load_checkpoint(path,identity,first,'quick')
+        config=dict(candidate_manifest=self.output/('snapshot-'+first['checksum']+'.json'),
+                    source_gguf=self.config['source'],assignment=first['assignments'][0],
+                    native_loader=Path(self.config['bin_dir'])/('llama-sinq-model.exe' if os.name=='nt' else 'llama-sinq-model'),
+                    output_gguf=self.d/'assembled.gguf',threads=2,budgets=self.config['limits'])
+        self.assertEqual(assemble_config(config)['status'],'PASS')
+
+    def test_descriptor_recovery_before_completion(self):
+        real=generation.native_codec.request
+        with patch.object(generation_state.Registry,'publish',side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):generation.generate(self.config,self.proposals)
+        self.assertFalse(list(self.output.glob('snapshot-*')))
+        with patch.object(generation.native_codec,'request',wraps=real) as calls:
+            generation.generate(self.config,self.proposals,resume=self.output)
+            self.assertEqual(calls.call_count,3)
+
+    def test_incomplete_maps_and_corruption(self):
+        with self.assertRaises(ValueError):generation.generate(self.config,[{}])
+        generation.generate(self.config,self.proposals)
+        batch=next(self.output.glob('batch-*.json'))
+        batch.rename(self.d/'removed-batch.json')
+        with self.assertRaisesRegex(ValueError,'missing completion'):
+            generation.generate(self.config,self.proposals,resume=self.output)
+        batch.write_text('{}')
+        with self.assertRaises(ValueError):generation.generate(self.config,self.proposals,resume=self.output)
 
     def test_source_hashes_bounded_per_invocation_and_one_imatrix_reader(self):
-        source=Path(self.config['source_gguf']).resolve();real_hash=prepared.file_digest;real_reader=gguf.GGUFReader
+        source=Path(self.config['source']).resolve();real_hash=prepared.file_digest;real_reader=gguf.GGUFReader
         hashes=[];readers=[]
         def hashed(path):
             if Path(path).resolve()==source:hashes.append(source)
@@ -75,7 +168,7 @@ class GenerationSessionTests(unittest.TestCase):
         for resume in (None,self.output):
             hashes.clear();readers.clear()
             with patch.object(prepared,'file_digest',side_effect=hashed),patch.object(gguf,'GGUFReader',side_effect=opened):
-                run=generation.generate(self.config,resume=resume)
+                run=generation.generate(self.config,self.proposals,resume=resume)
             self.assertEqual(len(run['tensors']),2)
             self.assertEqual(len(readers),1)
             if os.name=='nt':self.assertEqual(len(hashes),1)
@@ -84,34 +177,34 @@ class GenerationSessionTests(unittest.TestCase):
     @unittest.skipUnless(os.name=='nt','mandatory Windows guard integration')
     def test_source_write_denied_during_tensor_generation(self):
         real=generation.native_codec.request;attempts=[]
-        def request(binary,value,directory):
+        def request(binary,value,directory,**kwargs):
             if value['operation']=='generate':
                 with self.assertRaises(OSError):
-                    with Path(self.config['source_gguf']).open('r+b') as stream:stream.write(b'bad')
+                    with Path(self.config['source']).open('r+b') as stream:stream.write(b'bad')
                 attempts.append(True)
-            return real(binary,value,directory)
-        with patch.object(generation.native_codec,'request',side_effect=request):generation.generate(self.config)
+            return real(binary,value,directory,**kwargs)
+        with patch.object(generation.native_codec,'request',side_effect=request):generation.generate(self.config,self.proposals)
         self.assertEqual(len(attempts),2)
 
     @unittest.skipUnless(os.name=='nt','Windows unsupported-guard fallback')
     def test_unsupported_guard_uses_full_hashes_and_detects_mutation(self):
         real=generation.file_digest;hashes=[]
         def hashed(path):
-            if Path(path).resolve()==Path(self.config['source_gguf']).resolve():hashes.append(path)
+            if Path(path).resolve()==Path(self.config['source']).resolve():hashes.append(path)
             return real(path)
         with patch.object(prepared,'GuardedFile',side_effect=OSError('unsupported volume')),patch.object(generation,'file_digest',side_effect=hashed):
-            generation.generate(self.config)
+            generation.generate(self.config,self.proposals)
         self.assertGreaterEqual(len(hashes),3)
         # No cached digest from the successful invocation survives into resume.
-        source=Path(self.config['source_gguf'])
+        source=Path(self.config['source'])
         with source.open('r+b') as stream:
             stream.seek(-1,2);last=stream.read(1);stream.seek(-1,2);stream.write(bytes([last[0]^1]))
         with patch.object(prepared,'GuardedFile',side_effect=OSError('unsupported volume')):
-            with self.assertRaisesRegex(ValueError,'identity'):generation.generate(self.config,resume=self.output)
+            with self.assertRaisesRegex(ValueError,'identity'):generation.generate(self.config,self.proposals,resume=self.output)
 
     def test_active_session_integrity_failure_is_not_a_fallback(self):
         with patch.object(generation_state,'_run_generation',side_effect=RuntimeError('guarded file identity changed')):
-            with self.assertRaisesRegex(RuntimeError,'identity changed'):generation.generate(self.config)
+            with self.assertRaisesRegex(RuntimeError,'identity changed'):generation.generate(self.config,self.proposals)
         self.assertFalse(self.output.exists())
 
 

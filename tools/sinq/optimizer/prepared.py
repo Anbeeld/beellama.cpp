@@ -3,7 +3,9 @@
 Reuse is valid only during mandatory Win32 deny-write/delete guard lifetimes.
 There is deliberately no persisted stat-only digest cache or Linux flock claim.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from .cache import CandidateStore
+from .resources import digest
 from pathlib import Path
 import tempfile
 import gguf
@@ -111,3 +113,32 @@ class PreparedAssembly:
     def __exit__(self,*exc):
         self.stack.__exit__(*exc)
         self.stack = None
+
+
+@contextmanager
+def _run(config, *, verified_inputs=None):
+    fingerprint=verified_inputs.fingerprint if verified_inputs is not None else file_digest
+    path=Path(config['candidate_manifest']).resolve();manifest_sha256=fingerprint(path);run=read_json(path,max_bytes=config['budgets']['max_output_bytes'])
+    if run.get('schema_version')!=3 or run.get('checksum')!=digest({k:v for k,v in run.items() if k!='checksum'}):
+        raise ValueError('candidate run manifest schema/checksum mismatch')
+    if path.name!='snapshot-'+run['checksum']+'.json' or digest(run['tensors'])!=run['registry_sha256']:
+        raise ValueError('candidate registry snapshot mismatch')
+    if 'generation_identity_sha256' in run:
+        identity_path=path.parent/'run-identity.json'
+        fingerprint(identity_path)
+        identity=read_json(identity_path)
+        if identity.get('kind')!='sinq-generation-run' or identity.get('checksum')!=run['generation_identity_sha256'] or identity['checksum']!=digest({k:v for k,v in identity.items() if k!='checksum'}):
+            raise ValueError('candidate generation identity closure mismatch')
+    else:
+        raise ValueError('missing generation identity')
+    source=(path.parent/run['source_gguf']).resolve()
+    if fingerprint(source)!=run['source_sha256']:
+        raise ValueError('candidate source GGUF checksum mismatch')
+    cache=(path.parent/run['cache']).resolve()
+    if cache!=path.parent/'cache':
+        raise ValueError('candidate cache must be the run-owned cache directory')
+    b=config['budgets'];store=CandidateStore(cache,max_bytes=b.get('cache_bytes',b['max_output_bytes']),max_files=b['max_files'])
+    with store.verified_session():
+        yield run,store,source
+        if fingerprint(source)!=run['source_sha256'] or fingerprint(path)!=manifest_sha256:
+            raise ValueError('candidate source/manifest changed during stage')

@@ -6,24 +6,61 @@ from .resources import atomic_write,canonical_json,digest,file_digest,reject_ali
 from .implementation import implementation_fingerprint,native_runtime_fingerprint
 
 
-def selection_identity(config,evaluator,policy,stock_baseline=None,*,verified_inputs=None):
-    paths={'source':config['source_gguf'],'candidates':config['candidate_manifest'],
-        'selection':config['selection_manifest'],'evaluator_config':config['evaluator'],
-        'corpus':evaluator['corpus'],'reference':evaluator['reference'],
-        'reference_manifest':str(evaluator['reference'])+'.json',
-        'evaluator_binary':evaluator['executable'],'native_loader':evaluator['native_loader']}
-    if stock_baseline is not None:paths['stock_baseline_manifest']=stock_baseline
-    if 'corpus_partitions_manifest' in config:paths['corpus_partitions']=config['corpus_partitions_manifest']
-    for i,stage in enumerate(config.get('stages',[])):
-        if 'scores' in stage:paths['stage_scores_'+str(i)]=stage['scores']
-    implementation=implementation_fingerprint()
-    fingerprint=verified_inputs.fingerprint if verified_inputs is not None else file_digest
-    body={'schema_version':2,'kind':'sinq-selection-run','config_sha256':digest(config),
-        'bindings':{name:fingerprint(path) for name,path in sorted(paths.items())},'policy':policy,
-        'implementation_sha256':implementation['checksum'],'implementation':implementation,
-        'native_runtime':native_runtime_fingerprint({'evaluator':evaluator['executable'],'loader':evaluator['native_loader']})}
-    body['checksum']=digest(body)
+CHECKPOINT_VERSION = 3
+LADDER_VERSION = 1
+
+
+def selection_identity(config, *, stock_baseline, reference, corpus, priority_order,
+                       generation_identity, evaluators, binaries, verified_inputs=None):
+    """Immutable prefix identity. Budget and growing bank snapshots belong to attempts."""
+    from .kl import SCREENING_VERSION
+    paths = dict(source=config['source'],selection=config['selection'],stock_baseline=stock_baseline,
+                 reference=reference['file'],reference_manifest=reference['manifest'])
+    paths.update({k:config[k] for k in ('final_test','imatrix','stock') if k in config})
+    if 'types' in config['allocation']:
+        paths['types'] = config['allocation']['types']
+    fingerprint = verified_inputs.fingerprint if verified_inputs is not None else file_digest
+    body = dict(schema_version=3,kind='sinq-selection-run',config_sha256=digest(config),
+                bindings={k:fingerprint(p) for k,p in sorted(paths.items())},
+                corpus_sha256=digest(corpus),generation_identity_sha256=generation_identity,
+                evaluator_policies_sha256=digest(evaluators),priority_order_sha256=digest(priority_order),
+                checkpoint_version=CHECKPOINT_VERSION,ladder_version=LADDER_VERSION,
+                screening_version=SCREENING_VERSION,implementation=implementation_fingerprint(),
+                native_runtime=native_runtime_fingerprint(binaries))
+    body['checksum'] = digest(body)
     return body
+
+
+def checkpoint(identity, budget, attempt, snapshot, progress):
+    """Bind ordered progress to the exact registry view used for the decision."""
+    from .schemas import parse_budget
+    if type(attempt) is not int or attempt<1:
+        raise ValueError('invalid selection attempt')
+    if (snapshot['generation_identity_sha256']!=identity['generation_identity_sha256'] or
+            snapshot['registry_sha256']!=digest(snapshot['tensors']) or
+            snapshot['checksum']!=digest({k:v for k,v in snapshot.items() if k!='checksum'})):
+        raise ValueError('candidate registry identity mismatch')
+    body = dict(schema_version=CHECKPOINT_VERSION,run_identity_sha256=identity['checksum'],
+                budget=parse_budget(budget),attempt=attempt,registry_sha256=snapshot['registry_sha256'],
+                snapshot_sha256=snapshot['checksum'],progress=progress)
+    body['checksum'] = digest(body)
+    return body
+
+
+def load_checkpoint(path,identity,snapshot,budget):
+    from .schemas import read_json,parse_budget
+    saved = read_json(path)
+    if (saved.get('schema_version')!=CHECKPOINT_VERSION or saved.get('run_identity_sha256')!=identity['checksum']
+            or saved.get('checksum')!=digest({k:v for k,v in saved.items() if k!='checksum'})
+            or saved.get('snapshot_sha256')!=snapshot['checksum']
+            or saved.get('registry_sha256')!=digest(snapshot['tensors'])
+            or snapshot['checksum']!=digest({k:v for k,v in snapshot.items() if k!='checksum'})
+            or snapshot['generation_identity_sha256']!=identity['generation_identity_sha256']):
+        raise ValueError('selection checkpoint provenance mismatch')
+    caps = {'quick':1,'standard':3,'thorough':5}
+    if saved['progress']['committed_rung'] > caps.get(parse_budget(budget),5):
+        raise ValueError('budget smaller than committed progress')
+    return saved
 
 
 def open_run(config,resume,identity,inputs,read_json):
@@ -34,9 +71,9 @@ def open_run(config,resume,identity,inputs,read_json):
             raise ValueError('resume directory must be the existing configured output directory')
         path=output/'run-identity.json'
         if not path.is_file() or read_json(path)!=identity:
-            raise ValueError('research resume identity mismatch; configuration, code, dependencies or inputs changed')
+            raise ValueError('run resume identity mismatch; configuration, code, dependencies or inputs changed')
     else:
-        if output.exists():raise FileExistsError('immutable research output already exists; use --resume RUN_DIRECTORY')
+        if output.exists():raise FileExistsError('immutable output already exists')
         output.mkdir(parents=True,exist_ok=False)
         atomic_write(output/'run-identity.json',canonical_json(identity),max_bytes=1<<20)
     return output

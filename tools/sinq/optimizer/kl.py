@@ -1,6 +1,6 @@
 """Aligned full-vocabulary KL(p_reference || p_candidate), including native ppl-full."""
+import sys
 import csv
-import json
 import math
 import os
 import re
@@ -50,6 +50,7 @@ def _model_identity(path, reference=False, *, reader=None):
 
 
 def _header(path, max_tokens):
+    if sys.byteorder != 'little':raise ValueError('unsupported reference endianness')
     with open(path,'rb') as f:
         data=f.read(24)
         if len(data)!=24: raise ValueError('truncated native logits header')
@@ -63,13 +64,129 @@ def _header(path, max_tokens):
         return {'context':ctx,'vocabulary':vocab,'tokens':tokens}
 
 
+
+SCREENING_VERSION = 1
+ROW_FIELDS = ('input_index','context_position','target_token','kld','base_nll',
+              'candidate_nll','top1_agree','candidate_top1')
+
+
+def _limit(n):
+    if type(n) is not int or n == 1 or not 0 <= n < 2**31:
+        raise ValueError('invalid full-context prediction limit')
+    return n
+
+
+def prediction_indices(header, ctx_limit=0):
+    count, context = len(header['tokens']) - 1, header['context']
+    width = min(_limit(ctx_limit) or context, context)
+    for start in range(0, count, context):
+        yield from range(start, min(start + width, count))
+
+
+def score_rows(path, header, ctx_limit=0):
+    values, contexts = [], []
+    context, vocab = header['context'], header['vocabulary']
+    with Path(path).open(newline='', encoding='ascii') as stream:
+        rows = csv.reader(stream, delimiter='\t', quoting=csv.QUOTE_NONE)
+        if next(rows, None) != list(ROW_FIELDS):
+            raise ValueError('invalid native KL header')
+        for i in prediction_indices(header, ctx_limit):
+            row = next(rows, None)
+            if row is None or len(row) != len(ROW_FIELDS):
+                raise ValueError('native KL row count or column count mismatch')
+            if row[:3] != list(map(str, (i, i % context, header['tokens'][i+1]))):
+                raise ValueError('native KL output token alignment mismatch')
+            kld, base, candidate = map(float, row[3:6])
+            if (not all(map(math.isfinite, (kld, base, candidate))) or kld < -1e-7
+                    or row[6] not in ('0','1') or not row[7].isdigit() or int(row[7]) >= vocab):
+                raise ValueError('invalid native token KL metrics')
+            if i % context == 0:
+                contexts.append([])
+            contexts[-1].append(kld)
+            values.append(kld)
+        if not values or next(rows, None) is not None:
+            raise ValueError('native KL target count mismatch')
+    return dict(score=max(0.,math.fsum(values)/len(values)), scored_predictions=len(values),
+                ctx_limit=ctx_limit, screened=0 < ctx_limit < context,
+                contexts=[dict(count=len(c), kld_sum=math.fsum(c)) for c in contexts],
+                logical_consumed_bytes=24+4*len(header['tokens'])+len(values)*(8+4*((vocab+1)//2)),
+                rows_sha256=file_digest(path))
+
+
+def evaluation_id(state_id, manifest, corpus_sha256, policy, implementation, ctx_limit):
+    return digest(dict(state_id=state_id, reference_manifest=digest(manifest), corpus=corpus_sha256,
+                       policy=policy, implementation=implementation, screening_version=SCREENING_VERSION,
+                       ctx_limit=_limit(ctx_limit)))
+
+
+def remaining_timeout(timeout, deadline_ns):
+    if deadline_ns is None:
+        return timeout
+    remaining = deadline_ns - time.monotonic_ns()
+    if remaining <= 0:
+        raise TimeoutError('selection deadline expired')
+    return min(timeout, remaining / 10**9)
+
+
+def resolve_cuda_devices(devices, *, deadline_ns=None, timeout=15):
+    from .schemas import validate_device
+    query = subprocess.run(['nvidia-smi','--query-gpu=index,uuid,name,pci.bus_id,driver_version',
+                            '--format=csv,noheader'], capture_output=True, check=True,
+                           timeout=remaining_timeout(min(timeout,15),deadline_ns))
+    inventory = {}
+    for row in csv.reader(query.stdout.decode('utf-8').splitlines(), skipinitialspace=True):
+        if len(row) != 5:
+            raise RuntimeError('invalid CUDA inventory')
+        index, uuid, name, pci, driver = row
+        validate_device(uuid)
+        if (not index.isdigit() or not name or not driver or not re.fullmatch(
+                r'(?:0000)?[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]', pci)):
+            raise RuntimeError('invalid CUDA GPU identity')
+        if int(index) in inventory or uuid.lower() in inventory:
+            raise RuntimeError('ambiguous CUDA devices')
+        gpu = dict(index=int(index),uuid=uuid,name=name,pci_bus_id=pci.lower()[-12:],driver=driver)
+        inventory[int(index)] = inventory[uuid.lower()] = gpu
+    result = []
+    for device in devices:
+        validate_device(device)
+        gpu = inventory.get(device.lower() if isinstance(device,str) else device)
+        if not gpu or gpu in result:
+            raise RuntimeError('requested CUDA GPU unavailable or duplicate')
+        result.append(gpu)
+    if not result:
+        raise ValueError('CUDA requires a device')
+    return result
+
+
+def verify_reference_policy(reference_policy, policy, *, prepared=False, reference_policy_sha256=None):
+    if reference_policy_sha256 is not None and reference_policy_sha256 != digest(reference_policy):
+        raise ValueError('native KL reference policy hash mismatch')
+    if not isinstance(reference_policy,dict):
+        raise ValueError('missing reference policy')
+    if reference_policy == policy:
+        return
+    if not prepared or not reference_policy_sha256:
+        raise ValueError('native KL reference policy identity mismatch')
+    original, actual = dict(reference_policy), dict(policy)
+    original_gpu, actual_gpu = original.pop('gpu',None), actual.pop('gpu',None)
+    for p in (original, actual):
+        if p.get('device') != 'cuda' or p.get('execution',{}).get('backend') != 'cuda':
+            raise ValueError('prepared device exception requires CUDA')
+        p['execution'] = dict(p['execution'])
+        p['execution'].pop('cuda_device',None)
+    if (original != actual or not original_gpu or not actual_gpu or
+            any(not original_gpu.get(k) or original_gpu[k] != actual_gpu.get(k) for k in ('name','driver'))):
+        raise ValueError('prepared cross-device reference changes numerical/runtime policy')
+
+
 class NativeKLEvaluator:
     """Explicit CPU/CUDA native full-corpus wrapper; timeout is a hard budget.
 
     Native _logitF1 stores the established compressed full-vocabulary reference
     log-probabilities, NOT target-only NLL. The binary digest binds that encoding.
     """
-    def __init__(self, executable, *, context=32, batch=24, microbatch=24, max_tokens=32, timeout=120, threads=None, execution=None):
+    def __init__(self, executable, *, context=32, batch=24, microbatch=24, max_tokens=32, timeout=120, threads=None, execution=None, deadline_ns=None, resolved_gpu=None):
+        self.deadline_ns=deadline_ns
         self.executable=Path(executable).resolve()
         threads=(os.cpu_count() or 1) if threads is None else threads
         if type(threads) is not int or not 1<=threads<=1024:
@@ -85,15 +202,14 @@ class NativeKLEvaluator:
         self.runtime=native_runtime_fingerprint({'evaluator':self.executable})
         if self.execution['backend']=='cuda':
             try:
-                query=subprocess.run(['nvidia-smi','--query-gpu=index,uuid,name,pci.bus_id,driver_version','--format=csv,noheader'],capture_output=True,timeout=15,check=True)
-                devices=list(csv.reader(query.stdout.decode('utf-8').splitlines(),skipinitialspace=True))
-                selected=[r for r in devices if len(r)==5 and r[0]==str(self.execution['cuda_device'])]
-                if len(selected)!=1:raise RuntimeError('requested CUDA GPU unavailable')
-                index,uuid,name,pci,driver=selected[0]
-                if not re.fullmatch(r'GPU-[0-9a-fA-F-]+',uuid):raise RuntimeError('invalid CUDA GPU identity')
-                self.gpu=dict(uuid=uuid,name=name,pci_bus_id=pci.lower()[-12:],driver=driver)
-                probe=subprocess.run([str(self.executable),'--list-devices'],env=self._environment(),capture_output=True,timeout=30,check=True)
-                if not re.search(rb'CUDA0:',probe.stdout+probe.stderr):raise RuntimeError('native executable has no CUDA support/device')
+                device=self.execution['cuda_device']
+                self.gpu=resolved_gpu or resolve_cuda_devices([device],deadline_ns=deadline_ns,timeout=timeout)[0]
+                if device!=self.gpu['index'] and str(device).lower()!=self.gpu['uuid'].lower():
+                    raise ValueError('resolved CUDA device mismatch')
+                probe=subprocess.run([str(self.executable),'--list-devices'],env=self._environment(),capture_output=True,timeout=remaining_timeout(min(30,timeout),deadline_ns),check=True)
+                if re.findall(rb'CUDA[0-9]+:',probe.stdout+probe.stderr)!=[b'CUDA0:']:raise RuntimeError('native executable has no CUDA support/device')
+            except (TimeoutError,subprocess.TimeoutExpired):
+                raise
             except (OSError,subprocess.SubprocessError) as error:
                 raise RuntimeError('CUDA discovery/support unavailable') from error
         self.policy={'context':context,'batch':batch,'microbatch':microbatch,'threads':threads,'device':self.execution['backend'],'execution':self.execution,'gpu':self.gpu,'warmup':False,'fit':False,'split_mode':'none','op_offload':bool(self.gpu),'runtime':self.runtime,'reset':'every-context-no-overlap','format':'_logitF1','binary_sha256':file_digest(self.executable)}
@@ -113,7 +229,8 @@ class NativeKLEvaluator:
         if native_runtime_fingerprint({'evaluator':self.executable})!=self.runtime:
             raise ValueError('native executable/runtime changed during evaluation')
 
-    def _run(self,model,corpus,reference,token_output,generate=False):
+    def _run(self,model,corpus,reference,token_output,generate=False,*,ctx_limit=0):
+        if _limit(ctx_limit) and generate:raise ValueError('cannot generate partial reference')
         self._check_runtime()
         args=[str(self.executable),'-m',str(Path(model).resolve()),'-f',str(Path(corpus).resolve()),'--ppl-full','-c',str(self.context),'-b',str(self.batch),'-ub',str(self.microbatch),'-t',str(self.threads),'-tb',str(self.threads),'-ngl','999' if self.gpu else '0','--cache-type-k',self.execution['cache_type_k'],'--cache-type-v',self.execution['cache_type_v'],'--flash-attn',self.execution['flash_attention'],'--kld-token-output',str(token_output), '--save-all-logits' if generate else '--kl-divergence-base',str(reference)]
         args.extend(['--no-warmup','--split-mode','none','--fit','off','--verbose'])
@@ -121,9 +238,10 @@ class NativeKLEvaluator:
         else:args.extend(['--device','none','--no-op-offload'])
         if not generate:
             args.append('--kl-divergence')
+            if ctx_limit:args.extend(['--ppl-full-ctx-limit',str(ctx_limit)])
         started=time.perf_counter()
         with observe_phase('native_kl_process'):
-            result=subprocess.run(args,env=self._environment(),capture_output=True,timeout=self.timeout,check=False)
+            result=subprocess.run(args,env=self._environment(),capture_output=True,timeout=remaining_timeout(self.timeout,self.deadline_ns),check=False)
         if result.returncode:
             # Avoid copying arbitrary model/corpus data from tool logs to artifacts.
             raise RuntimeError(f'native KL process failed with exit code {result.returncode} (backend={self.execution["backend"]}; check GPU capacity/support)')
@@ -164,7 +282,11 @@ class NativeKLEvaluator:
         return manifest
 
     @observe_phase('canonical_native_kl_evaluation')
-    def evaluate(self,model,corpus,reference,*,split='selection',cache_directory=None):
+    def evaluate(self,model,corpus,reference,*,split='selection',cache_directory=None,ctx_limit=0,
+                 state_id=None,implementation=None,manifest_path=None,source=None,force=False,token_output=None):
+        _limit(ctx_limit)
+        remaining_timeout(self.timeout,self.deadline_ns)
+        self.last_execution=None
         validate_split(split)
         reference=Path(reference)
         # Selection references retain their existing content-verification policy.
@@ -174,46 +296,87 @@ class NativeKLEvaluator:
                 reference.stat().st_size >= 147601497864):
             raise ValueError('large held-out reference requires TrustedLargeReference and the final-evaluation runner; no automatic reference hash')
         self._check_runtime()
-        sidecar=reference.with_suffix(reference.suffix+'.json')
+        sidecar=Path(manifest_path) if manifest_path else reference.with_suffix(reference.suffix+'.json')
         if sidecar.stat().st_size>1 << 20 or Path(corpus).stat().st_size>self.max_tokens*1024:
             raise ValueError('reference manifest/corpus byte budget exceeded')
         manifest=read_json(sidecar)
         header=_header(reference,self.max_tokens)
-        if manifest.get('schema_version')!=2 or manifest['policy']!=self.policy or manifest['reference_sha256']!=file_digest(reference) or manifest['corpus_sha256']!=file_digest(corpus) or manifest['alignment']!=header or _model_identity(model)!=manifest['tokenizer']:
+        if source is not None and (manifest['source_sha256']!=file_digest(source) or _model_identity(source,True)!=manifest['tokenizer']):
+            raise ValueError('native KL reference source mismatch')
+        if header['context']!=self.context or manifest.get('schema_version')!=2 or manifest['policy']!=self.policy or manifest['reference_sha256']!=file_digest(reference) or manifest['corpus_sha256']!=file_digest(corpus) or manifest['alignment']!=header or _model_identity(model)!=manifest['tokenizer']:
             raise ValueError('native KL reference/model/corpus/policy mismatch')
         expected_offload=manifest.get('execution_evidence',{})
-        if self.gpu and (expected_offload.get('gpu')!=self.gpu or not expected_offload.get('offloaded_layers') or expected_offload.get('offloaded_layers')!=expected_offload.get('total_layers')):
+        if self.gpu and (expected_offload.get('gpu')!=self.gpu or
+                         any(type(expected_offload.get(k)) is not int or expected_offload[k]<=0
+                             for k in ('offloaded_layers','total_layers')) or
+                         expected_offload['offloaded_layers']!=expected_offload['total_layers']):
             raise ValueError('CUDA reference execution evidence mismatch')
-        identity={'model_sha256':file_digest(model),'reference_manifest':digest(manifest),'policy':self.policy,'split':split}
-        key=digest(identity)
-        cached=Path(cache_directory)/f'{key}.json' if cache_directory else None
+        if implementation is None:
+            from .implementation import implementation_fingerprint
+            implementation=implementation_fingerprint()['checksum']
+        model_hash=file_digest(model)
+        key=evaluation_id(state_id or model_hash,manifest,manifest['corpus_sha256'],self.policy,implementation,ctx_limit)
+        identity=dict(evaluation_id=key,model_sha256=model_hash,split=split)
+        cached=Path(cache_directory)/f'{key}.json' if cache_directory and not force and token_output is None else None
         if cached and cached.exists():
             record=read_json(cached)
             if record.get('identity')!=identity or record.get('checksum')!=digest({k:v for k,v in record.items() if k!='checksum'}): raise ValueError('KL cache identity/checksum mismatch')
             score=record['score']
-            if not isinstance(score,(int,float)) or not math.isfinite(score) or score<0:
+            if type(score) not in (int,float) or not math.isfinite(score) or score<0:
                 raise ValueError('invalid cached KL score')
+            self.last_execution=record['execution_evidence']
             record_cache('model_kl',True)
             return score
         record_cache('model_kl',False)
         with tempfile.TemporaryDirectory() as tmp:
-            rows=Path(tmp)/'tokens.tsv'
-            self._run(model,corpus,reference,rows)
+            rows=Path(token_output) if token_output else Path(tmp)/f'{key}.tsv'
+            if rows.exists() or rows.is_symlink():raise FileExistsError('token output exists')
+            self._run(model,corpus,reference,rows,ctx_limit=ctx_limit)
             if file_digest(reference)!=manifest['reference_sha256']:
                 raise ValueError('native evaluator mutated the locked reference')
             if self.gpu and self.last_execution['total_layers']!=expected_offload['total_layers']:
                 raise ValueError('CUDA actual offload layout differs from reference')
-            values=[]
-            with rows.open(newline='') as f:
-                for i,row in enumerate(csv.DictReader(f,delimiter='\t')):
-                    if i>=len(header['tokens'])-1 or int(row['input_index'])!=i or int(row['context_position'])!=i%self.context or int(row['target_token'])!=header['tokens'][i+1]:
-                        raise ValueError('native KL output token alignment mismatch')
-                    value=float(row['kld'])
-                    if not math.isfinite(value) or value < -1e-7: raise ValueError('invalid native token KL')
-                    values.append(value)
-            if len(values)!=len(header['tokens'])-1: raise ValueError('native KL target count mismatch')
-            score=max(0.0,math.fsum(values)/len(values))
+            metrics=score_rows(rows,header,ctx_limit)
+            if file_digest(model)!=model_hash or file_digest(corpus)!=manifest['corpus_sha256'] or read_json(sidecar)!=manifest:
+                raise ValueError('native KL inputs changed during evaluation')
+            self.last_execution.update(metrics,evaluation_id=key,reference_bytes=reference.stat().st_size)
+            score=metrics['score']
         if cached:
             record={'identity':identity,'score':score,'execution_evidence':self.last_execution}; record['checksum']=digest(record)
             atomic_write(cached,canonical_json(record),max_bytes=1 << 20)
         return score
+
+
+def _kl_evaluator(config, *, max_tokens, reference=None, prepared_gpu=None,
+                  reference_policy_sha256=None, deadline_ns=None, resolved_devices=None):
+    """Create the selection oracle or qualify one prepared peer against its origin."""
+    execution = dict(config['execution'])
+    numerical = {k:execution.pop(k) for k in ('threads','context','batch','microbatch')}
+    devices = execution.pop('devices')
+    timeout = config['limits']['timeout_seconds']
+    gpu = None
+    if execution['backend']=='cuda':
+        resolved = resolved_devices or resolve_cuda_devices(devices,deadline_ns=deadline_ns,timeout=timeout)
+        index = 0 if prepared_gpu is None else prepared_gpu
+        if type(index) is not int or not 0<=index<len(devices) or len(resolved)!=len(devices):
+            raise ValueError('invalid prepared GPU ordinal')
+        gpu = resolved[index]
+        execution['cuda_device'] = devices[index]
+    elif prepared_gpu is not None:
+        raise ValueError('prepared peer requires CUDA')
+    executable = Path(config['bin_dir'])/('llama-perplexity.exe' if os.name=='nt' else 'llama-perplexity')
+    evaluator = NativeKLEvaluator(executable,**numerical,max_tokens=max_tokens,timeout=timeout,
+                                  execution=execution,deadline_ns=deadline_ns,resolved_gpu=gpu)
+    reference = reference or config.get('reference')
+    if reference:
+        manifest = read_json(reference['manifest'])
+        header = _header(reference['file'],max_tokens)
+        if (manifest.get('schema_version')!=2 or manifest['source_sha256']!=file_digest(config['source'])
+                or manifest['tokenizer']!=_model_identity(config['source'],reference=True)
+                or manifest['alignment']!=header or header['context']!=evaluator.context
+                or manifest['corpus_sha256']!=file_digest(config['selection'])
+                or manifest['reference_sha256']!=file_digest(reference['file'])):
+            raise ValueError('native KL reference identity mismatch')
+        verify_reference_policy(manifest.get('policy'),evaluator.policy,prepared=prepared_gpu is not None,
+                                reference_policy_sha256=reference_policy_sha256)
+    return evaluator

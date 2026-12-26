@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'gguf-py'))
 import gguf
 import numpy as np
-from tools.sinq.optimizer import assembly, cli, implementation, resources
+from tools.sinq.optimizer import assembly, implementation, resources
 from tools.sinq.optimizer.cache import CandidateStore
 
 
@@ -94,10 +94,6 @@ class ObservationTests(unittest.TestCase):
             directory = self.root / tree
             directory.mkdir(parents=True)
             (directory / 'fixture.py').write_bytes(b'# fixture\n')
-        for name in implementation._FILES:
-            path = self.root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b'# entry\n')
         with patch.object(implementation, '_versions', return_value={'fixture': '1'}):
             expected = implementation.implementation_fingerprint(self.root)
             with resources.observe_performance() as metrics:
@@ -106,7 +102,7 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(actual['loader']['executable'], hashlib.sha256(self.file.read_bytes()).hexdigest())
         self.assertEqual(metrics['implementation_fingerprint']['calls'], 1)
         self.assertEqual(metrics['native_runtime_fingerprint']['calls'], 1)
-        self.assertEqual(metrics['file_hash']['bytes_hashed'], self.file.stat().st_size + 3 * 10 + 2 * 8)
+        self.assertEqual(metrics['file_hash']['bytes_hashed'], self.file.stat().st_size + 2 * 10)
         self.assert_metrics(metrics)
 
     def source(self):
@@ -141,10 +137,10 @@ class ObservationTests(unittest.TestCase):
         h = hashlib.sha256(b'fixture').hexdigest()
         provenance = dict(source_sha256=resources.file_digest(source), tensor_name='weight', shape=[2, 256],
             source_qtype='F16', qtype='Q5_0', input_sha256=hashlib.sha256(np.ones((2, 256), dtype='<f2').tobytes()).hexdigest(),
-            recipe_sha256=h, imatrix_sha256=None, codec={'implementation': 'ggml', 'chunk_rows': 2},
+            recipe_sha256=h, imatrix_sha256=None, codec={'implementation': 'ggml', 'chunk_rows': 2, 'rows_per_expert': 2},
             sinq={'strip_width': 64, 'iterations': 16, 'strength': .75, 'algorithm': 'sinkhorn_log', 'numerics': 'f32-f16'},
-            generator={'generator': 'sinq', 'strip_width': 64, 'iterations': 16, 'strength': .75}, activation=None,
-            producer={'source_sha256': h, 'binary_sha256': h})
+            generator={'generator': 'sinq', 'strip_width': 64, 'iterations': 16, 'strength': .75},
+            producer={'source_sha256': h, 'binary_sha256': h, 'runtime_sha256': h})
         store = CandidateStore(self.root / 'cache')
         key = store.put(provenance, bytes(352), np.ones(256, dtype='<f2').tobytes())
         plain, observed = self.root / 'candidate-plain.gguf', self.root / 'candidate-observed.gguf'
@@ -187,17 +183,13 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(metrics['file_hash']['bytes_hashed'], len(data) * 4)
         self.assert_metrics(metrics)
 
-    def test_cli_includes_stage_and_summary_hashes_in_observation(self):
-        config = {'source_gguf': str(self.file)}
-        def preflight(_):
-            resources.file_digest(self.file)
-            return {}
-        with patch.object(cli, 'load_config', return_value=config), patch('tools.sinq.optimizer.generate.preflight', side_effect=preflight), patch.object(resources, 'peak_rss_bytes', return_value=0), patch('sys.stdout', new_callable=io.StringIO) as output:
-            self.assertEqual(cli.main(['plan', '--config', 'unused']), 0)
-        summary = json.loads(output.getvalue())['stage_summary']
-        self.assertEqual(summary['performance']['file_hash']['calls'], 2)
-        self.assertEqual(summary['input_hashes']['source_gguf'], hashlib.sha256(self.file.read_bytes()).hexdigest())
-        self.assert_metrics(summary['performance'])
+    def test_observe_selection_input_hashes(self):
+        with resources.observe_performance() as metrics:
+            inputs = resources.file_digests({'selection':self.file}, threads=1)
+            self.assertEqual(resources.file_digest(self.file), inputs['selection'])
+        self.assertEqual(metrics['file_hash']['calls'], 2)
+        self.assertEqual(inputs['selection'], hashlib.sha256(self.file.read_bytes()).hexdigest())
+        self.assert_metrics(metrics)
 
 
 if __name__ == '__main__':

@@ -1,2 +1,2 @@
-"""Opt-in offline SINQ optimizer. No runtime/model effects on import."""
-__version__ = "2"
+"""Offline SINQ selector with v3 immutable candidate artifacts."""
+__version__ = "3"

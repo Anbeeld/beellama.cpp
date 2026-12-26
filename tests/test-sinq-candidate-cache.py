@@ -8,9 +8,25 @@ from tools.sinq.optimizer.cache import CandidateStore
 
 def provenance(name='blk.0.ffn_down.weight', width=64):
     h = hashlib.sha256(b'fixture').hexdigest()
-    return dict(source_sha256=h, tensor_name=name, shape=[2,256], source_qtype='F16', qtype='Q5_0', input_sha256=h, recipe_sha256=h, imatrix_sha256=None, codec={'implementation':'ggml','chunk_rows':2}, sinq={'strip_width':width,'iterations':16,'strength':0.75,'algorithm':'sinkhorn_log','numerics':'f32-f16'}, generator={'generator':'sinq','strip_width':width,'iterations':16,'strength':0.75}, activation=None, producer={'source_sha256':h,'binary_sha256':h})
+    return dict(source_sha256=h, tensor_name=name, shape=[2,256], source_qtype='F16', qtype='Q5_0', input_sha256=h, recipe_sha256=h, imatrix_sha256=None, codec={'implementation':'ggml','chunk_rows':2,'rows_per_expert':2}, sinq={'strip_width':width,'iterations':16,'strength':0.75,'algorithm':'sinkhorn_log','numerics':'f32-f16'}, generator={'generator':'sinq','strip_width':width,'iterations':16,'strength':0.75}, producer={'source_sha256':h,'binary_sha256':h,'runtime_sha256':h})
 
 class CacheTest(unittest.TestCase):
+    def test_reject_old_schema_and_activation(self):
+        from tools.sinq.optimizer.resources import canonical_json,digest
+        from tools.sinq.optimizer.schemas import read_json
+        with tempfile.TemporaryDirectory() as d:
+            store=CandidateStore(d)
+            args=(bytes(352),np.ones(256,dtype='<f2').tobytes())
+            with self.assertRaises(ValueError):store.put(dict(provenance(),activation=None),*args)
+            key=store.put(provenance(),*args)
+            root=Path(d)/'tensors'
+            desc=read_json(root/(key+'.json'))
+            self.assertEqual(desc['schema_version'],3)
+            for old in (dict(desc,schema_version=2),dict(desc,activation=None)):
+                bad=digest(old)
+                (root/(bad+'.json')).write_bytes(canonical_json(old))
+                with self.assertRaisesRegex(ValueError,'schema'):store.get(bad)
+
     def test_roundtrip_and_corruption(self):
         with tempfile.TemporaryDirectory() as d:
             s=CandidateStore(d)

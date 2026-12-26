@@ -1,5 +1,10 @@
 """Byte-preserving single-file GGUF assembly through the canonical writer."""
 import hashlib
+from contextlib import ExitStack
+from .prepared import _run
+from .baseline import _stock_baseline, _stock_baseline_path
+from .native_codec import _validator
+from .provenance import candidate_for
 import json
 import os
 from pathlib import Path
@@ -31,7 +36,7 @@ def assemble(source, output, store, assignment, *, native_validate, max_output_b
         reject_alias(output,[prepared.baseline_path,prepared.stock_baseline])
         maps=[]
         try:
-            return _assemble(source,output,store,assignment,native_validate=native_validate,
+            return _assemble_gguf(source,output,store,assignment,native_validate=native_validate,
                 max_output_bytes=max_output_bytes,reader=prepared.reader,maps=maps,
                 stock_reader=prepared.stock_reader,manifest=prepared.manifest,
                 stock_baseline=prepared.stock_baseline,threads=threads,prepared=prepared)
@@ -45,14 +50,14 @@ def assemble(source, output, store, assignment, *, native_validate, max_output_b
             manifest,baseline_path=load_baseline(stock_baseline,source,threads=threads)
             reject_alias(output,[baseline_path,stock_baseline])
             stock_reader=gguf.GGUFReader(baseline_path)
-        return _assemble(source,output,store,assignment,native_validate=native_validate,max_output_bytes=max_output_bytes,reader=reader,maps=maps,stock_reader=stock_reader,manifest=manifest,stock_baseline=stock_baseline,threads=threads)
+        return _assemble_gguf(source,output,store,assignment,native_validate=native_validate,max_output_bytes=max_output_bytes,reader=reader,maps=maps,stock_reader=stock_reader,manifest=manifest,stock_baseline=stock_baseline,threads=threads)
     finally:
         for mapped in maps: mapped._mmap.close()
         if stock_reader is not None: stock_reader.data._mmap.close()
         reader.data._mmap.close()
 
 
-def _assemble(source, output, store, assignment, *, native_validate, max_output_bytes, reader, maps, stock_reader, manifest, stock_baseline, prepublish_check=None, threads=1, prepared=None):
+def _assemble_gguf(source, output, store, assignment, *, native_validate, max_output_bytes, reader, maps, stock_reader, manifest, stock_baseline, prepublish_check=None, threads=1, prepared=None):
     """Validate callback must raise on native loader failure; publication follows it.
 
     Assignment replaces complete payload/sidecar pairs. Existing conditioned tensors
@@ -127,7 +132,7 @@ def _assemble(source, output, store, assignment, *, native_validate, max_output_
             q=gguf.GGMLQuantizationType[c.provenance['qtype']]
             shape=c.provenance['shape']
         else:
-            data=t.data; q=t.tensor_type; shape=list(reversed(t.shape.tolist()))
+            data=t.data; q=t.tensor_type; shape=list(reversed(tensors[t.name].shape.tolist()))
         items.append((t.name,shape,q,data))
         if c and c.scales:
             scales=np.memmap(c.scales,dtype='<f2',mode='r')
@@ -220,3 +225,38 @@ def _assemble(source, output, store, assignment, *, native_validate, max_output_
     finally:
         if writer is not None: writer.close()
         if os.path.exists(temp): os.unlink(temp)
+
+
+def assemble_config(config):
+    if os.name=='nt':
+        from .prepared import VerifiedInputs,PreparedAssembly
+        with ExitStack() as session:
+            verified=session.enter_context(VerifiedInputs())
+            with _run(config,verified_inputs=verified) as inputs:
+                run,store,source=inputs
+                stock=_stock_baseline_path(config,run)
+                prepared=session.enter_context(PreparedAssembly(source,stock,threads=config['threads'],verified_inputs=verified)) if stock else None
+                return _assemble(config,*inputs,prepared=prepared,verified_inputs=verified)
+    with _run(config) as inputs:return _assemble(config,*inputs)
+
+
+def _assemble(config,run,store,source,*,prepared=None,verified_inputs=None):
+    fingerprint=verified_inputs.fingerprint if verified_inputs is not None else file_digest
+    if fingerprint(config['source_gguf'])!=run['source_sha256']:
+        raise ValueError('assembly source mismatch')
+    if set(config['assignment'])!=set(run['tensors']):
+        raise ValueError('assembly requires a complete assignment')
+    for name,record in run['tensors'].items():
+        if record.get('locked') and config['assignment'].get(name)!=record['locked']:
+            raise ValueError('assembly must preserve every locked generation assignment: '+name)
+    for name,key in config['assignment'].items():candidate_for(run,store,name,key)
+    baseline,locked=_stock_baseline(config,run,source,prepared=prepared)
+    from .model_audit import audit_assembled_model
+    load=_validator(config.get('native_loader'),threads=config['threads'])
+    def validate(path):
+        audit_assembled_model(path,source,baseline,store,config['assignment'],threads=config['threads'],prepared=prepared)
+        load(path)
+    output_hash=assemble(source,config['output_gguf'],store,config['assignment'],stock_baseline=baseline,
+        native_validate=validate,max_output_bytes=config['budgets']['max_output_bytes'],threads=config['threads'],prepared=prepared)
+    return dict(status='PASS',source_sha256=run['source_sha256'],stock_baseline_sha256=locked['baseline_sha256'],
+                output_sha256=output_hash)

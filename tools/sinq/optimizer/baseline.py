@@ -50,7 +50,8 @@ def _inspect(source, baseline, recipe, *, threads=1, readers=None):
         records={}
         for t in original.tensors:
             b=tensors[t.name]
-            if t.shape.tolist()!=b.shape.tolist() or b.tensor_type.name!=recipe[t.name]:
+            # Native GGML serialization can pad the original dimensions to rank four.
+            if (t.shape.tolist()+[1]*(4-len(t.shape)))!=(b.shape.tolist()+[1]*(4-len(b.shape))) or b.tensor_type.name!=recipe[t.name]:
                 raise ValueError('baseline shape or recipe allocation mismatch: '+t.name)
             records[t.name]={'shape':list(reversed(t.shape.tolist())), 'source_qtype':t.tensor_type.name,
                 'qtype':b.tensor_type.name,'source_sha256':hashes['0:'+t.name],'stock_sha256':hashes['1:'+b.name]}
@@ -174,3 +175,92 @@ def load_baseline(manifest_path, source, *, threads=1, verified_inputs=None, bas
     if fingerprints()!=expected:
         raise ValueError('baseline/source changed during readback')
     return manifest,baseline
+
+
+def _stock_baseline_path(config,run):
+    recorded=run.get('stock_baseline')
+    path=config.get('stock_baseline_manifest')
+    if recorded:
+        recorded_path=(Path(config['candidate_manifest']).resolve().parent/recorded['manifest']).resolve()
+        if file_digest(recorded_path)!=recorded['manifest_sha256']:
+            raise ValueError('run stock baseline manifest checksum mismatch')
+        if path is not None and Path(path).resolve()!=recorded_path:
+            raise ValueError('configured stock baseline differs from candidate run')
+        path=recorded_path
+    return Path(path).resolve() if path is not None else None
+
+
+def _stock_baseline(config,run,source,*,prepared=None):
+    recorded=run.get('stock_baseline')
+    path=_stock_baseline_path(config,run)
+    if path is None:return None,None
+    if prepared is not None:
+        prepared.check(source,path)
+        manifest=prepared.manifest
+    else:
+        manifest,baseline=load_baseline(path,source,threads=config['threads'])
+    if manifest['recipe_sha256']!=run['recipe_sha256'] or manifest['imatrix_sha256']!=run['imatrix_sha256']:
+        raise ValueError('candidate run recipe/imatrix differs from complete stock baseline')
+    if recorded and (manifest['baseline_sha256']!=recorded['baseline_sha256'] or manifest['recipe_sha256']!=recorded['recipe_sha256']):
+        raise ValueError('candidate run stock baseline model/recipe checksum mismatch')
+    return Path(path).resolve(),manifest
+
+
+
+def resolve_stock(config, directory, *, deadline_ns=None):
+    """Resolve ordered native rules once, then replay the exact physical allocation."""
+    from .native_codec import _validator
+    from .kl import remaining_timeout
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    manifest = directory/'stock.json'
+    source = Path(config['source'])
+    limits = config['limits']
+    threads = config['execution']['threads']
+    allocation = config['allocation']
+    suffix = '.exe' if os.name == 'nt' else ''
+    quantizer = Path(config['bin_dir'])/('llama-quantize'+suffix)
+    loader = Path(config['bin_dir'])/('llama-sinq-model'+suffix)
+    timeout = limits['timeout_seconds']
+    command = [str(quantizer), '--pure', '--max-buffer-size', str(limits['workspace_bytes']//(1<<20))]
+    if 'types' in allocation:
+        command += ['--tensor-type-file', allocation['types']]
+    if 'imatrix' in config:
+        command += ['--imatrix', config['imatrix']]
+    inputs = [source, quantizer, loader]
+    inputs.extend(Path(value) for value in (allocation.get('types'),config.get('imatrix'),config.get('stock')) if value)
+    hashes = {path:file_digest(path) for path in inputs}
+    if manifest.exists():
+        raise FileExistsError('stock lock already exists')
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        generated = Path(temp)/'allocation.gguf'
+        command += [str(source), str(generated), allocation.get('quant','Q8_0'), str(threads)]
+        _run(command, generated, timeout=remaining_timeout(timeout,deadline_ns),
+             max_output_bytes=min(limits['max_output_bytes'],limits['scratch_bytes']), threads=threads)
+        reader = gguf.GGUFReader(generated)
+        try:
+            recipe = {t.name:t.tensor_type.name for t in reader.tensors}
+        finally:
+            reader.data._mmap.close()
+        if 'stock' in config:
+            stock = Path(config['stock'])
+            if _inspect(source,stock,recipe,threads=threads) != _inspect(source,generated,recipe,threads=threads):
+                raise ValueError('supplied stock differs from native allocation')
+        else:
+            stock = directory/'stock.gguf'
+            if stock.exists():
+                if file_digest(stock) != file_digest(generated):
+                    raise ValueError('existing generated stock mismatch')
+            else:
+                os.link(generated,stock)
+
+        def validate(path):
+            _validator(loader,threads=threads,timeout=remaining_timeout(timeout,deadline_ns))(path)
+            if any(file_digest(p)!=h for p,h in hashes.items()):
+                raise ValueError('native allocation inputs changed')
+
+        lock_baseline(source,stock,recipe,manifest,quantizer=quantizer,native_validate=validate,
+                      imatrix=config.get('imatrix'),workspace_bytes=limits['workspace_bytes'],
+                      max_output_bytes=limits['max_output_bytes'],threads=threads,
+                      timeout=remaining_timeout(timeout,deadline_ns))
+    return manifest

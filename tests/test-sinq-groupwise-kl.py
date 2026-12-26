@@ -6,31 +6,7 @@ from tools.sinq.optimizer.selector import coordinate_descent, Group, State
 from tools.sinq.optimizer.kl import full_vocabulary_kl, validate_split, NativeKLEvaluator
 import gguf
 
-def native_fixture(path):
-    spec=importlib.util.spec_from_file_location('sinq_activation_parity',ROOT/'tests/test-sinq-activation-parity.py')
-    parity=importlib.util.module_from_spec(spec); spec.loader.exec_module(parity)
-    directory=path.parent/'checkpoint'
-    parity.fixture(directory,'bf16')
-    import torch
-    torch.set_num_threads(32)
-    # Use the proven recurrent/full-attention model and BF16-rounded F32 payloads.
-    # Replace all tokenizer metadata so the corpus has a known native tokenization.
-    reader=gguf.GGUFReader(directory/'model.gguf')
-    w=gguf.GGUFWriter(path,reader.fields['general.architecture'].contents())
-    for key,field in reader.fields.items():
-        if key.startswith(('GGUF.','tokenizer.')) or key=='general.architecture':
-            continue
-        w.add_key_value(key,field.contents(),field.types[0],field.types[1] if len(field.types)>1 else None)
-    w.add_tokenizer_model('llama'); w.add_token_list(['<unk>','<s>','</s>']+list('abcdefghijklmnopqrstuvwxyz')+[' ','.','!'])
-    w.add_token_scores([0.0]*32); w.add_token_types([2,3,3]+[1]*29)
-    w.add_unk_token_id(0); w.add_bos_token_id(1); w.add_eos_token_id(2)
-    w.add_add_bos_token(True); w.add_add_eos_token(False); w.add_add_space_prefix(False)
-    for tensor in reader.tensors:
-        w.add_tensor_info(tensor.name,list(reversed(tensor.shape.tolist())),np.dtype('float32'),tensor.data.nbytes,raw_dtype=tensor.tensor_type)
-    w.write_header_to_file(); w.write_kv_data_to_file(); w.write_ti_data_to_file()
-    for tensor in reader.tensors:
-        w.write_tensor_data(tensor.data)
-    w.close(); reader.data._mmap.close()
+from sinq_test_fixture import native_fixture
 
 class SelectionTest(unittest.TestCase):
     def test_kl_direction_and_alignment(self):
