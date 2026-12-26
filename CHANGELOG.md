@@ -2,6 +2,8 @@
 
 ## v0.5.3
 
+- **Breaking SINQ optimizer change.** A single anytime priority ladder replaces the six-stage optimizer, activation export, AWQ and Torch surrogate scoring. Choose `--budget quick|standard|thorough|<duration>`. Selection uses `--ppl-full-ctx-limit N` for prefix screening, supports a resident multi-GPU pool and exports `best.sinq.json` plus `best.types.txt` for native `llama-quantize` replay.
+- BeeLlama rejects legacy AWQ SINQ GGUFs on load with no read-only fallback. Regenerate them from the original weights with ordinary SINQ. Direct quantization still supports `--sinq-config` and `--sinq-diagnostics-json`.
 - Merged upstream llama.cpp through `f8437be4f`, adding disk-backed prompt caching and automatic MoE cache sizing.
 - RPC protocol 14 adds single-operation capability checks. Upgrade clients and servers together.
 

@@ -6,11 +6,12 @@ for exact names, environment variables, defaults, and validation ranges.
 
 ## SINQ offline quantization optimizer
 
-SINQ preconditions Qwen3.5 weights before standard IQ/Q quantization, using
-fixed settings or an offline per-tensor optimizer. **Conditioned GGUFs require
-BeeLlama.** Inference runs on CPU, CUDA, HIP/ROCm, Vulkan and macOS Metal. See
-the [SINQ feature guide](sinq.md) for supported codecs, placement, configuration,
-activation export and optimizer options.
+Ordinary SINQ preconditions Qwen3.5 weights before standard IQ/Q quantization.
+Use a fixed recipe or give the [offline selector](sinq.md#offline-optimizer)
+one `--budget` to compare recipes against a matched stock model and export
+the winning recipe and tensor types for replay. **Conditioned GGUFs require
+BeeLlama.** Inference runs on CPU, CUDA, HIP/ROCm, Vulkan and macOS Metal.
+See the [SINQ feature guide](sinq.md) for codecs, placement and configuration.
 
 ## KVarN target KV cache
 

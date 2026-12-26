@@ -118,8 +118,9 @@ Key binaries are `llama-server`, `llama-cli`, `llama-bench`, and
 - `docs/beellama-features.md` - fork feature and compatibility matrix.
 - `docs/beellama-args.md` - Bee arguments, aliases, and removals.
 - `docs/preset.md` - INI preset format.
-- `docs/sinq.md` - SINQ conditioning, optimizer and activation-export options,
-  v2 companion format, CPU/CUDA limits and portability warning.
+- `docs/sinq.md` - ordinary SINQ, the single-budget selector, native replay,
+  v2 companions and portability. Activation export and AWQ were removed.
+  Regenerate legacy AWQ GGUFs with ordinary SINQ.
 
 ### Invariants
 

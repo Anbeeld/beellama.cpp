@@ -8,8 +8,9 @@ limits, and measurement guidance.
 ## SINQ-derived native IQ/Q preconditioning
 
 See the [SINQ feature guide](sinq.md#quantizer-arguments) for all SINQ quantizer
-arguments, defaults, JSON schemas and offline optimizer controls. Conditioned
-GGUFs require BeeLlama at inference.
+arguments, defaults and direct JSON controls. The [offline selector](sinq.md#offline-optimizer)
+takes `--budget quick|standard|thorough|<duration>` (for example, `15m`).
+Conditioned GGUFs require BeeLlama at inference.
 
 ## KVarN cache types and SWA overrides
 
@@ -318,6 +319,7 @@ configuration example.
 | `--save-all-logits FNAME`, `--kl-divergence-base FNAME` | — | Unused | Without `--kl-divergence`, writes the base run's compressed log probabilities to `FNAME`. |
 | `--kl-divergence` | — | Off | Compares the current run with the file supplied by `--kl-divergence-base` and returns a nonzero exit code on read or evaluation failure. |
 | `--ppl-full` | N/A | Off | Scores all N-1 next-token targets, including remainder and context-boundary targets. Requires `-f` and a logits file; incompatible with `--chunks`, `--ppl-stride`, and task scoring. |
+| `--ppl-full-ctx-limit N` | N/A | 0 | In `llama-perplexity`, score the first N prediction positions of each context, including any shorter tail. Zero scores all positions. Positive N must be at least 2 and requires `--ppl-full --kl-divergence` with a complete logits reference. N at or above context size preserves full scoring. |
 | `--kld-token-output FILE` | N/A | Unused | Writes ordered per-token TSV for `--ppl-full`: input index, context position, target token, KLD, base/candidate NLL, and top-1 agreement. Reference-writing runs mark unavailable comparison fields `NA`. |
 
 Use the same corpus, context, logical batch, and physical ubatch for both KLD legs.
