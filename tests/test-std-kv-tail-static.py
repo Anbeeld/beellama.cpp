@@ -416,7 +416,10 @@ def main() -> None:
     for reset in (
         "cparams.kv_tail_native_exact = false",
         "cparams.kv_tail_native_exact_swa = false",
-        "tail_request_resolved = false",
+        "cparams.kv_tail_tokens = 0",
+        "cparams.kv_tail_tokens_swa = 0",
+        "cparams.kv_tail_tokens_requested = 0",
+        "cparams.kv_tail_tokens_swa_requested = 0",
     ):
         if reset not in decline_block:
             raise AssertionError(f"KV-tail decline leaves derived KVarN state stale: missing {reset}")
@@ -517,6 +520,7 @@ def main() -> None:
     kvarn_order = [
         kvarn_cache.find("ggml_backend_alloc_ctx_tensors_from_buft"),
         kvarn_cache.find("expected complete-head axis 1"),
+        kvarn_cache.find("if (exact_tail_tokens > 0)"),
         kvarn_cache.find("metadata->finalize_tail_overlay_metadata()"),
         kvarn_cache.find('ggml_format_name(layer.k_tail, "cache_kvarn_k_tail_l%d"'),
     ]

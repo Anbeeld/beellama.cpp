@@ -520,7 +520,7 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("KV tail: group=%s raw=%u requested=%u effective=%u type=%s representation=%s\n",
                     group.id.c_str(), group.raw_requested_tokens, group.requested_tokens,
                     group.effective_tokens, ggml_type_name(group.exact_type),
-                    group.native_exact ? "native_exact" : "overlay");
+                    group.native_exact ? "native_exact" : (group.effective_tokens ? "overlay" : "disabled"));
         }
         tail_request_resolved = true;
     } else if (params.kv_tail_config) {
@@ -622,11 +622,6 @@ llama_context::llama_context(
                 cparams.kv_tail_tokens_swa_requested = 0;
                 cparams.kv_tail_native_exact = false;
                 cparams.kv_tail_native_exact_swa = false;
-                if (params.kvarn.type != LLAMA_KVARN_TYPE_DISABLED) {
-                    // Reapply KVarN's zero-request policy below so its intrinsic
-                    // exact suffix and native-exact state remain consistent.
-                    tail_request_resolved = false;
-                }
             }
         }
     }
@@ -647,11 +642,11 @@ llama_context::llama_context(
         cparams.kv_tail_native_exact_swa = swa_policy.native_exact;
         LLAMA_LOG_INFO("KVarN exact tail: group=full raw=%u requested=%u effective=%u window=%u representation=%s\n",
                 raw_full, full_policy.requested_tokens, full_policy.effective_tokens, full_window,
-                full_policy.native_exact ? "native_exact" : "overlay");
+                full_policy.native_exact ? "native_exact" : (full_policy.effective_tokens ? "overlay" : "disabled"));
         if (hparams.n_swa > 0) {
             LLAMA_LOG_INFO("KVarN exact tail: group=swa raw=%u requested=%u effective=%u window=%u representation=%s\n",
                     raw_swa, swa_policy.requested_tokens, swa_policy.effective_tokens, swa_window,
-                    swa_policy.native_exact ? "native_exact" : "overlay");
+                    swa_policy.native_exact ? "native_exact" : (swa_policy.effective_tokens ? "overlay" : "disabled"));
         }
     }
     if ((cparams.kv_tail_tokens > 0 || cparams.kv_tail_tokens_swa > 0) &&

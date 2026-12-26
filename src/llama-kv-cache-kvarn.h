@@ -30,21 +30,19 @@ inline llama_kvarn_tail_policy llama_kvarn_tail_policy_for(
         uint32_t raw_requested_tokens,
         uint32_t effective_window) {
     constexpr uint32_t group_size = 128;
-    if (effective_window == 0) {
-        return { raw_requested_tokens, 0, 0, 0, true };
+    if (raw_requested_tokens == 0) {
+        return { 0, 0, 0, 0, false };
     }
 
-    const uint32_t intrinsic = std::min(group_size, effective_window);
-    const uint64_t rounded = raw_requested_tokens == 0 ? 0 :
+    const uint64_t rounded =
         ((uint64_t(raw_requested_tokens) + group_size - 1u) / group_size) * group_size;
-    const uint32_t explicit_tokens = uint32_t(std::min<uint64_t>(rounded, effective_window));
-    const uint32_t effective_tokens = std::max(intrinsic, explicit_tokens);
+    const uint32_t effective_tokens = uint32_t(std::min<uint64_t>(rounded, effective_window));
     return {
         raw_requested_tokens,
         effective_tokens,
         effective_tokens,
-        (effective_tokens + group_size - 1u) / group_size,
-        effective_tokens == effective_window,
+        uint32_t((uint64_t(effective_tokens) + group_size - 1u) / group_size),
+        effective_tokens >= effective_window,
     };
 }
 

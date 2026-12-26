@@ -76,12 +76,13 @@ int main() {
     }
     {
         const auto result = resolve("0", GGML_TYPE_COUNT, true);
+        require(result.valid && result.groups.size() == 2, "zero KVarN request did not bind both groups");
         for (const auto & group : result.groups) {
             require(group.raw_requested_tokens == 0 &&
-                    group.requested_tokens == 128 &&
-                    group.effective_tokens == 128 &&
+                    group.requested_tokens == 0 &&
+                    group.effective_tokens == 0 && !group.native_exact &&
                     group.exact_type == GGML_TYPE_F16,
-                    "KVarN intrinsic exact tail was absent from model-bound resolution");
+                    "zero KVarN request enabled a model-bound tail");
         }
     }
     {
@@ -89,7 +90,13 @@ int main() {
         require(result.groups[0].raw_requested_tokens == 64 &&
                 result.groups[0].requested_tokens == 128 &&
                 result.groups[0].effective_tokens == 128,
-                "KVarN request below the intrinsic minimum was not raised to 128");
+                "positive KVarN request did not round to one group");
+    }
+    {
+        const auto result = resolve("full=0,swa=4096", GGML_TYPE_COUNT, true);
+        require(result.valid && result.groups[0].effective_tokens == 0 && !result.groups[0].native_exact &&
+                result.groups[1].effective_tokens == 4096 && result.groups[1].native_exact,
+                "full-window SWA promotion affected the disabled full-attention tail");
     }
     {
         const auto result = resolve("129", GGML_TYPE_BF16, true);

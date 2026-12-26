@@ -29,6 +29,7 @@
 #include "log.h"
 
 #include "../../src/llama-ext.h"
+#include "../../src/llama-kv-cache-kvarn.h"
 
 #ifdef _WIN32
 #    define WIN32_LEAN_AND_MEAN
@@ -1784,8 +1785,7 @@ struct test {
         kv_tail_tokens = inst.kv_tail_tokens;
         const uint32_t tail_window = uint32_t(std::max(0, inst.n_prompt + inst.n_gen + inst.n_depth));
         if (inst.type_k.kvarn_bits != 0 || inst.type_v.kvarn_bits != 0) {
-            const uint32_t covered = std::max<uint32_t>(128, kv_tail_tokens);
-            kv_tail_tokens_effective = std::min(tail_window, (covered + 127u) / 128u * 128u);
+            kv_tail_tokens_effective = llama_kvarn_tail_policy_for(kv_tail_tokens, tail_window).effective_tokens;
         } else {
             kv_tail_tokens_effective = std::min(tail_window, kv_tail_tokens);
         }

@@ -677,38 +677,103 @@ static void test_memory_stats_aggregation() {
 }
 
 static void test_exact_tail_policy() {
-    const auto omitted = llama_kvarn_tail_policy_for(0, 4096);
-    require(omitted.raw_requested_tokens == 0, "omitted KVarN tail request provenance changed");
-    require(omitted.requested_tokens == 128, "omitted KVarN tail must report the intrinsic 128-token request");
-    require(omitted.effective_tokens == 128, "omitted KVarN tail must retain one exact group");
-    require(omitted.exact_groups == 1, "omitted KVarN tail must retain one exact group");
-    require(!omitted.native_exact, "partial KVarN tail must retain compressed body records");
-
-    for (uint32_t requested : { 1u, 127u, 128u }) {
-        const auto policy = llama_kvarn_tail_policy_for(requested, 4096);
-        require(policy.raw_requested_tokens == requested, "explicit KVarN tail request provenance changed");
-        require(policy.requested_tokens == 128, "explicit sub-group KVarN tail coverage target was not rounded");
-        require(policy.effective_tokens == 128, "sub-group KVarN tail request did not round to one group");
-        require(policy.exact_groups == 1, "sub-group KVarN tail request resolved to the wrong group count");
+    for (uint32_t window : { 0u, 64u, 128u, 4096u }) {
+        const auto policy = llama_kvarn_tail_policy_for(0, window);
+        require(policy.raw_requested_tokens == 0 && policy.requested_tokens == 0 &&
+                policy.effective_tokens == 0 && policy.exact_groups == 0 && !policy.native_exact,
+                "disabled KVarN tail must preserve compressed storage even for short windows");
     }
 
-    const auto rounded = llama_kvarn_tail_policy_for(129, 4096);
-    require(rounded.effective_tokens == 256 && rounded.exact_groups == 2,
-            "KVarN tail request did not round upward to complete groups");
+    for (uint32_t requested : { 1u, 127u, 128u, 129u, 1024u }) {
+        const auto policy = llama_kvarn_tail_policy_for(requested, 4096);
+        const uint32_t expected = requested <= 128 ? 128 : (requested == 129 ? 256 : 1024);
+        require(policy.raw_requested_tokens == requested && policy.requested_tokens == expected &&
+                policy.effective_tokens == expected && policy.exact_groups == expected/128 && !policy.native_exact,
+                "positive KVarN tail did not round to complete groups");
+    }
 
     const auto capped = llama_kvarn_tail_policy_for(4096, 1000);
     require(capped.effective_tokens == 1000 && capped.exact_groups == 8 && capped.native_exact,
             "full-window KVarN tail request did not promote to native exact storage");
 
-    const auto short_window = llama_kvarn_tail_policy_for(0, 64);
+    const auto short_window = llama_kvarn_tail_policy_for(1, 64);
     require(short_window.effective_tokens == 64 && short_window.native_exact,
-            "intrinsic KVarN tail did not cap and promote at a short window");
+            "positive KVarN tail did not cap and promote at a short window");
 
     for (uint32_t n_ubatch : { 1u, 127u, 128u, 129u, 512u, 513u }) {
         require(llama_kvarn_workspace_groups(n_ubatch) == 1,
                 "boundary-completing KVarN store must keep one incomplete-group workspace slot");
         require(llama_kvarn_tail_policy_for(512, 4096).effective_tokens == 512,
                 "physical ubatch changed the logical KVarN exact tail");
+    }
+}
+
+// Logical positions only. For non-causal attention the first query owns
+// the cutoff for the whole block, including queries across a group boundary.
+static int kvarn_oracle_cutoff(int first_query, int tail) {
+    return 128*(std::max(0, first_query - tail)/128);
+}
+
+static void test_kvarn_visibility_oracle() {
+    constexpr int queries[] = { 0, 126, 127, 128, 129, 255, 256, 300 };
+    struct test_case {
+        int tail;
+        int cutoff[8];
+    };
+    for (const auto & test : {
+            test_case{    0, { 0, 0, 0, 128, 128, 128, 256, 256 } },
+            test_case{  128, { 0, 0, 0,   0,   0,   0, 128, 128 } },
+            test_case{ 1024, { 0, 0, 0,   0,   0,   0,   0,   0 } } }) {
+        const int tail = test.tail;
+        for (int i = 0; i < 8; ++i) {
+            require(kvarn_oracle_cutoff(queries[i], tail) == test.cutoff[i], "wrong sealed group boundary");
+        }
+
+        // Independently advance the sealed prefix one complete group at a time.
+        int sealed = 0;
+        constexpr int length = 2048 + 2;
+        std::array<int, length> reference = {};
+        for (int q = 0; q < length; ++q) {
+            if (q == sealed + 128 + tail) {
+                sealed += 128;
+            }
+            reference[q] = sealed;
+            const int exact = q - kvarn_oracle_cutoff(q, tail) + 1;
+            require(exact == q - sealed + 1 && (q < tail ? exact == q + 1 :
+                    exact >= tail + 1 && exact <= tail + 128), "wrong causal exact row count");
+        }
+        for (int ub : { 1, 64, 128, 256, 512 }) {
+            for (int start = 0; start < length; start += ub) {
+                for (int row = 0; row < std::min(ub, length - start); ++row) {
+                    const int q = start + row;
+                    require(kvarn_oracle_cutoff(q, tail) == reference[q],
+                            "chunking changed the sealed/exact partition");
+                }
+            }
+        }
+
+        for (int window : { 1024, 2048 }) {
+            for (int q : { window - 1, window, window + 1 }) {
+                const int first = q + 1 - window;
+                const int boundary = kvarn_oracle_cutoff(q, tail);
+                const int expected = std::max(0, window - tail - (q < window ? 128 : 0));
+                require(boundary == expected && q + 1 - std::max(first, boundary) ==
+                        std::min(window, tail + 1 + q%128), "SWA wrap changed visible exact rows");
+            }
+        }
+
+        const int start = tail + 255;
+        const int end = start + 15;
+        const int block = kvarn_oracle_cutoff(start, tail);
+        require(block == 128 && kvarn_oracle_cutoff(end, tail) == 256,
+                "DFlash fixture must cross a provisional group boundary");
+        for (int q = start; q <= end; ++q) {
+            for (int p = 0; p <= end; ++p) {
+                const bool sealed_for_block = p < block;
+                require(sealed_for_block == (p/128 == 0) && (!sealed_for_block || p < q - tail),
+                        "DFlash query exposed a provisionally fitted group");
+            }
+        }
     }
 }
 
@@ -4221,7 +4286,7 @@ static void test_native_flash_attention_gpu() {
     };
 
     require_exact_tail_case(256, 1, 6, 1, false, 128, 1, 0, false,
-            "intrinsic-128 exact-tail merge differs from generic KVarN reference");
+            "explicit 128-token exact-tail merge differs from generic KVarN reference");
     require_exact_tail_case(256, 1, 6, 1, false, 1024, 1, 0, false,
             "requested-1024 exact-tail merge differs from generic KVarN reference");
     // A request of 129 is rounded by policy to this 256-token effective tail.
@@ -6412,6 +6477,7 @@ int main() {
     test_memory_stats_aggregation();
     test_meta_kvarn_zero_head_shard();
     test_exact_tail_policy();
+    test_kvarn_visibility_oracle();
     test_tile_layout();
     test_head_dimension_slicing();
     test_record_layout();

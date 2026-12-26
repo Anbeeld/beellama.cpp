@@ -2855,7 +2855,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-tail-tokens"}, "SPEC",
         "exact KV-cache tail: 0, auto, N, positional list, or named group list\n"
-        "KVarN always retains an intrinsic 128-token exact suffix\n"
+        "0 disables the tail. KVarN rounds positive requests up to 128-token groups, capped at the window\n"
         "(default: 0)",
         [](common_params & params, const std::string & value) {
             parse_kv_tail_tokens(params, value);

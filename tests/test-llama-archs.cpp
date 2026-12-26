@@ -1561,12 +1561,23 @@ static int test_mtp_kvarn_routing(const size_t seed) {
             fprintf(stderr, "owned MTP KVarN route rejected %s\n", llama_arch_name(test.arch));
             return 1;
         }
-        if (dynamic_cast<llama_kv_cache_kvarn *>(llama_get_memory(ctx.get())) == nullptr) {
+        auto * cache = dynamic_cast<llama_kv_cache_kvarn *>(llama_get_memory(ctx.get()));
+        if (!cache) {
             fprintf(stderr, "owned MTP route did not construct KVarN storage for %s\n", llama_arch_name(test.arch));
             return 1;
         }
-        if (ctx->get_cparams().kv_tail_tokens != 128 || llama_get_memory(ctx.get())->get_kv_tail_group_count() != 1) {
-            fprintf(stderr, "owned MTP KVarN route did not retain one intrinsic 128-token exact suffix for %s\n",
+        const auto & cp = ctx->get_cparams();
+        const int32_t il = model->hparams.n_layer();
+        ggml_context_ptr views(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+        llama_kv_tail_coverage_info info = {};
+        llama_kv_tail_coverage_aggregate total = {};
+        if (cp.kv_tail_tokens != 0 || cp.kv_tail_tokens_requested != 0 || cp.kv_tail_native_exact ||
+                !views || cache->get_tail(views.get(), il, false) || cache->get_tail(views.get(), il, true) ||
+                !llama_kv_tail_get_coverage(ctx.get(), 0, 0, &info) ||
+                info.state != LLAMA_KV_TAIL_COVERAGE_NONE || info.requested || info.exact ||
+                !llama_kv_tail_get_coverage_aggregate(ctx.get(), 0, &total) ||
+                total.groups != 1 || total.none_groups != 1 || total.requested || total.exact) {
+            fprintf(stderr, "owned MTP KVarN route allocated or reported a disabled precision tail for %s\n",
                     llama_arch_name(test.arch));
             return 1;
         }
