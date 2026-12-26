@@ -276,7 +276,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                         v_trans, offload, unified, size, n_seq_max,
                         n_swa, swa_type, nullptr, layer_filter, reuse, nullptr,
                         n_ubatch, exact_tokens, tail_type, exact_requested,
-                        false, tail_rollback_tokens, exact_tokens);
+                        false, is_swa_group ? std::max(128u, tail_rollback_tokens) : tail_rollback_tokens, exact_tokens);
             }
             // Structured KVarN records do not participate in cross-context
             // sharing, so cache_mem_other and share are intentionally omitted.
@@ -284,7 +284,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                     model, hparams, cache_kvarn, offload, unified && !is_swa_group,
                     size, n_seq_max, n_batch, n_ubatch, 1,
                     n_swa, swa_type, layer_filter, reuse,
-                    exact_tokens, tail_type, exact_requested, tail_rollback_tokens);
+                    exact_tokens, tail_type, exact_requested, tail_rollback_tokens,
+                    !v_trans && !reuse && !cache_share && tail_type == GGML_TYPE_F16 &&
+                    (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_LLAMA) &&
+                    llama_kvarn_split_supported(model, offload, is_swa_group || n_seq_max > 1, n_ubatch));
         }
 
         if (auto * kvarn_other = dynamic_cast<llama_kv_cache_kvarn *>(cache_mem_other)) {

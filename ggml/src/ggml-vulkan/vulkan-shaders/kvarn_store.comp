@@ -293,6 +293,9 @@ float workspace_matrix_value(
     const uint token = p.value != 0u ? row : col;
     const uint out_dim = p.value != 0u ? col : row;
     const uint local_pos = record_group * KVAR_N_DIM + token;
+    if (p.mode == 7u) {
+        return load_workspace_value(local_pos - (start_local/128u)*128u, head, out_dim);
+    }
     if (local_pos >= start_local && local_pos < end_local) {
         return load_workspace_value(
             token_base + local_pos - start_local, head, out_dim);
@@ -602,21 +605,32 @@ void validate_workspace(uint lane) {
 }
 
 void stage_workspace(uint lane) {
-    if (data_workspace_valid[0] == 0u) {
+    const bool split = p.mode == 6u;
+    if (!split && data_workspace_valid[0] == 0u) {
         return;
     }
     const uint token = gl_WorkGroupID.y;
     const uint head0 = gl_WorkGroupID.x * p.head_slices;
-    if (token >= p.n_tokens || head0 + p.head_slices > p.n_heads) {
+    const uint offset = split ? read_index_low(0u)%128u : 0u;
+    const uint limit = split ? (p.n_tokens + offset)/128u*128u : p.n_tokens;
+    if (token >= limit || head0 + p.head_slices > p.n_heads) {
         return;
     }
 
     float values[4] = float[4](0.0, 0.0, 0.0, 0.0);
     for (uint slice = 0u; slice < p.head_slices; ++slice) {
         const uint head = head0 + slice;
-        values[slice] = wht_stage_value(
-            data_current[(token * p.n_heads + head) * KVAR_N_DIM + lane],
-            lane);
+        float x;
+        if (token < offset) {
+            const uint slot = (read_index_low(0u)/128u)%p.stage_groups;
+            x = load_stage_value(slot*128u + token, head, lane);
+        } else {
+            x = data_current[((token - offset)*p.n_heads + head)*128u + lane];
+            if (split) {
+                x = unpackHalf2x16(packHalf2x16(vec2(x))).x;
+            }
+        }
+        values[slice] = wht_stage_value(x, lane);
     }
     if (p.head_slices == 2u) {
         const float a = values[0];
@@ -648,7 +662,7 @@ void stage_workspace(uint lane) {
 }
 
 void flush_workspace(uint lane) {
-    if (data_workspace_valid[0] == 0u) {
+    if (p.mode != 7u && data_workspace_valid[0] == 0u) {
         return;
     }
     const uint head = gl_WorkGroupID.x;
@@ -878,15 +892,26 @@ void monolithic_store(uint lane) {
 
 void main() {
     const uint lane = gl_LocalInvocationID.x;
+    if (p.mode == 8u) {
+        const uint token = gl_WorkGroupID.y;
+        const uint head = gl_WorkGroupID.x;
+        if (lane < 64u && token + 128u*p.stage_groups >= p.n_tokens) {
+            const uint row = read_index_low(token)%(128u*p.stage_groups);
+            const uint src = (token*p.n_heads + head)*128u + 2u*lane;
+            data_stage[(row*p.n_heads + head)*64u + lane] =
+                    packHalf2x16(vec2(data_current[src], data_current[src + 1u]));
+        }
+        return;
+    }
     if (p.mode == MODE_VALIDATE) {
         validate_workspace(lane);
         return;
     }
-    if (p.mode == MODE_STAGE) {
+    if (p.mode == MODE_STAGE || p.mode == 6u) {
         stage_workspace(lane);
         return;
     }
-    if (p.mode == MODE_FLUSH) {
+    if (p.mode == MODE_FLUSH || p.mode == 7u) {
         flush_workspace(lane);
         return;
     }

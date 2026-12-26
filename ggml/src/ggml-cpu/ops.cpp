@@ -12609,7 +12609,7 @@ void ggml_compute_forward_kvarn_store(const ggml_compute_params * params, ggml_t
     const int head_slices_param = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_HEAD_SLICES);
     const int head_slices = head_slices_param > 0 ? head_slices_param : 1;
     GGML_ASSERT(head_slices == 1 || head_slices == 2 || head_slices == 4);
-    GGML_ASSERT(stage_groups >= 2);
+    GGML_ASSERT(stage_groups >= 1);
     GGML_ASSERT(tail_groups >= 1 && tail_groups <= stage_groups);
     GGML_ASSERT(stage->ne[2] % (KVAR_N_GROUP * stage_groups) == 0);
     const int record_dim = int(stage->ne[0]);
@@ -12625,6 +12625,77 @@ void ggml_compute_forward_kvarn_store(const ggml_compute_params * params, ggml_t
     GGML_ASSERT(n_stream > 0);
     GGML_ASSERT(records->ne[2] % n_stream == 0);
     const int64_t groups_per_stream = records->ne[2] / n_stream;
+
+    // Split stores keep the previous ring immutable until attention completes.
+    const int phase = dst->op_params[11];
+    if (phase != 0) {
+        GGML_ASSERT(eager_records && (phase == 1 || phase == 2));
+        const int64_t width = record_dim*head_slices;
+        const auto read_current = [&](int64_t t, int64_t h, int d) {
+            const char * row = (const char *) current->data + t*current->nb[2] + h*current->nb[1];
+            return ggml_fp32_to_fp16(((const float *) row)[d]);
+        };
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            const uint64_t encoded = uint64_t(idx_data[t]);
+            const int64_t idx = uint32_t(encoded);
+            const int pos = idx%KVAR_N_GROUP;
+            if (phase == 1 && pos != KVAR_N_GROUP - 1) {
+                continue;
+            }
+            const int64_t global = idx/KVAR_N_GROUP;
+            const int64_t stream = swa ? kvarn_cpu_swa_stream(idx_data[t]) : global/groups_per_stream;
+            const int64_t group = swa ? global : global%groups_per_stream;
+            const int64_t slot = !swa && (encoded >> 32) ? int64_t(encoded >> 32) - 1 : group%stage_groups;
+            GGML_ASSERT(stream >= 0 && stream < n_stream && slot >= 0 && slot < stage_groups);
+            const int64_t base = (stream*stage_groups + slot)*KVAR_N_GROUP;
+            if (phase == 2) {
+                for (int64_t h = 0; h < n_heads; ++h) {
+                    auto * row = (ggml_fp16_t *) ((char *) stage->data + (base + pos)*stage->nb[2] + h*stage->nb[1]);
+                    for (int d = 0; d < record_dim; ++d) {
+                        row[d] = read_current(t, h, d);
+                    }
+                }
+                continue;
+            }
+            // A group can straddle a microbatch, including interleaved sequences.
+            std::array<int64_t, KVAR_N_GROUP> source;
+            source.fill(-1);
+            for (int64_t j = t; j >= 0; --j) {
+                if (uint32_t(idx_data[j])/KVAR_N_GROUP == global &&
+                        (!swa || kvarn_cpu_swa_stream(idx_data[j]) == stream)) {
+                    source[uint32_t(idx_data[j])%KVAR_N_GROUP] = j;
+                }
+            }
+            std::vector<ggml_fp16_t> rotated(width*KVAR_N_GROUP);
+            ggml_tensor tile = *stage;
+            tile.data = rotated.data();
+            tile.nb[2] = width*sizeof(ggml_fp16_t);
+            for (int64_t h = 0; h < n_heads; h += head_slices) {
+                for (int r = 0; r < KVAR_N_GROUP; ++r) {
+                    std::array<std::array<float, KVAR_N_GROUP>, 4> rows;
+                    for (int a = 0; a < head_slices; ++a) {
+                        const auto * old = (const ggml_fp16_t *) ((const char *) stage->data +
+                                (base + r)*stage->nb[2] + (h + a)*stage->nb[1]);
+                        for (int d = 0; d < record_dim; ++d) {
+                            rows[a][d] = ggml_fp16_to_fp32(source[r] < 0 ? old[d] : read_current(source[r], h + a, d));
+                        }
+                    }
+                    kvarn_cpu_hadamard_head(rows, head_slices, record_dim);
+                    for (int a = 0; a < head_slices; ++a) {
+                        for (int d = 0; d < record_dim; ++d) {
+                            rotated[r*width + a*record_dim + d] = ggml_fp32_to_fp16(rows[a][d]);
+                        }
+                    }
+                }
+                for (int a = 0; a < head_slices; ++a) {
+                    auto * record = (uint8_t *) records->data + (h + a)*records->nb[1] +
+                            (stream*groups_per_stream + group%groups_per_stream)*records->nb[2];
+                    kvarn_cpu_quantize_stage(&tile, a, 0, 0, bits, iterations, value, record);
+                }
+            }
+        }
+        return;
+    }
 
     for (int64_t t = 0; t < n_tokens; ++t) {
         const int64_t encoded_idx = idx_data[t];
@@ -12706,7 +12777,7 @@ void ggml_compute_forward_kvarn_materialize(const ggml_compute_params * params, 
     const bool read_indirect = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_READ_INDIRECT) != 0;
     const int head_slices_param = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_HEAD_SLICES);
     const int head_slices = head_slices_param > 0 ? head_slices_param : 1;
-    GGML_ASSERT(stage_groups >= 2 && tail_groups >= 1 && tail_groups <= stage_groups);
+    GGML_ASSERT(stage_groups >= 1 && tail_groups >= 1 && tail_groups <= stage_groups);
     GGML_ASSERT(head_slices == 1 || head_slices == 2 || head_slices == 4);
     GGML_ASSERT(stream_start >= 0 && n_stream > 0);
     GGML_ASSERT(stage->ne[2] % (KVAR_N_GROUP * stage_groups) == 0);
@@ -12909,7 +12980,7 @@ static bool kvarn_cpu_attn_parse_side(const ggml_tensor * tensor, kvarn_cpu_attn
             side.records->type != GGML_TYPE_I8 ||
             side.stage->type != GGML_TYPE_F16 ||
             side.indices->type != GGML_TYPE_I64 ||
-            side.stage_groups < 2 ||
+            side.stage_groups < 1 ||
             side.tail_groups < 1 || side.tail_groups > side.stage_groups ||
             (side.head_slices != 1 && side.head_slices != 2 && side.head_slices != 4) ||
             (side.record_dim != 64 && side.record_dim != KVAR_N_GROUP) ||
@@ -13049,9 +13120,37 @@ static void kvarn_cpu_attn_load_row(
         int64_t token,
         int64_t logical_head,
         int64_t out_stream,
-        float * dst) {
-    const kvarn_cpu_attn_ref ref = kvarn_cpu_attn_resolve(side, token, out_stream);
+        float * dst,
+        int64_t cutoff,
+        int64_t first,
+        const ggml_tensor * current) {
+    kvarn_cpu_attn_ref ref = kvarn_cpu_attn_resolve(side, token, out_stream);
     const int64_t head0 = logical_head * side.head_slices;
+    if (current) {
+        const auto * map = (const int64_t *) side.indices->data;
+        const int64_t n = side.view->ne[2];
+        const int64_t p = side.read_indirect ? map[n + token] : side.swa ?
+                uint32_t(map[(side.stream_start + out_stream)*n + token]) : token;
+        const int64_t source = side.read_indirect ? map[2*n + token] : 0;
+        if (p >= cutoff && (side.read_indirect ? source < 0 : p >= first)) {
+            const int64_t t = side.read_indirect ? -source - 1 : p - first + out_stream*(current->ne[2]/side.n_stream);
+            GGML_ASSERT(t >= 0 && t < current->ne[2]);
+            for (int a = 0; a < side.head_slices; ++a) {
+                const auto * row = (const float *) ((const char *) current->data +
+                        t*current->nb[2] + (head0 + a)*current->nb[1]);
+                for (int d = 0; d < side.record_dim; ++d) {
+                    dst[a*side.record_dim + d] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(row[d]));
+                }
+            }
+            return;
+        }
+        if (side.read_indirect && p >= cutoff) {
+            GGML_ASSERT(source >= 0 && source < side.stage->ne[2]);
+            ref.stage_pos = source;
+        }
+        ref.from_stage = p >= cutoff;
+        ref.from_record = !ref.from_stage;
+    }
     if (ref.from_stage) {
         for (int64_t slice = 0; slice < side.head_slices; ++slice) {
                 const int64_t head = head0 + slice;
@@ -13115,6 +13214,12 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
     const ggml_tensor * run_desc = dst->src[9];
     const ggml_tensor * k_tail_current = dst->src[10];
     const ggml_tensor * v_tail_current = dst->src[11];
+    const bool split = k.stage->op == GGML_OP_KVARN_STORE && k.stage->op_params[11] == 1;
+    if (split) {
+        GGML_ASSERT(!k_tail && k_tail_current && v_tail_current);
+        GGML_ASSERT(k_tail_current->type == GGML_TYPE_F32 && v_tail_current->type == GGML_TYPE_F32);
+        GGML_ASSERT(k_tail_current->ne[2] == q->ne[1]*q->ne[3]);
+    }
     const int64_t head_dim = q->ne[0];
     const int64_t n_query = q->ne[1];
     const int64_t n_query_heads = q->ne[2];
@@ -13207,14 +13312,49 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
             GGML_ASSERT(n_body >= 0 && n_body <= n_kv * n_stream);
         }
 
+        int64_t first = 0;
+        int64_t cutoff = 0;
+        if (split) {
+            const auto * writes = (const int64_t *) k.stage->src[1]->data;
+            first = uint32_t(writes[stream*n_query]);
+            if (!k.swa) {
+                first %= k.groups_per_stream*KVAR_N_GROUP;
+            }
+            const int64_t offset = k.stage->op_params[13] ? 0 : query;
+            const int64_t anchor = k.read_indirect ?
+                    ((const int64_t *) k.indices->data)[3*n_kv + offset] : first + offset;
+            cutoff = std::max<int64_t>(0, anchor - k.stage->op_params[12])/KVAR_N_GROUP*KVAR_N_GROUP;
+        }
+        const auto transform = [&](float * data) {
+            std::array<std::array<float, KVAR_N_GROUP>, 4> rows;
+            for (int a = 0; a < k.head_slices; ++a) {
+                std::copy_n(data + a*k.record_dim, k.record_dim, rows[a].data());
+            }
+            kvarn_cpu_hadamard_head(rows, k.head_slices, k.record_dim);
+            for (int a = 0; a < k.head_slices; ++a) {
+                std::copy_n(rows[a].data(), k.record_dim, data + a*k.record_dim);
+            }
+        };
+        std::array<float, 4*KVAR_N_GROUP> rotated_q, rotated_sum;
+        bool have_rotated = false;
+        bool have_raw = false;
+        bool rotated = false;
         auto consume = [&](float mask_value, auto && load_k, auto && load_v) {
             if (mask_value == -INFINITY) {
                 return;
             }
 
+            if (rotated && !have_rotated) {
+                std::copy_n(q_row, head_dim, rotated_q.data());
+                transform(rotated_q.data());
+                std::fill_n(rotated_sum.data(), head_dim, 0.0f);
+                have_rotated = true;
+            }
+            have_raw |= !rotated;
+            const float * query_values = rotated ? rotated_q.data() : q_row;
             double dot = 0.0;
             for (int64_t dim = 0; dim < head_dim; ++dim) {
-                dot += double(q_row[dim]) * load_k(dim);
+                dot += double(query_values[dim]) * load_k(dim);
             }
             float score = float(dot) * scale;
             if (logit_softcap != 0.0f) {
@@ -13227,8 +13367,13 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
                 0.0f : expf(maximum - next_maximum);
             const float weight = expf(score - next_maximum);
             for (int64_t dim = 0; dim < head_dim; ++dim) {
-                accumulator[dim] = accumulator[dim] * old_scale +
-                    load_v(dim) * weight;
+                if (have_raw) {
+                    accumulator[dim] *= old_scale;
+                }
+                if (have_rotated) {
+                    rotated_sum[dim] *= old_scale;
+                }
+                (rotated ? rotated_sum.data() : accumulator)[dim] += load_v(dim)*weight;
             }
             sum = sum * old_scale + weight;
             maximum = next_maximum;
@@ -13248,10 +13393,18 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
             const float mask_value = body_mask_row ?
                 slope * ggml_fp16_to_fp32(*(const ggml_fp16_t *)
                     ((const char *) body_mask_row + token * mask->nb[0])) : 0.0f;
+            if (mask_value == -INFINITY) {
+                continue;
+            }
+            if (split) {
+                const int64_t p = k.read_indirect ? ((const int64_t *) k.indices->data)[n_kv + token] : k.swa ? uint32_t(((const int64_t *) k.indices->data)[
+                        (k.stream_start + body_stream)*n_kv + token]) : token;
+                rotated = p < cutoff;
+            }
             std::array<float, 4*KVAR_N_GROUP> k_values;
             std::array<float, 4*KVAR_N_GROUP> v_values;
-            kvarn_cpu_attn_load_row(k, token, kv_head, body_stream, k_values.data());
-            kvarn_cpu_attn_load_row(v, token, kv_head, body_stream, v_values.data());
+            kvarn_cpu_attn_load_row(k, token, kv_head, body_stream, k_values.data(), cutoff, first, split ? k_tail_current : nullptr);
+            kvarn_cpu_attn_load_row(v, token, kv_head, body_stream, v_values.data(), cutoff, first, split ? v_tail_current : nullptr);
             consume(mask_value,
                 [&](int64_t dim) {
                     return k_values[size_t(dim)];
@@ -13294,6 +13447,13 @@ static bool ggml_compute_forward_flash_attn_ext_kvarn(
                             kv_head * tail_v_source->nb[2];
                         return load_tail(tail_v_source, ptr);
                     });
+            }
+        }
+
+        if (have_rotated) {
+            transform(rotated_sum.data());
+            for (int64_t d = 0; d < head_dim; ++d) {
+                accumulator[d] += rotated_sum[d];
             }
         }
 

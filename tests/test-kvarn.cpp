@@ -420,6 +420,13 @@ static void kvarn_selective_state_owns_only_live_stage_rows() {
             "selective KVarN state serialized a staged or stale record group");
 
     const std::vector<uint32_t> short_cells = { 0, 1, 127, 128 };
+    for (bool swa : { false, true }) {
+        const auto single = llama_kvarn_select_state_stage_cells(short_cells, 129, 1, 1, swa);
+        require(single.size() == 1 && single.front().source_cell == 128 && single.front().stage_row == 0,
+                "single-group KVarN stage did not wrap at the first boundary");
+        require(llama_kvarn_select_state_record_groups(short_cells, single, 8) == std::vector<uint32_t>{ 0 },
+                "single-group KVarN state lost the sealed prefix");
+    }
     const auto short_stage = llama_kvarn_select_state_stage_cells(short_cells, 129, 2, 2, false);
     require(llama_kvarn_select_state_record_groups(short_cells, short_stage, 8).empty(),
             "short selective KVarN state serialized stale compressed records");
@@ -714,7 +721,52 @@ static int kvarn_oracle_cutoff(int first_query, int tail) {
     return 128*(std::max(0, first_query - tail)/128);
 }
 
+// Count only groups read by attention. A seal that precedes its first
+// reader may need storage beyond this bound.
+static void test_kvarn_swa_record_visibility() {
+    for (int window : { 1024, 2048 }) {
+        for (int tail : { 0, 128, 1024 }) {
+            for (int ub : { 1, 64, 128, 256, 512 }) {
+                const int slots = llama_kvarn_swa_record_groups(window, ub);
+                int peak = 0;
+                for (int first = window; first < window + 128; ++first) {
+                    std::array<bool, (2048 + 128 + 512)/128> seen = {};
+                    for (int q = first; q < first + ub; ++q) {
+                        const int end = kvarn_oracle_cutoff(q, tail);
+                        for (int g = (q + 1 - window)/128; g < end/128; ++g) {
+                            seen[g] = true;
+                        }
+                    }
+                    // Even a provisional seal writes its destination before attention.
+                    // Include the first straddling group when its last row arrives.
+                    for (int seal = first/128; seal < (first + ub)/128; ++seal) {
+                        for (int old = seal - slots; old >= 0; old -= slots) {
+                            require(!seen[old], "eager SWA seal aliases a visible record");
+                        }
+                    }
+                    peak = std::max(peak, int(std::count(seen.begin(), seen.end(), true)));
+                }
+                // Maximum difference of the last query's aligned cutoff and
+                // the first query's window start rounded down to a group.
+                const int bound = tail >= window ? 0 : (window - tail + ub - 2 + 127)/128;
+                require(peak == bound, "SWA visible record bound differs from the per-query union");
+            }
+        }
+    }
+}
+
 static void test_kvarn_visibility_oracle() {
+    for (int tail : { 0, 128, 896, 1024 }) {
+        for (int reserve : { 1, 128 }) {
+            const int groups = llama_kvarn_ring_groups(4096, tail, reserve == 128);
+            require(groups == tail/128 + (reserve == 128 ? 2 : 1), "incorrect exact ring depth");
+            for (int committed = 2048; committed < 2176; ++committed) {
+                const int oldest = kvarn_oracle_cutoff(committed - reserve, tail);
+                require(committed - oldest <= 128*groups, "rollback lost the open group's prefix");
+            }
+        }
+    }
+    require(llama_kvarn_ring_groups(512, 1024, true) == 4, "exact ring exceeded cache capacity");
     constexpr int queries[] = { 0, 126, 127, 128, 129, 255, 256, 300 };
     struct test_case {
         int tail;
@@ -1331,7 +1383,7 @@ static std::vector<ggml_fp16_t> test_kvarn_reference_decode(
     require(stage->type == GGML_TYPE_F16, "reference decode stage type mismatch");
     const int record_dim = int(stage->ne[0]);
     require(record_dim == 64 || record_dim == 128, "reference decode stage width mismatch");
-    require(stage_groups >= 2, "reference decode invalid stage_groups");
+    require(stage_groups >= 1, "reference decode invalid stage_groups");
     require(stage->ne[2] % (KVAR_N_GROUP * stage_groups) == 0, "reference decode stage shape mismatch");
     const int n_heads = (int) stage->ne[1];
     require(head_slices == 1 || head_slices == 2 || head_slices == 4,
@@ -1526,6 +1578,192 @@ static void require_close_f16_rmse(
         const std::vector<ggml_fp16_t> & expected,
         float                            rmse_limit,
         const char *                     message);
+
+static void test_kvarn_split(enum ggml_backend_dev_type device, int tail, int count, bool block, bool swa = false,
+        std::vector<float> * reference = nullptr) {
+    auto * backend = init_test_backend(device, device == GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!backend) {
+        return;
+    }
+    auto * ctx = ggml_init({ 8*1024*1024, nullptr, true });
+    const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    const bool vulkan = reg && std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+    const int width = vulkan || swa || count == 2 ? 128 : 64;
+    const int start = reference ? 0 : tail + 127;
+    const int capacity = reference ? 1536 : ((start + count + 255)/256)*256;
+    const int groups = llama_kvarn_ring_groups(capacity, tail, true);
+    auto * indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, count);
+    auto * reads = swa ? ggml_new_tensor_1d(ctx, GGML_TYPE_I64, capacity) : indices;
+    auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, count, 1);
+    auto * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, capacity, count);
+    ggml_tensor * stage[2], * records[2], * current[2], * views[2], * seals[2];
+    for (int v = 0; v < 2; ++v) {
+        stage[v] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, width, 1, groups*128);
+        records[v] = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,
+                llama_kvarn_make_record_layout(width, 4, v).record_bytes, 1, capacity/128);
+        current[v] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, count);
+        auto * seal = ggml_kvarn_store(ctx, current[v], indices, stage[v], records[v], 4, 2, v, groups);
+        seals[v] = seal;
+        seal->op_params[4] = swa;
+        seal->op_params[9] = 1;
+        seal->op_params[11] = 1;
+        seal->op_params[12] = tail;
+        seal->op_params[13] = block;
+        auto * view = ggml_kvarn_view(ctx, records[v], seal, reads, capacity, 0, 1, 4, v, groups);
+        view->op_params[6] = swa;
+        view->op_params[9] = 1;
+        views[v] = ggml_permute(ctx, view, 0, 2, 1, 3);
+    }
+    auto * out = ggml_flash_attn_ext(ctx, q, views[0], views[1], mask, 0.125f, 0, 0);
+    out->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_DOMAIN] = GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL;
+    out->src[10] = current[0];
+    out->src[11] = current[1];
+    auto * graph = ggml_new_graph(ctx);
+    for (int v = 0; v < 2; ++v) {
+        auto * retain = ggml_kvarn_store(ctx, current[v], indices, seals[v], records[v], 4, 2, v, groups);
+        retain->op_params[4] = swa;
+        retain->op_params[9] = 1;
+        retain->op_params[11] = 2;
+        retain->src[4] = out;
+        ggml_build_forward_expand(graph, retain);
+    }
+    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    require(buf != nullptr, "split KVarN allocation failed");
+    const auto sample = [](int v, int p, int d) {
+        return std::sin(0.031f*(1 + v + p*7 + d*13));
+    };
+    const auto rounded = [](float x) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(x)); };
+    std::vector<uint8_t> packed_data[2];
+    std::vector<float> inputs[2], queries(width*count), output(width*count);
+    std::vector<int64_t> positions(count);
+    std::vector<ggml_fp16_t> masks(capacity*count);
+    for (int v = 0; v < 2; ++v) {
+        packed_data[v].resize(ggml_nbytes(records[v]));
+        inputs[v].resize(width*count);
+        std::vector<ggml_fp16_t> history(groups*128*width);
+        std::memset(packed_data[v].data(), 0xff, ggml_nbytes(records[v]));
+        for (int p = 0; p < start; ++p) {
+            for (int d = 0; d < width; ++d) {
+                history[p*width + d] = ggml_fp32_to_fp16(sample(v, p, d));
+            }
+        }
+        // A deterministic packed prefix, distinct from the exact rows.
+        if (!reference && tail && !block) {
+            std::memset(packed_data[v].data(), 0, records[v]->nb[2]);
+        }
+        ggml_backend_tensor_set(records[v], packed_data[v].data(), 0, ggml_nbytes(records[v]));
+        ggml_backend_tensor_set(stage[v], history.data(), 0, ggml_nbytes(stage[v]));
+    }
+    const int probe = swa ? 127 : 0;
+    if (swa) {
+        std::vector<int64_t> mapping(capacity, -1);
+        for (int p = 0; p < start + count; ++p) {
+            mapping[(p + 256)%capacity] = p;
+        }
+        ggml_backend_tensor_set(reads, mapping.data(), 0, ggml_nbytes(reads));
+    }
+    const bool capture = reference && count == 1;
+    if (capture) {
+        reference->resize(size_t(capacity)*width);
+    }
+    const int end = reference ? capacity : start + count;
+    for (int first = start; first < end; first += count) {
+        for (int t = 0; t < count; ++t) {
+            positions[t] = first + t;
+            auto * m = masks.data() + t*capacity;
+            std::fill_n(m, capacity, ggml_fp32_to_fp16(-INFINITY));
+            const int shift = swa ? 256 : 0;
+            m[(probe + shift)%capacity] = m[((block ? first + count - 1 : first + t) + shift)%capacity] = 0;
+            for (int d = 0; d < width; ++d) {
+                queries[t*width + d] = sample(2, first + t, d);
+                for (int v = 0; v < 2; ++v) {
+                    inputs[v][t*width + d] = sample(v, first + t, d);
+                }
+            }
+        }
+        ggml_backend_tensor_set(indices, positions.data(), 0, ggml_nbytes(indices));
+        ggml_backend_tensor_set(mask, masks.data(), 0, ggml_nbytes(mask));
+        ggml_backend_tensor_set(q, queries.data(), 0, ggml_nbytes(q));
+        for (int v = 0; v < 2; ++v) {
+            ggml_backend_tensor_set(current[v], inputs[v].data(), 0, ggml_nbytes(current[v]));
+        }
+        require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "split KVarN graph failed");
+        ggml_backend_tensor_get(out, output.data(), 0, ggml_nbytes(out));
+        for (int v = 0; v < 2; ++v) {
+            ggml_backend_tensor_get(records[v], packed_data[v].data(), 0, records[v]->nb[2]);
+            std::vector<ggml_fp16_t> retained(groups*128*width);
+            ggml_backend_tensor_get(stage[v], retained.data(), 0, ggml_nbytes(stage[v]));
+            for (int p = std::max(first, first + count - groups*128); p < first + count; ++p) {
+                for (int d = 0; d < width; ++d) {
+                    require(retained[(p%(groups*128))*width + d] == ggml_fp32_to_fp16(sample(v, p, d)),
+                            "retained KVarN row differs from unrotated F16 input");
+                }
+            }
+        }
+        for (int t = 0; t < count; ++t) {
+            const int p = block ? first + count - 1 : first + t;
+            float prefix[2][128];
+            for (int v = 0; v < 2; ++v) {
+                const bool packed = kvarn_oracle_cutoff(block ? first : first + t, tail) > 0;
+                for (int d = 0; d < width; ++d) {
+                    prefix[v][d] = packed ? test_kvarn_record_value((uint8_t *) packed_data[v].data(), width, 4, v, probe, d) :
+                            rounded(sample(v, probe, d));
+                }
+                if (packed) {
+                    apply_reference_kvarn_wht_head(prefix[v], width);
+                }
+            }
+            double delta = 0;
+            for (int d = 0; d < width; ++d) {
+                delta += sample(2, first + t, d)*(rounded(sample(0, p, d)) - prefix[0][d]);
+            }
+            const double w = 1/(1 + std::exp(delta/8));
+            for (int d = 0; d < width; ++d) {
+                const double expected = w*prefix[1][d] + (1 - w)*rounded(sample(1, p, d));
+                require(std::abs(output[t*width + d] - expected) < 2e-5,
+                        "split KVarN softmax differs from scalar two-row oracle");
+            }
+        }
+        if (reference) {
+            const auto begin = reference->begin() + first*width;
+            if (capture) {
+                std::copy(output.begin(), output.end(), begin);
+            } else {
+                require(std::equal(output.begin(), output.end(), begin),
+                        "split KVarN output depends on microbatch size");
+            }
+        }
+    }
+    // Reopen group zero by dropping the entire speculative block, including
+    // the closing row. Its 127 surviving rows must still have their raw bits.
+    if (tail == 0 && count == 16 && block) {
+        for (int v = 0; v < 2; ++v) {
+            std::vector<uint8_t> poison(ggml_nbytes(records[v]), 0xff);
+            ggml_backend_tensor_set(records[v], poison.data(), 0, poison.size());
+            std::vector<ggml_fp16_t> history(ggml_nelements(stage[v]));
+            ggml_backend_tensor_get(stage[v], history.data(), 0, ggml_nbytes(stage[v]));
+            for (int p = 0; p < 127; ++p) {
+                for (int d = 0; d < width; ++d) {
+                    require(history[p*width + d] == ggml_fp32_to_fp16(sample(v, p, d)),
+                            "rollback lost the surviving prefix");
+                }
+            }
+            std::fill(history.begin() + 127*width, history.end(), ggml_fp32_to_fp16(NAN));
+            ggml_backend_tensor_set(stage[v], history.data(), 0, ggml_nbytes(stage[v]));
+        }
+        require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS,
+                "failed to reseal a reopened group");
+        for (int v = 0; v < 2; ++v) {
+            std::vector<uint8_t> resealed(records[v]->nb[2]);
+            ggml_backend_tensor_get(records[v], resealed.data(), 0, resealed.size());
+            require(std::equal(resealed.begin(), resealed.end(), packed_data[v].begin()),
+                    "replaying a rejected block changed the sealed record");
+        }
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
 
 static void test_cache_ops(
         enum ggml_backend_dev_type device_type,
@@ -5589,19 +5827,16 @@ static void test_unaligned_start(enum ggml_backend_dev_type device_type, bool re
     ggml_backend_free(backend);
 }
 
-// Eager unaligned-start coverage at the production non-SWA stage depth
-// (stage_groups=tail_groups=2). The second store is large enough to take
-// the CUDA/Vulkan bulk workspace path (>= 3 * 128 tokens) and begins inside an
+// The second store can take the CUDA/Vulkan bulk workspace path and begins inside an
 // already-open group. That straddling group completes inside the
 // second store, so it must reach `records`.
 static void test_eager_unaligned_start(enum ggml_backend_dev_type device_type, bool required,
-                                       int start_offset, int n_tokens, int bits) {
+                                       int start_offset, int n_tokens, int bits, int stage_groups) {
     ggml_backend_t backend = init_test_backend(device_type, required);
     if (backend == nullptr) {
         return;
     }
 
-    const int stage_groups = int(llama_kvarn_non_swa_tail_groups(0, 0));
     constexpr int n_heads = 1;
 
     ggml_init_params params = {
@@ -6478,6 +6713,23 @@ int main() {
     test_meta_kvarn_zero_head_shard();
     test_exact_tail_policy();
     test_kvarn_visibility_oracle();
+    test_kvarn_swa_record_visibility();
+    test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_CPU, 0, 2, false);
+    test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_GPU, 0, 2, false);
+    // W=1024, first=1023. The physical order wraps during the block.
+    test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_CPU, 896, 3, false, true);
+    test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_GPU, 896, 3, false, true);
+    for (int tail : { 0, 128, 1024 }) {
+        for (const auto device : { GGML_BACKEND_DEVICE_TYPE_CPU, GGML_BACKEND_DEVICE_TYPE_GPU }) {
+            std::vector<float> reference;
+            for (int count : { 1, 64, 128, 256, 512 }) {
+                test_kvarn_split(device, tail, count, false);
+                test_kvarn_split(device, tail, count, false, false, &reference);
+            }
+        }
+        test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_CPU, tail, 16, true);
+        test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_GPU, tail, 16, true);
+    }
     test_tile_layout();
     test_head_dimension_slicing();
     test_record_layout();
@@ -6556,12 +6808,15 @@ int main() {
         test_unaligned_start(GGML_BACKEND_DEVICE_TYPE_CPU, true,  start, 513, 6);
         test_unaligned_start(GGML_BACKEND_DEVICE_TYPE_GPU, false, start, 513, 6);
     }
-    // Eager unaligned-start coverage at the production stage depth (stage_groups=2).
+    // Exercise both the single-pass and rollback-capable stage depths.
     // 512/535 tokens take the GPU bulk workspace path; 256 stays on the per-token path.
     for (int start : { 1, 64, 88, 127 }) {
         for (int n : { 256, 512, 535 }) {
-            test_eager_unaligned_start(GGML_BACKEND_DEVICE_TYPE_CPU, true,  start, n, 6);
-            test_eager_unaligned_start(GGML_BACKEND_DEVICE_TYPE_GPU, false, start, n, 6);
+            const int rollback_groups = int(llama_kvarn_non_swa_tail_groups(0, 0));
+            for (int groups : { 1, rollback_groups }) {
+                test_eager_unaligned_start(GGML_BACKEND_DEVICE_TYPE_CPU, true,  start, n, 6, groups);
+                test_eager_unaligned_start(GGML_BACKEND_DEVICE_TYPE_GPU, false, start, n, 6, groups);
+            }
         }
     }
     test_cache_ops_multi_stream(GGML_BACKEND_DEVICE_TYPE_CPU, true, 6);

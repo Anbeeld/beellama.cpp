@@ -531,7 +531,15 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                      op->src[7]->type == GGML_TYPE_F16 &&
                      op->src[8]->type == GGML_TYPE_I32 &&
                      op->src[9]->type == GGML_TYPE_I32);
-                return kvarn_k && kvarn_v && rotated && !ggml_flash_attn_ext_bias_is_indexed(op) &&
+                const auto split_side = [&](const ggml_tensor * tensor, int index) {
+                    const auto * view = kvarn_view_base(tensor);
+                    const auto * seal = view ? view->src[1] : nullptr;
+                    return seal && seal->op == GGML_OP_KVARN_STORE && seal->op_params[11] == 1 &&
+                            op->src[index] && op->src[index] == seal->src[0] && op->src[index]->type == GGML_TYPE_F32;
+                };
+                const bool split = domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL &&
+                        !op->src[5] && split_side(src1, 10) && split_side(src2, 11);
+                return kvarn_k && kvarn_v && (rotated || split) && !ggml_flash_attn_ext_bias_is_indexed(op) &&
                     tail_ok &&
                     (src0->ne[0] == 64 || src0->ne[0] == 128 || src0->ne[0] == 256 || src0->ne[0] == 512) &&
                     src0->ne[0] == src1->ne[0] && src0->ne[0] == src2->ne[0] &&

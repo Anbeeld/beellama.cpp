@@ -229,7 +229,7 @@ static inline bool ggml_cuda_fattn_kvarn_unwrap_view(
     const int tail_groups_param = ggml_get_op_params_i32(cur, GGML_CUDA_FATTN_KVARN_OP_PARAM_TAIL_GROUPS);
     side.tail_groups = tail_groups_param > 0 ? tail_groups_param : side.stage_groups;
 
-    if (!ggml_cuda_fattn_kvarn_valid_bits(side.bits) || side.n_stream <= 0 || side.stage_groups < 2 ||
+    if (!ggml_cuda_fattn_kvarn_valid_bits(side.bits) || side.n_stream <= 0 || side.stage_groups < 1 ||
             side.tail_groups <= 0 || side.tail_groups > side.stage_groups ||
             !(side.head_slices == 1 || side.head_slices == 2 || side.head_slices == 4) ||
             !(side.record_dim == 64 || side.record_dim == GGML_CUDA_FATTN_KVARN_DIM) ||

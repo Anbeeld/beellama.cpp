@@ -2648,6 +2648,105 @@ static __global__ void kvarn_d64_store_workspace_commit_kernel(
     }
 }
 
+// Each CTA owns one complete logical head. Scratch is reused only after
+// every slice of the previous group has been fitted.
+static __global__ void kvarn_split_store(
+        const float * current, const int64_t * indices, half * stage, uint8_t * records,
+        half * scratch, int heads, int slices, int dim, int count, int depth,
+        int bytes, int bits, int iterations, bool value, bool retain, int groups, bool mapped, bool swa) {
+    extern __shared__ float shared[];
+    const int d = threadIdx.x;
+    const int h = blockIdx.x*slices;
+    const int stride = heads*dim;
+    indices += blockIdx.z*count;
+    current += int64_t(blockIdx.z)*count*stride;
+    const int stream = swa ? int(uint64_t(indices[0]) >> 32) : uint32_t(indices[0])/128/groups;
+    const int base = swa ? 0 : stream*groups*128;
+    const int first = uint32_t(indices[0]) - base;
+    stage += int64_t(stream)*depth*128*stride;
+    records += int64_t(stream)*groups*heads*bytes;
+    if (!retain) {
+        scratch += int64_t(blockIdx.z)*128*stride;
+    }
+    if (retain) {
+        const int t = blockIdx.y;
+        int row = (first + t)%(depth*128);
+        if (mapped) {
+            row = kvarn_index_stage_slot(indices[t])*128 + uint32_t(indices[t])%128;
+            for (int j = t + 1; j < count; ++j) {
+                if (kvarn_index_stage_slot(indices[j])*128 + uint32_t(indices[j])%128 == row) {
+                    return;
+                }
+            }
+        }
+        if (d < dim && (mapped || t + depth*128 >= count)) {
+            for (int a = 0; a < slices; ++a) {
+                const int col = (h + a)*dim + d;
+                stage[int64_t(row)*stride + col] =
+                        __float2half_rn(current[int64_t(t)*stride + col]);
+            }
+        }
+        return;
+    }
+    __shared__ int sources[128];
+    for (int close = mapped ? 0 : 127 - first%128; close < count; close += mapped ? 1 : 128) {
+        const int cell = uint32_t(indices[close]) - base;
+        if (cell%128 != 127) {
+            continue;
+        }
+        const int g = cell/128;
+        const int slot = mapped ? kvarn_index_stage_slot(indices[close]) : g%depth;
+        if (mapped) {
+            sources[d] = -1;
+            for (int j = close; j >= 0; --j) {
+                if (uint32_t(indices[j]) == g*128 + d) {
+                    sources[d] = j;
+                    break;
+                }
+            }
+            __syncthreads();
+        }
+        for (int r = 0; r < 128; ++r) {
+            const int t = mapped ? sources[r] : g*128 + r - first;
+            float values[4] = {};
+            for (int a = 0; a < slices; ++a) {
+                const int col = (h + a)*dim + d;
+                if (d < dim) {
+                    shared[d] = __half2float(t < 0 ? stage[int64_t(slot*128 + r)*stride + col] :
+                            __float2half_rn(current[int64_t(t)*stride + col]));
+                }
+                if (dim == 64) {
+                    kvarn_wht_64_lane(shared, d);
+                } else {
+                    kvarn_wht_128(shared);
+                }
+                if (d < dim) {
+                    values[a] = shared[d];
+                }
+                __syncthreads();
+            }
+            kvarn_wht_cross_slices(values, slices);
+            if (d < dim) {
+                for (int a = 0; a < slices; ++a) {
+                    scratch[r*stride + (h + a)*dim + d] = __float2half_rn(values[a]);
+                }
+            }
+        }
+        __syncthreads();
+        for (int a = 0; a < slices; ++a) {
+            uint8_t * record = records + (int64_t(g%groups)*heads + h + a)*bytes;
+            if (dim == 64) {
+                kvarn_d64_quantize_stage(scratch, record, heads, h + a, 0, 0, bits, iterations,
+                        value, false, 1, 1, shared);
+            } else {
+                kvarn_quantize_stage_lowshmem(scratch, record, heads, h + a, 0, 0, bits, iterations,
+                        value, false, 1, 1, shared);
+            }
+            __syncthreads();
+        }
+    }
+}
+
 void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * current = dst->src[0];
     const ggml_tensor * indices = dst->src[1];
@@ -2681,7 +2780,7 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(records->ne[0] == (int64_t) expected_record_bytes);
     GGML_ASSERT((KVAR_N_TILE_VALUES * bits) % 8 == 0);
     GGML_ASSERT((KVAR_N_DIM * bits) % 8 == 0);
-    GGML_ASSERT(stage_groups >= 2);
+    GGML_ASSERT(stage_groups >= 1);
     GGML_ASSERT(tail_groups >= 1 && tail_groups <= stage_groups);
     GGML_ASSERT(stage->ne[2] % (KVAR_N_DIM * stage_groups) == 0);
     const int n_stream = (int) (stage->ne[2] / (KVAR_N_DIM * stage_groups));
@@ -2699,6 +2798,21 @@ void ggml_cuda_op_kvarn_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int n_heads = (int) current->ne[1];
     GGML_ASSERT(n_heads % head_slices == 0);
     const int n_tokens = (int) current->ne[2];
+    if (dst->op_params[11]) {
+        GGML_ASSERT(eager_records && n_tokens <= 65535);
+        const int count = n_stream == 1 ? n_tokens : dst->op_params[15];
+        GGML_ASSERT(count > 0 && n_tokens%count == 0);
+        const int active = n_tokens/count;
+        const bool retain = dst->op_params[11] == 2;
+        ggml_cuda_pool_alloc<half> scratch(ctx.pool(), retain ? 1 : 128ull*n_heads*record_dim*active);
+        const int smem = record_dim == 64 ? KVAR_N_D64_SHARED_BYTES : KVAR_N_LOWSHMEM_BYTES;
+        kvarn_split_store<<<dim3(n_heads/head_slices, retain ? count : 1, active), 128, retain ? 0 : smem, stream>>>(
+                (const float *) current->data, (const int64_t *) indices->data, (half *) stage->data,
+                (uint8_t *) records->data, scratch.get(), n_heads, head_slices, record_dim, count,
+                stage_groups, int(records->ne[0]), bits, iterations, value, retain, groups_per_stream, dst->op_params[14] != 0, swa);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const size_t staged_bytes = (size_t) current->ne[0] * (size_t) current->ne[1] * (size_t) current->ne[2] * sizeof(half);
 
     if (record_dim == 64) {
@@ -3300,6 +3414,143 @@ static __device__ __forceinline__ float kvarn_materialize_record_value(
     const half * other_axis = zp_axis + rows;
     return (float(q) * __half2float(scale_axis[row]) + __half2float(zp_axis[row])) *
         __half2float(other_axis[col]);
+}
+
+struct kvarn_split_side {
+    const uint8_t * records;
+    const half * stage;
+    const float * current;
+    int bytes, bits, depth, groups;
+};
+
+static __device__ float kvarn_split_read(kvarn_split_side side, int heads, int head, int width,
+        int p, int first, bool packed, bool value, int64_t source, bool mapped) {
+    const int d = threadIdx.x;
+    if (packed) {
+        const int slices = (width + 127)/128;
+        const auto * record = side.records + ((int64_t((p/128)%side.groups)*heads + head)*slices + d/128)*side.bytes;
+        return width == 64 ? kvarn_materialize_record_value<64>(record, side.bits, value, p%128, d) :
+                kvarn_materialize_record_value<128>(record, side.bits, value, p%128, d%128);
+    }
+    const bool old = mapped ? source >= 0 : p < first;
+    const int64_t row = mapped ? (old ? source : -1 - source) : old ? p%(side.depth*128) : p - first;
+    if (old && row >= side.depth*128) {
+        return NAN;
+    }
+    const int64_t index = (row*heads + head)*width + d;
+    return __half2float(old ? side.stage[index] : __float2half_rn(side.current[index]));
+}
+
+static __device__ float kvarn_split_transform(float * shared, float x) {
+    const int d = threadIdx.x;
+    shared[d] = x;
+    __syncthreads();
+    for (int stride = 1; stride < blockDim.x; stride *= 2) {
+        if (d < blockDim.x/2) {
+            const int i = d + d/stride*stride;
+            const float a = shared[i];
+            const float b = shared[i + stride];
+            shared[i] = a + b;
+            shared[i + stride] = a - b;
+        }
+        __syncthreads();
+    }
+    const float result = shared[d]*rsqrtf(float(blockDim.x));
+    __syncthreads();
+    return result;
+}
+
+// One reduction and one running maximum for both bases. All threads
+// participate in the same butterflies, including on wave64 devices.
+static __global__ void kvarn_split_attention(
+        const float * q, int64_t qs, int64_t hs, const half * mask, int64_t ms,
+        const int64_t * indices, const int64_t * positions, int n_kv, bool mapped, kvarn_split_side k, kvarn_split_side v,
+        int heads, int tail, bool block, float scale, float * out, int stream_start, int64_t q_stride, int64_t m_stride) {
+    extern __shared__ float shared[];
+    const int t = blockIdx.y;
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+    const int width = blockDim.x;
+    const int head = h/(gridDim.x/heads);
+    const int stream = stream_start + blockIdx.z;
+    const int slices = (width + 127)/128;
+    indices += blockIdx.z*gridDim.y;
+    q += blockIdx.z*q_stride;
+    mask += blockIdx.z*m_stride;
+    out += int64_t(blockIdx.z)*gridDim.y*gridDim.x*width;
+    k.current += int64_t(blockIdx.z)*gridDim.y*heads*width;
+    v.current += int64_t(blockIdx.z)*gridDim.y*heads*width;
+    k.stage += int64_t(stream)*k.depth*128*heads*width;
+    v.stage += int64_t(stream)*v.depth*128*heads*width;
+    k.records += int64_t(stream)*k.groups*heads*slices*k.bytes;
+    v.records += int64_t(stream)*v.groups*heads*slices*v.bytes;
+    if (positions && !mapped) {
+        positions += int64_t(stream)*n_kv;
+    }
+    const int first = uint32_t(indices[0]) - (positions ? 0 : stream*k.groups*128);
+    const int anchor = mapped ? int(positions[3*n_kv + (block ? 0 : t)]) : first + (block ? 0 : t);
+    const int cutoff = anchor > tail ? (anchor - tail)/128*128 : 0;
+    const float raw_q = q[t*qs + h*hs + d];
+    const float rot_q = cutoff ? kvarn_split_transform(shared, raw_q) : 0;
+    float raw = 0, rot = 0, sum = 0, maximum = -INFINITY;
+    const int end = positions ? n_kv : first + (block ? int(gridDim.y) : t + 1);
+    for (int cell = 0; cell < end; ++cell) {
+        const int p = positions ? int(uint32_t(positions[cell])) : cell;
+        const float bias = __half2float(mask[t*ms + cell]);
+        if (bias == -INFINITY || p < 0 || (!mapped && p >= first + int(gridDim.y))) {
+            continue;
+        }
+        const bool packed = (mapped ? positions[n_kv + cell] : p) < cutoff;
+        const int64_t source = mapped ? positions[2*n_kv + cell] : 0;
+        shared[d] = (packed ? rot_q : raw_q)*kvarn_split_read(k, heads, head, width, p, first, packed, false, source, mapped);
+        __syncthreads();
+        for (int stride = width/2; stride > 0; stride /= 2) {
+            if (d < stride) {
+                shared[d] += shared[d + stride];
+            }
+            __syncthreads();
+        }
+        const float score = shared[0]*scale + bias;
+        __syncthreads();
+        const float next = fmaxf(maximum, score);
+        const float old = expf(maximum - next);
+        const float weight = expf(score - next);
+        const float val = kvarn_split_read(v, heads, head, width, p, first, packed, true, source, mapped);
+        if (packed) {
+            rot = rot*old + weight*val;
+            if (positions) {
+                raw *= old;
+            }
+        } else {
+            raw = raw*old + weight*val;
+            rot *= old;
+        }
+        sum = sum*old + weight;
+        maximum = next;
+    }
+    if (cutoff) {
+        raw += kvarn_split_transform(shared, rot);
+    }
+    out[(int64_t(t)*gridDim.x + h)*width + d] = sum > 0 ? raw/sum : 0;
+}
+
+void ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * positions, int stream_start, int groups) {
+    const auto side = [groups](const ggml_tensor * seal) {
+        return kvarn_split_side { (const uint8_t *) seal->src[3]->data, (const half *) seal->data,
+                (const float *) seal->src[0]->data, int(seal->src[3]->ne[0]), seal->op_params[0], seal->op_params[7], groups };
+    };
+    const auto * q = dst->src[0];
+    const auto * mask = dst->src[3];
+    float scale;
+    memcpy(&scale, dst->op_params, sizeof(scale));
+    kvarn_split_attention<<<dim3(q->ne[2], q->ne[1], q->ne[3]), q->ne[0], q->ne[0]*sizeof(float), ctx.stream()>>>(
+            (const float *) q->data, q->nb[1]/sizeof(float), q->nb[2]/sizeof(float),
+            (const half *) mask->data, mask->nb[1]/sizeof(half), (const int64_t *) k->src[1]->data,
+            positions ? (const int64_t *) positions->data : nullptr, dst->src[1]->ne[1], k->op_params[14] != 0,
+            side(k), side(v), dst->src[1]->ne[2], k->op_params[12], k->op_params[13], scale, (float *) dst->data,
+            stream_start, q->nb[3]/sizeof(float), mask->ne[3] == 1 ? 0 : mask->nb[3]/sizeof(half));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template<int BITS, bool VALUE>

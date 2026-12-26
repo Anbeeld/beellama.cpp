@@ -503,7 +503,7 @@ std::vector<llama_kvarn_state_stage_cell> llama_kvarn_select_state_stage_cells(
     if (live_cell_max_p1 == 0) {
         return {};
     }
-    if (stage_groups < 2 || tail_groups != stage_groups) {
+    if (stage_groups < 1 || tail_groups != stage_groups) {
         throw std::invalid_argument("invalid KVarN state stage layout");
     }
 

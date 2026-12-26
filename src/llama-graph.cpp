@@ -4110,6 +4110,9 @@ static void validate_native_kvarn_noncausal_operation(
         const llama_kv_cache_context * mctx, int32_t il, ggml_tensor * op) {
     const auto * cache = dynamic_cast<const llama_kv_cache_kvarn_context *>(mctx);
     auto * dev = cache ? cache->native_attention_backend(il) : nullptr;
+    if (!dev && cache && cache->uses_split_store()) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
     if (op && op->op == GGML_OP_FLASH_ATTN_EXT) {
         op->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_NON_CAUSAL_MASK] = 1;
     }
@@ -4522,7 +4525,9 @@ ggml_tensor * llm_graph_context::build_attn(
     // validate_native_tail_operation() proves the actual attached-tail shape.
     const bool kvarn_native_attention = llm_kvarn_native_attention_for(
         kvarn_ctx, arch, cparams.causal_attn, false, il, (int) q_cur->ne[0]);
-    const auto kvarn_plan = use_kvarn ? llama_kvarn_plan_attention(
+    const auto kvarn_plan = use_kvarn && kvarn_ctx->uses_split_store() ?
+        llama_kvarn_attention_plan { true, GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL } :
+        use_kvarn ? llama_kvarn_plan_attention(
         kvarn_native_attention,
         kvarn_ctx->native_attention_uses_original_v(il),
         kvarn_ctx->native_rotated_max_query_tokens(il),
@@ -4533,7 +4538,8 @@ ggml_tensor * llm_graph_context::build_attn(
         LLAMA_LOG_DEBUG("%s: DFlash layer %d KVarN attention route=%s\n", __func__, il,
                 kvarn_plan.native_attention ? "native" : "materialized");
     }
-    const auto kvarn_domain = kvarn_plan.domain;
+    const auto kvarn_domain = use_kvarn && !kvarn_plan.native_attention ?
+            GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL : kvarn_plan.domain;
     const bool use_kvarn_rotated_domain = use_kvarn &&
         kvarn_domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED;
     const bool use_kvarn_mixed_domain = use_kvarn &&
@@ -4735,7 +4741,7 @@ ggml_tensor * llm_graph_context::build_attn(
             v_tail = gather_tail(v_tail);
         }
     }
-    if (use_kvarn && k_tail) {
+    if (use_kvarn_q_rot && k_tail) {
         GGML_ASSERT(v_tail && kvarn_rot);
         k_tail = ggml_kvarn_wht_aux(ctx0, k_tail, kvarn_rot->ne[0]);
         if (use_kvarn_rotated_domain) {
@@ -4785,6 +4791,9 @@ ggml_tensor * llm_graph_context::build_attn(
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     if (use_kvarn) {
         llm_flash_attn_ext_set_kvarn_domain(cur, kvarn_domain);
+        if (kvarn_ctx->uses_split_store()) {
+            kvarn_ctx->retain_after(ctx0, gf, il, final_tail_op, cparams.causal_attn);
+        }
     }
     if (use_kvarn && arch == LLM_ARCH_DFLASH && !cparams.causal_attn &&
             kvarn_plan.native_attention) {
@@ -5078,7 +5087,9 @@ static ggml_tensor * build_attn_iswa_impl(
     const bool kvarn_native_attention = !bias_idxs && llm_kvarn_native_attention_for(
         kvarn_ctx, arch, cparams.causal_attn, is_swa, il, (int) q_cur->ne[0]) &&
         (!is_swa || route_mask->ne[3] == 1 || query_tokens_per_stream == 1);
-    const auto kvarn_plan = use_kvarn ? llama_kvarn_plan_attention(
+    const auto kvarn_plan = use_kvarn && kvarn_ctx->uses_split_store() ?
+        llama_kvarn_attention_plan { true, GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL } :
+        use_kvarn ? llama_kvarn_plan_attention(
         kvarn_native_attention,
         kvarn_ctx->native_attention_uses_original_v(il),
         kvarn_ctx->native_rotated_max_query_tokens(il),
@@ -5089,7 +5100,8 @@ static ggml_tensor * build_attn_iswa_impl(
         LLAMA_LOG_DEBUG("%s: DFlash layer %d KVarN attention route=%s\n", __func__, il,
                 kvarn_plan.native_attention ? "native" : "materialized");
     }
-    const auto kvarn_domain = kvarn_plan.domain;
+    const auto kvarn_domain = use_kvarn && !kvarn_plan.native_attention ?
+            GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL : kvarn_plan.domain;
     const bool use_kvarn_rotated_domain = use_kvarn &&
         kvarn_domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED;
     const bool use_kvarn_mixed_domain = use_kvarn &&
@@ -5271,7 +5283,7 @@ static ggml_tensor * build_attn_iswa_impl(
             v_tail = gather_tail(v_tail);
         }
     }
-    if (use_kvarn && k_tail) {
+    if (use_kvarn_q_rot && k_tail) {
         GGML_ASSERT(v_tail && kvarn_rot);
         k_tail = ggml_kvarn_wht_aux(ctx0, k_tail, kvarn_rot->ne[0]);
         if (use_kvarn_rotated_domain) {
@@ -5310,6 +5322,9 @@ static ggml_tensor * build_attn_iswa_impl(
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     if (use_kvarn) {
         llm_flash_attn_ext_set_kvarn_domain(cur, kvarn_domain);
+        if (kvarn_ctx->uses_split_store()) {
+            kvarn_ctx->retain_after(ctx0, gf, il, final_tail_op, cparams.causal_attn);
+        }
     }
     if (use_kvarn && arch == LLM_ARCH_DFLASH && !cparams.causal_attn &&
             kvarn_plan.native_attention) {

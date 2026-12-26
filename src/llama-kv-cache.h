@@ -50,6 +50,7 @@ public:
         std::vector<llama_seq_id> strm;              // [ns]
         std::vector<idx_vec_t>    idxs;              // [ns]
         std::vector<idx_vec_t>    stage_slots;       // [ns], structured caches only
+        std::vector<int32_t>      previous_stage_slots; // pre-seal assignment for historical reads
         std::vector<int32_t>      group_stage_slots; // complete post-allocation assignment
 
         uint32_t head() const {
@@ -82,6 +83,7 @@ public:
         void clear() {
             idxs.clear();
             stage_slots.clear();
+            previous_stage_slots.clear();
             group_stage_slots.clear();
         }
 

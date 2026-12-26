@@ -135,9 +135,6 @@ bool kvarn_backend_supports_tail_write(
     return ggml_backend_dev_supports_op(dev, ggml_set_rows(ctx.get(), dst, src, idx));
 }
 
-// SWA keeps only local tail groups in F16; older window groups are served from
-// records. Keep this low enough that KVarN remains a KV-memory win over q5_0.
-constexpr uint32_t KVAR_N_SWA_TAIL_GROUPS = 2;
 constexpr uint32_t KVAR_N_STATE_MAGIC = 0x4e52564b; // "KVRN"
 // Version 16 stores full unified non-SWA stages as source-cell rows so state
 // can remap across contexts with different sequence-dependent stage depths.
@@ -162,6 +159,38 @@ constexpr uint32_t KVAR_N_STATE_RECORDS_SELECTIVE = 2;
 constexpr uint32_t KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE = 3;
 
 } // namespace
+
+bool llama_kvarn_split_supported(const llama_model & model, bool offload, bool mapped, uint32_t ubatch) {
+    const auto & hp = model.hparams;
+    if (hp.attn_soft_cap || hp.f_max_alibi_bias != 0 || ubatch > 65535 || hp.n_layer_kv_from_start >= 0) {
+        return false;
+    }
+    for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+        if (!hp.has_kv(il) || hp.is_recr(il)) {
+            continue;
+        }
+        if (model.self_attention_uses_explicit_bias(il) || hp.n_embd_head_k(il) != hp.n_embd_head_v(il)) {
+            return false;
+        }
+        const auto dev = offload ? model.dev_layer(il) : nullptr;
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        const auto reg = ggml_backend_dev_backend_reg(dev);
+        if (!reg || ggml_backend_dev_is_meta(dev)) {
+            return false;
+        }
+        const std::string name = ggml_backend_reg_name(reg);
+        if (name == "Vulkan" && !mapped && hp.n_embd_head_k(il) >= 128 && ubatch <= 65408 &&
+                llama_kvarn_backend_supports_native_ops(dev)) {
+            continue;
+        }
+        if (name != "CUDA" && name != "HIP") {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool llama_kvarn_backend_supports_native_ops(ggml_backend_dev_t dev) {
     if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -653,29 +682,9 @@ const std::vector<float> & kvarn_hadamard(int n) {
     }
 }
 
-uint32_t kvarn_stage_tail_groups(
-        uint32_t n_batch, uint32_t n_ubatch, bool is_swa, uint32_t n_seq_max) {
-    if (is_swa) {
-        return KVAR_N_SWA_TAIL_GROUPS;
-    }
-
-    return llama_kvarn_non_swa_tail_groups(n_batch, n_ubatch)*std::max(1u, n_seq_max);
-}
-
-uint32_t kvarn_swa_visible_groups(uint32_t kv_size, uint32_t n_swa) {
-    const uint32_t window_cells = n_swa > 0 ? std::min(kv_size, n_swa) : kv_size;
-    return ((window_cells + KVAR_N_GROUP - 1u) / KVAR_N_GROUP) + 1u;
-}
-
-uint32_t kvarn_record_groups_per_stream(uint32_t kv_size, uint32_t n_ubatch, uint32_t n_swa, bool is_swa, uint32_t tail_groups) {
-    if (!is_swa) {
-        return (kv_size + KVAR_N_GROUP - 1u) / KVAR_N_GROUP;
-    }
-
-    GGML_UNUSED(tail_groups);
-    const uint32_t visible_groups = kvarn_swa_visible_groups(kv_size, n_swa);
-    const uint32_t in_flight_groups = std::max<uint32_t>(1u, (n_ubatch + KVAR_N_GROUP - 1u) / KVAR_N_GROUP);
-    return std::max<uint32_t>(1u, visible_groups + in_flight_groups - 1u);
+uint32_t kvarn_record_groups_per_stream(uint32_t kv_size, uint32_t n_ubatch, uint32_t n_swa, bool is_swa) {
+    return is_swa ? llama_kvarn_swa_record_groups(std::min(kv_size, n_swa), n_ubatch) :
+            (kv_size + KVAR_N_GROUP - 1u) / KVAR_N_GROUP;
 }
 
 } // namespace
@@ -994,6 +1003,30 @@ ggml_tensor * llama_kv_cache_kvarn_context::build_input_kvarn_rot(ggml_context *
     return res;
 }
 
+bool llama_kv_cache_kvarn_context::uses_split_store() const {
+    return cache->uses_split_store();
+}
+
+void llama_kv_cache_kvarn_context::retain_after(ggml_context * ctx, ggml_cgraph * graph,
+        int32_t il, ggml_tensor * attention, bool causal) const {
+    GGML_ASSERT(attention && attention->op == GGML_OP_FLASH_ATTN_EXT);
+    const auto id = cache->mapped_layer_id(graph_layer_for(il));
+    ggml_tensor * seals[] = { stored_k.at(id), stored_v.at(id) };
+    for (int v = 0; v < 2; ++v) {
+        seals[v]->op_params[13] = causal ? 0 : 1;
+        attention->src[10 + v] = seals[v]->src[0];
+    }
+    for (int v = 0; v < 2; ++v) {
+        auto * seal = seals[v];
+        auto * retain = ggml_kvarn_store(ctx, seal->src[0], seal->src[1], seal, seal->src[3],
+                seal->op_params[0], seal->op_params[1], v, seal->op_params[7]);
+        std::memcpy(retain->op_params, seal->op_params, sizeof(retain->op_params));
+        retain->op_params[11] = 2;
+        retain->src[4] = attention;
+        ggml_build_forward_expand(graph, retain);
+    }
+}
+
 ggml_tensor * llama_kv_cache_kvarn_context::cpy_k(
         ggml_context * ctx,
         ggml_tensor * k_cur,
@@ -1073,7 +1106,8 @@ ggml_tensor * llama_kv_cache_kvarn_context::build_input_kvarn_mat_idxs(ggml_cont
     // materialization can locate each stream's live stage group.
     const uint32_t n_indices = cache->is_swa() ? get_n_kv()*cache->get_kv_n_stream() :
             (uses_shared_live_indices() ? cache->get_kv_n_stream() : get_n_kv());
-    ggml_tensor * res = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_indices);
+    const bool mapped = uses_compact_read_indices() && uses_split_store();
+    ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_indices, mapped ? 4 : 1);
     ggml_set_input(res);
     ggml_set_name(res, cache->is_swa() ?
             "attn_inp_kvarn_mat_idxs_swa" : "attn_inp_kvarn_read_idxs");
@@ -1096,6 +1130,42 @@ void llama_kv_cache_kvarn_context::set_input_kvarn_mat_idxs(ggml_tensor * dst, c
         GGML_ASSERT(plan.size() == size_t(dst->ne[0]));
         const auto * metadata = cache->get_metadata_cache();
         int64_t * data = static_cast<int64_t *>(dst->data);
+        if (uses_split_store()) {
+            // Plane zero names physical records. Logical key and query positions
+            // select the basis independently of the allocator's cell order.
+            const auto & sinfo = current_sinfo();
+            const auto & cells = metadata->get_cells(0);
+            const size_t n = plan.size();
+            GGML_ASSERT(ubatch && ubatch->n_tokens <= n && dst->ne[1] == 4);
+            std::unordered_map<uint32_t, uint32_t> pending;
+            for (uint32_t t = 0; t < ubatch->n_tokens; ++t) {
+                pending.emplace(sinfo.idxs[0][t], t);
+                data[3*n + t] = ubatch->pos[t];
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const int64_t cell = plan[i];
+                data[i] = cell;
+                data[n + i] = -1;
+                data[2*n + i] = INT64_MAX;
+                if (cell < 0) {
+                    continue;
+                }
+                const auto it = pending.find(uint32_t(cell));
+                if (it != pending.end()) {
+                    data[n + i] = ubatch->pos[it->second];
+                    data[2*n + i] = -1 - int64_t(it->second);
+                } else if (!cells.is_empty(cell)) {
+                    data[n + i] = cells.pos_get(cell);
+                    const auto g = size_t(cell)/KVAR_N_GROUP;
+                    const int slot = g < sinfo.previous_stage_slots.size() ?
+                            sinfo.previous_stage_slots[g] : metadata->allocation_cell_stage_slot(cell);
+                    if (slot >= 0) {
+                        data[2*n + i] = int64_t(slot)*KVAR_N_GROUP + cell%KVAR_N_GROUP;
+                    }
+                }
+            }
+            return;
+        }
         for (size_t read = 0; read < plan.size(); ++read) {
             const int64_t cell = plan[read];
             if (cell < 0) {
@@ -1370,24 +1440,20 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         uint32_t tail_tokens,
         ggml_type tail_type_requested,
         uint32_t tail_tokens_requested,
-        uint32_t tail_rollback_tokens) :
+        uint32_t tail_rollback_tokens,
+        bool split_store) :
     model(model),
     hparams(hparams),
     params(params),
     n_stream(unified ? 1u : n_seq_max),
     n_seq_max(n_seq_max),
     kv_size(kv_size),
+    split_store(split_store),
     // Dynamic staging: size the lossless F16 ring from position semantics.
-    tail_groups(kvarn_stage_tail_groups(
-        n_batch, n_ubatch, n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE,
-        unified ? n_seq_max : 1u)),
+    tail_groups(llama_kvarn_ring_groups(kv_size, split_store ? tail_tokens : 0, true)*(unified ? n_seq_max : 1u)),
     stage_groups(tail_groups),
     swa(n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE),
-    // SWA: the metadata window may span one more 128-token tile than its nominal
-    // size, and a batched prefill needs the union of every row's sliding window.
-    // The record ring stores only tiles older than the F16 tail; loaders account
-    // for the tail offset when deciding whether a ring slot is live.
-    n_groups_per_stream(kvarn_record_groups_per_stream(kv_size, n_ubatch, n_swa, swa, tail_groups)),
+    n_groups_per_stream(kvarn_record_groups_per_stream(kv_size, n_ubatch, n_swa, swa)),
     exact_tail_tokens(tail_tokens),
     metadata_n_swa(n_swa),
     metadata_swa_type(swa_type),
@@ -1412,28 +1478,19 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
         nullptr,
         nullptr,
         n_ubatch,
-        tail_tokens,
+        split_store ? 0 : tail_tokens,
         tail_type_requested,
-        tail_tokens_requested,
+        split_store ? 0 : tail_tokens_requested,
             true,
         tail_rollback_tokens)) {
     GGML_ASSERT(n_stream > 0);
     GGML_ASSERT(swa || kv_size % KVAR_N_GROUP == 0);
-    GGML_ASSERT(stage_groups >= 2 && "KVarN stage depth must be at least 2");
+    GGML_ASSERT(stage_groups >= 1 && "KVarN stage depth must be at least 1");
     GGML_ASSERT(tail_groups >= 1 && tail_groups <= stage_groups &&
         "KVarN tail depth must fit within the F16 stage");
     exact_tail_type = metadata->get_tail_type();
     if (!swa) {
         metadata->set_allocation_group_size(KVAR_N_GROUP, n_stream == 1 ? tail_groups : 1u);
-    }
-    if (swa) {
-        const uint32_t in_flight_groups = std::max<uint32_t>(1u, (n_ubatch + KVAR_N_GROUP - 1u) / KVAR_N_GROUP);
-        // Backstop for the ring-size invariant above: the record ring must have
-        // enough slots for the compressed portion of the worst-case visible tile
-        // span after subtracting the F16 tail and adding the active ubatch span.
-        GGML_ASSERT(n_groups_per_stream + tail_groups >=
-                kvarn_swa_visible_groups(kv_size, n_swa) + in_flight_groups - 1u &&
-            "SWA KVarN record ring is too small for the deduplicated sliding window");
     }
     // Dynamic staging keeps the F16/compressed mix stable across physical ubatch
     // splits. Log the configured stage depth and its memory cost at cache
@@ -1471,10 +1528,6 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
     };
 
     const int64_t n_record_groups = int64_t(n_groups_per_stream) * n_stream;
-    // Stage depth is a cache property derived from position semantics. Non-SWA
-    // caches cover the logical scheduler batch plus one physical ubatch; SWA
-    // keeps only the live tail while older visible tiles use the record ring.
-    // Backends read stage_groups from op_params[7] instead of assuming 3.
     const int64_t n_stage_tokens = int64_t(KVAR_N_GROUP) * int64_t(stage_groups) * n_stream;
     size_t raw_bytes = 0;
 
@@ -1702,7 +1755,7 @@ llama_kv_cache_kvarn::llama_kv_cache_kvarn(
 
     uint32_t exact_slots = 0;
     std::vector<llama_kv_tail_layer_route> tail_routes;
-    if (exact_tail_tokens > 0) {
+    if (exact_tail_tokens > 0 && !split_store) {
 
         for (const auto & layer_entry : map_layer_ids) {
             // plain locals instead of structured bindings: route_error below
@@ -1863,9 +1916,9 @@ std::unique_ptr<llama_kv_cache> llama_kv_cache_kvarn::make_metadata_cache() cons
             nullptr,
             nullptr,
             metadata_n_ubatch,
-            exact_tail_tokens,
+            split_store ? 0 : exact_tail_tokens,
             exact_tail_type_requested,
-            exact_tail_tokens_requested,
+            split_store ? 0 : exact_tail_tokens_requested,
             true,
             metadata->get_tail_rollback_tokens());
 
@@ -2265,7 +2318,9 @@ llama_kv_memory_stats llama_kv_cache_kvarn::kv_memory_stats() const {
         component.k_payload_bytes += ggml_nbytes(layer.k_records);
         component.v_payload_bytes += ggml_nbytes(layer.v_records);
         component.staging_bytes += ggml_nbytes(layer.k_stage) + ggml_nbytes(layer.v_stage);
-        component.stage_rotated_bytes += ggml_nbytes(layer.k_stage) + ggml_nbytes(layer.v_stage);
+        if (!split_store) {
+            component.stage_rotated_bytes += ggml_nbytes(layer.k_stage) + ggml_nbytes(layer.v_stage);
+        }
         account_tail(layer.k_tail);
         account_tail(layer.v_tail);
     }
@@ -2349,7 +2404,9 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
     io.write(&tail_groups, sizeof(tail_groups));
     const uint32_t has_exact_tail = exact_tail_tokens > 0 ? 1u : 0u;
     const int32_t state_exact_type = int32_t(exact_tail_type);
-    io.write(&KVAR_N_RECORD_VERSION, sizeof(KVAR_N_RECORD_VERSION));
+    // KVRN v18 uses a distinct layout tag for unrotated stage payloads.
+    const uint32_t layout = split_store ? 2u : KVAR_N_RECORD_VERSION;
+    io.write(&layout, sizeof(layout));
     io.write(&params.key_bits, sizeof(params.key_bits));
     io.write(&params.value_bits, sizeof(params.value_bits));
     io.write(&params.sinkhorn_iters, sizeof(params.sinkhorn_iters));
@@ -2367,7 +2424,7 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
         return;
     }
 
-    const std::vector<int32_t> exact_payload_slots = has_exact_tail && !body_only ?
+    const std::vector<int32_t> exact_payload_slots = has_exact_tail && !split_store && !body_only ?
         metadata->state_tail_payload_slots(seq_id) : std::vector<int32_t>{};
     if (exact_payload_slots.size() > std::numeric_limits<uint32_t>::max()) {
         throw std::overflow_error("KVarN exact-tail payload count overflows uint32_t");
@@ -2696,7 +2753,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     uint32_t saved_tail_groups;
     io.read(&saved_stage_groups, sizeof(saved_stage_groups));
     io.read(&saved_tail_groups, sizeof(saved_tail_groups));
-    if (saved_stage_groups < 2 || saved_tail_groups == 0) {
+    if (saved_stage_groups < 1 || saved_tail_groups == 0) {
         throw std::runtime_error("invalid KVarN cache stage depth");
     }
     const bool remappable_full_stage = state_kind == KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE;
@@ -2724,7 +2781,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
             throw std::runtime_error(format("KVarN cache state %s mismatch", name));
         }
     };
-    check_field(KVAR_N_RECORD_VERSION, "record_version");
+    check_field(split_store ? 2u : KVAR_N_RECORD_VERSION, "record_version");
     check_field(params.key_bits, "k_bits");
     check_field(params.value_bits, "v_bits");
     check_field(params.sinkhorn_iters, "sinkhorn_iters");
@@ -3214,9 +3271,14 @@ ggml_tensor * llama_kv_cache_kvarn::store(
         value,
         int32_t(stage_groups));
     result->op_params[3] = kvarn_workspace_tokens_per_stream_hint(sinfo);
+    // The split reader also needs the actual per-stream count on a physical SWA wrap.
+    result->op_params[15] = sinfo.empty() ? 0 : int32_t(sinfo.size());
     result->op_params[4] = swa ? 1 : 0; // SWA sliding-window ring store
     result->op_params[5] = (int32_t) slices; // KVarN head-wide Hadamard slice count
     result->op_params[8] = int32_t(tail_groups);
+    result->op_params[11] = split_store ? 1 : 0;
+    result->op_params[12] = int32_t(exact_tail_tokens);
+    result->op_params[14] = uses_compact_read_indices();
     result->op_params[9] = 1; // commit every completed record before it leaves the live workspace
     return result;
 }
@@ -3289,9 +3351,9 @@ ggml_tensor * llama_kv_cache_kvarn::materialize(
         value ? params.value_bits : params.key_bits,
         value,
         int32_t(stage_groups));
-    // Materialized fallback attention stays in the same rotated domain as the
-    // persistent KVarN body. This avoids a full inverse transform per layer.
-    result->op_params[4] = 1;
+    // Standard attention consumes original-domain K/V. The materializer
+    // inverts the logical-head transform after decoding the record slices.
+    result->op_params[4] = 0;
     result->op_params[5] = int32_t(value ? layer.v_slices : layer.k_slices);
     result->op_params[6] = swa ? 1 : 0;
     result->op_params[8] = int32_t(tail_groups);

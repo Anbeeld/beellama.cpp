@@ -246,6 +246,29 @@ void compute_live(
     live_pos = sh_live_pos[0];
 }
 
+shared float sh_transform[512];
+void transform_head(inout float x[4], uint lane) {
+    const uint width = 128u*head_slices();
+    for (uint a = 0u; a < head_slices(); ++a) {
+        sh_transform[128u*a + lane] = x[a];
+    }
+    barrier();
+    for (uint stride = 1u; stride < width; stride *= 2u) {
+        for (uint d = lane; d < width/2u; d += 128u) {
+            const uint i = d + d/stride*stride;
+            const float a = sh_transform[i];
+            const float b = sh_transform[i + stride];
+            sh_transform[i] = a + b;
+            sh_transform[i + stride] = a - b;
+        }
+        barrier();
+    }
+    for (uint a = 0u; a < head_slices(); ++a) {
+        x[a] = sh_transform[128u*a + lane]*inversesqrt(float(width));
+    }
+    barrier();
+}
+
 float load_kvarn(
         bool value,
         uint logical_head,
@@ -253,6 +276,7 @@ float load_kvarn(
         uint stream,
         uint live_group,
         uint live_pos,
+        uint cutoff,
         uint slice,
         uint dim) {
     const bool swa = (p.flags & FLAG_SWA) != 0u;
@@ -268,7 +292,20 @@ float load_kvarn(
     const uint pos = uint(absolute_pos) % KVAR_N_DIM;
     bool from_stage = false;
     bool from_record = false;
-    if (explicitly_staged) {
+    if ((p.flags & (FLAG_TAIL | FLAG_TAIL_CURRENT)) == FLAG_TAIL_CURRENT) {
+        const uint first = TailCurrentRef(p.tail_mask_addr).data[0];
+        const uint row = uint(absolute_pos);
+        if (row >= first && row >= cutoff) {
+            if (row - first >= n_query()) {
+                return 0.0;
+            }
+            const uint i = ((row - first)*p.n_heads + logical_head*head_slices() + slice)*128u + dim;
+            TailCurrentRef src = TailCurrentRef(value ? p.v_tail_current_addr : p.k_tail_current_addr);
+            return unpackHalf2x16(packHalf2x16(vec2(uintBitsToFloat(src.data[i])))).x;
+        }
+        from_stage = row >= cutoff;
+        from_record = !from_stage;
+    } else if (explicitly_staged) {
         from_stage = true;
     } else if (read_indirect() && !swa) {
         from_stage = explicitly_staged;
@@ -456,22 +493,44 @@ void main() {
     const uint token_begin = body_tokens * split_index / split_k;
     const uint token_end = body_tokens * (split_index + 1u) / split_k;
 
+    const bool dual = !has_tail && (p.flags & FLAG_TAIL_CURRENT) != 0u;
+    const uint anchor = dual ? TailCurrentRef(p.tail_mask_addr).data[0] + (p.query_order_nelements != 0u ? 0u : query) : 0u;
+    const uint cutoff = dual && anchor > p.tail_stride ? (anchor - p.tail_stride)/128u*128u : 0u;
+    const bool unordered_rows = (p.flags & FLAG_SWA) != 0u;
+    const bool has_records = cutoff > 0u && (unordered_rows || token_begin < cutoff);
+    float rotated_q[GQA_GROUP_MAX*4u];
+    float rotated_sum[GQA_GROUP_MAX*4u];
+    if (has_records) {
+        for (uint gi = 0u; gi < active_heads; ++gi) {
+            float x[4];
+            for (uint a = 0u; a < head_slices(); ++a) {
+                x[a] = uintBitsToFloat(data_q[q_bases[gi] + 128u*a + lane]);
+            }
+            transform_head(x, lane);
+            for (uint a = 0u; a < head_slices(); ++a) {
+                rotated_q[4u*gi + a] = x[a];
+                rotated_sum[4u*gi + a] = 0.0;
+            }
+        }
+    }
     for (uint token = token_begin; token < token_end; ++token) {
+        const bool packed_row = has_records && (unordered_rows ? data_kindex[2u*token] : token) < cutoff;
         float k_values[4];
         float v_values[4];
         for (uint slice = 0u; slice < head_slices(); ++slice) {
             const uint dim = slice * KVAR_N_DIM + lane;
             k_values[slice] = load_kvarn(false, logical_head, token, stream,
-                k_live_group, k_live_pos, slice, lane);
+                k_live_group, k_live_pos, cutoff, slice, lane);
             v_values[slice] = load_kvarn(true, logical_head, token, stream,
-                v_live_group, v_live_pos, slice, lane);
+                v_live_group, v_live_pos, cutoff, slice, lane);
         }
 
         for (uint gi = 0u; gi < active_heads; ++gi) {
             float partial = 0.0;
             for (uint slice = 0u; slice < head_slices(); ++slice) {
                 const uint dim = slice * KVAR_N_DIM + lane;
-                partial += uintBitsToFloat(data_q[q_bases[gi] + dim]) * k_values[slice];
+                partial += (packed_row ? rotated_q[4u*gi + slice] :
+                        uintBitsToFloat(data_q[q_bases[gi] + dim])) * k_values[slice];
             }
             partial = subgroupAdd(partial);
             if (gl_SubgroupInvocationID == 0u) {
@@ -508,12 +567,33 @@ void main() {
 
             for (uint slice = 0u; slice < head_slices(); ++slice) {
                 const uint acc = gi * 4u + slice;
-                accumulator[acc] = accumulator[acc] * sh_old_scale[gi] +
-                    v_values[slice] * sh_weight[gi];
+                if (packed_row) {
+                    if (unordered_rows) {
+                        accumulator[acc] *= sh_old_scale[gi];
+                    }
+                    rotated_sum[acc] = rotated_sum[acc]*sh_old_scale[gi] + v_values[slice]*sh_weight[gi];
+                } else {
+                    if (has_records) {
+                        rotated_sum[acc] *= sh_old_scale[gi];
+                    }
+                    accumulator[acc] = accumulator[acc]*sh_old_scale[gi] + v_values[slice]*sh_weight[gi];
+                }
             }
         }
     }
 
+    if (has_records) {
+        for (uint gi = 0u; gi < active_heads; ++gi) {
+            float x[4];
+            for (uint a = 0u; a < head_slices(); ++a) {
+                x[a] = rotated_sum[4u*gi + a];
+            }
+            transform_head(x, lane);
+            for (uint a = 0u; a < head_slices(); ++a) {
+                accumulator[4u*gi + a] += x[a];
+            }
+        }
+    }
     if (process_tail) {
         RunDescRef run_desc = RunDescRef(p.run_desc_addr);
         const uint desc_base = uint(sh_active) * p.run_desc_ne0;

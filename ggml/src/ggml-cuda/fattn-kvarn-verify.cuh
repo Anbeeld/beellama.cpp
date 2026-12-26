@@ -2,6 +2,122 @@
 
 #include "fattn-mma-kvarn-load.cuh"
 
+// One dense verification query per warp. Dimensions 0..31 occupy the
+// lanes and the two remaining butterfly stages stay in registers.
+static __device__ void kvarn_verify_transform(float x[4]) {
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+#pragma unroll
+        for (int bit = 1; bit < 32; bit *= 2) {
+            const float other = __shfl_xor_sync(0xffffffffu, x[a], bit);
+            x[a] = other + ((threadIdx.x & bit) ? -x[a] : x[a]);
+        }
+    }
+    const float a = x[0] + x[1], b = x[0] - x[1];
+    const float c = x[2] + x[3], d = x[2] - x[3];
+    x[0] = (a + c)*0.08838834764831845f;
+    x[1] = (b + d)*0.08838834764831845f;
+    x[2] = (a - c)*0.08838834764831845f;
+    x[3] = (b - d)*0.08838834764831845f;
+}
+
+static __global__ void kvarn_verify_direct_kernel(
+        const ggml_cuda_fattn_kvarn_desc * desc, const float * q, size_t qs, size_t hs,
+        const half * mask, size_t ms, const float * keys, const float * values,
+        const int64_t * indices, int heads, int tail, bool block, float scale, float * output) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int head = h/(gridDim.x/heads);
+    const auto & k = desc[head];
+    const auto & v = desc[heads + head];
+    const int first = uint32_t(indices[0]);
+    const int anchor = first + (block ? 0 : t);
+    const int cutoff = anchor > tail ? (anchor - tail)/128*128 : 0;
+    float raw_q[4], rot_q[4], raw[4] = {}, rot[4] = {};
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        raw_q[a] = rot_q[a] = q[t*qs + h*hs + 32*a + threadIdx.x];
+    }
+    if (cutoff) {
+        kvarn_verify_transform(rot_q);
+    }
+    float maximum = -INFINITY, sum = 0;
+    for (int p = 0; p < first + (block ? int(gridDim.y) : t + 1); ++p) {
+        const float bias = __half2float(mask[t*ms + p]);
+        if (bias == -INFINITY) {
+            continue;
+        }
+        float dot = 0, val[4];
+        const bool packed = p < cutoff;
+        if (packed) {
+            const auto kr = ggml_cuda_fattn_kvarn_resolve_token(k, p);
+            const auto vr = ggml_cuda_fattn_kvarn_resolve_token(v, p);
+#pragma unroll
+            for (int a = 0; a < 4; ++a) {
+                const int d = 32*a + threadIdx.x;
+                dot += rot_q[a]*ggml_cuda_fattn_kvarn_load_resolved(k, kr, 0, d);
+                val[a] = ggml_cuda_fattn_kvarn_load_resolved(v, vr, 0, d);
+            }
+        } else {
+            const int row = p < first ? p%(128*k.stage_groups) : p - first;
+#pragma unroll
+            for (int a = 0; a < 4; ++a) {
+                const int64_t i = (int64_t(row)*heads + head)*128 + 32*a + threadIdx.x;
+                dot += raw_q[a]*__half2float(p < first ? k.stage[i] : __float2half_rn(keys[i]));
+                val[a] = __half2float(p < first ? v.stage[i] : __float2half_rn(values[i]));
+            }
+        }
+#pragma unroll
+        for (int bit = 16; bit; bit /= 2) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, bit);
+        }
+        const float score = dot*scale + bias;
+        const float next = fmaxf(maximum, score);
+        const float old = expf(maximum - next), weight = expf(score - next);
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            rot[a] *= old;
+            if (packed) {
+                rot[a] += weight*val[a];
+            } else {
+                raw[a] = old*raw[a] + weight*val[a];
+            }
+        }
+        sum = sum*old + weight;
+        maximum = next;
+    }
+    if (cutoff) {
+        kvarn_verify_transform(rot);
+    }
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        output[(int64_t(t)*gridDim.x + h)*128 + 32*a + threadIdx.x] = sum > 0 ? (raw[a] + rot[a])/sum : 0;
+    }
+}
+
+bool ggml_cuda_kvarn_verify_direct(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_cuda_fattn_kvarn_plan & plan) {
+    const auto * q = dst->src[0];
+    if (plan.head_dim != 128 || plan.n_stream != 1 || plan.k.stream_start != 0 ||
+            plan.k.swa || plan.k.read_indirect || q->ne[1] < 2 ||
+            q->ne[1] > GGML_CUDA_FATTN_KVARN_SPECIALIZED_DECODE_MAX_Q) {
+        return false;
+    }
+    const int heads = plan.n_kv_heads;
+    ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> descs(ctx.pool(), 2*heads);
+    ggml_cuda_fattn_kvarn_init_descs(plan, descs.get(), descs.get() + heads, 0, 0, ctx.stream());
+    float scale;
+    memcpy(&scale, dst->op_params, sizeof(scale));
+    kvarn_verify_direct_kernel<<<dim3(q->ne[2], q->ne[1]), 32, 0, ctx.stream()>>>(
+            descs.get(), (const float *) q->data, q->nb[1]/sizeof(float), q->nb[2]/sizeof(float),
+            (const half *) dst->src[3]->data, dst->src[3]->nb[1]/sizeof(half),
+            (const float *) dst->src[10]->data, (const float *) dst->src[11]->data,
+            (const int64_t *) plan.k.indices->data, heads, plan.k.stage->op_params[12],
+            plan.k.stage->op_params[13], scale, (float *) dst->data);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 struct ggml_cuda_kvarn_verify_side {
     const half * history;
     const half * current;

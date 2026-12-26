@@ -1049,6 +1049,27 @@ bool ggml_cuda_flash_attn_ext_kvarn_uses_views(
     return ggml_cuda_fattn_kvarn_uses_views(dst);
 }
 
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+bool ggml_cuda_kvarn_verify_direct(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_cuda_fattn_kvarn_plan & plan);
+#endif
+
+void ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * positions, int stream_start, int groups);
+
+static bool kvarn_split_supported(const ggml_cuda_fattn_kvarn_plan & plan, const ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    const auto * mask = dst->src[3];
+    return plan.k.groups_per_stream == plan.v.groups_per_stream && (!plan.k.read_indirect || plan.k.indices->ne[1] == 4) &&
+            q->ne[3] == plan.n_stream && q->ne[1] <= 65535 && q->nb[0] == sizeof(float) &&
+            mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && !dst->src[4] && !dst->src[5] &&
+            !dst->op_params[1] && !dst->op_params[2] &&
+            plan.k.stage->op == GGML_OP_KVARN_STORE && plan.v.stage->op == GGML_OP_KVARN_STORE &&
+            plan.k.stage->op_params[11] == 1 && plan.v.stage->op_params[11] == 1 &&
+            dst->src[10] == plan.k.stage->src[0] && dst->src[11] == plan.v.stage->src[0] &&
+            dst->src[10] && dst->src[11] && dst->src[10]->ne[2] == q->ne[1]*q->ne[3] && dst->src[11]->ne[2] == q->ne[1]*q->ne[3];
+}
+
 bool ggml_cuda_flash_attn_ext_kvarn_supported(
         int device,
         const ggml_tensor * dst) {
@@ -1060,6 +1081,9 @@ bool ggml_cuda_flash_attn_ext_kvarn_supported(
     ggml_cuda_fattn_kvarn_plan plan;
     if (!ggml_cuda_fattn_kvarn_supported(device, dst, &plan)) {
         return false;
+    }
+    if (plan.k.stage->op == GGML_OP_KVARN_STORE && plan.k.stage->op_params[11]) {
+        return kvarn_split_supported(plan, dst);
     }
     const auto capabilities = ggml_cuda_fattn_kvarn_device_capabilities(device);
     if (!ggml_cuda_fattn_kvarn_body_shape_supported(
@@ -1112,7 +1136,10 @@ bool ggml_cuda_flash_attn_ext_kvarn_direct_tail_supported(
         (force_portable != nullptr && atoi(force_portable) != 0) ||
         (dst && ggml_cuda_fattn_kvarn_supported(device, dst, &plan) &&
          ggml_cuda_fattn_kvarn_noncausal_swa_needs_portable(dst, plan));
-    return dst != nullptr && dst->src[10] == nullptr &&
+    if (dst && dst->src[10]) {
+        return ggml_cuda_fattn_kvarn_supported(device, dst, &plan) && kvarn_split_supported(plan, dst);
+    }
+    return dst != nullptr &&
         dst->src[0]->ne[0] != 64 &&
         capabilities.portable_native && portable_route &&
         ggml_cuda_flash_attn_ext_kvarn_portable_supported(device, dst);
@@ -1203,6 +1230,20 @@ bool ggml_cuda_flash_attn_ext_kvarn(
         return false;
     }
 
+    if (plan.k.stage->op == GGML_OP_KVARN_STORE && plan.k.stage->op_params[11]) {
+        if (!kvarn_split_supported(plan, dst)) {
+            return false;
+        }
+        ggml_cuda_fattn_kvarn_record_entry(entry_path);
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (ggml_cuda_kvarn_verify_direct(ctx, dst, plan)) {
+            return true;
+        }
+#endif
+        ggml_cuda_kvarn_split_attention(ctx, dst, plan.k.stage, plan.v.stage, (plan.k.swa || plan.k.read_indirect) ? plan.k.indices : nullptr,
+                plan.k.stream_start, plan.k.groups_per_stream);
+        return true;
+    }
     const auto capabilities = ggml_cuda_fattn_kvarn_device_capabilities(ctx.device);
     if (!ggml_cuda_fattn_kvarn_body_shape_supported(
                 capabilities, plan.head_dim, plan.head_dim)) {

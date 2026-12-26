@@ -2579,6 +2579,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         /*.strm        =*/ { },
         /*.idxs        =*/ { },
         /*.stage_slots =*/ { },
+        /*.previous_stage_slots =*/ { },
         /*.group_stage_slots =*/ { },
     };
 
@@ -2587,6 +2588,9 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         res.s1 = 0;
         res.resize(1);
         res.stage_slots.resize(1);
+        if (n_seq_max > 1) {
+            res.previous_stage_slots = allocation_group_stage_slots;
+        }
         res.strm[0] = 0;
         res.idxs[0].reserve(ubatch.n_tokens);
         res.stage_slots[0].reserve(ubatch.n_tokens);
@@ -2639,7 +2643,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 }
                 const uint32_t group = idx/allocation_group_size;
                 latest_by_group[group] = std::max(latest_by_group[group], ubatch.pos[i]);
-                const auto live = llama_kvarn_live_stage_groups(latest_by_group, 1, n_groups, 2);
+                const auto live = llama_kvarn_live_stage_groups(latest_by_group, 1, n_groups, allocation_stage_groups/n_seq_max);
                 if (!llama_kvarn_reconcile_stage_slots(
                             live, n_groups, allocation_stage_groups, stage_slots)) {
                     append_fast = false;
@@ -2689,7 +2693,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             ++group_used[group];
         }
         const auto live_groups = [&](const auto & latest) {
-            return llama_kvarn_live_stage_groups(latest, n_seq_max, n_groups, 2);
+            return llama_kvarn_live_stage_groups(latest, n_seq_max, n_groups, allocation_stage_groups/n_seq_max);
         };
         std::vector<int32_t> group_stage_slots = allocation_group_stage_slots;
         const auto live_initial = live_groups(latest_by_seq_group);
@@ -6605,7 +6609,7 @@ void llama_kv_cache::set_state_remap_group_size(uint32_t group_size) {
 
 void llama_kv_cache::set_allocation_group_size(uint32_t group_size, uint32_t stage_groups) {
     if (group_size == 0 || stage_groups == 0 || get_size() % group_size != 0 ||
-            get_size()/group_size < stage_groups) {
+            (n_stream == 1 && (stage_groups % n_seq_max != 0 || stage_groups/n_seq_max > get_size()/group_size))) {
         throw std::invalid_argument("invalid KV allocation group size");
     }
     allocation_group_size = group_size;
@@ -6638,7 +6642,7 @@ std::vector<uint32_t> llama_kv_cache::allocation_live_stage_groups() const {
             }
         }
     }
-    return llama_kvarn_live_stage_groups(latest_by_seq_group, n_seq_max, n_groups, 2);
+    return llama_kvarn_live_stage_groups(latest_by_seq_group, n_seq_max, n_groups, allocation_stage_groups/n_seq_max);
 }
 
 bool llama_kv_cache::reconcile_allocation_stage_slots() {

@@ -3505,7 +3505,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     cparams.n_batch, cparams.n_ubatch, 1, hparams.n_swa,
                     hparams.swa_type, layers.attn, nullptr, params.kv_tail_tokens,
                     kvarn_tail_type, params.kv_tail_tokens_requested,
-                    params.kv_tail_rollback_tokens);
+                    params.kv_tail_rollback_tokens,
+                    cparams.flash_attn && !cparams.training && !layers.use_idx &&
+                    kvarn_tail_type == GGML_TYPE_F16 && !hparams.is_swa_any() &&
+                    (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN3NEXT) &&
+                    llama_kvarn_split_supported(*this, cparams.offload_kqv, cparams.n_seq_max > 1, cparams.n_ubatch));
             // QSA's index cache mirrors the attention cells cell for cell,
             // which the compact read plan's reordered rows cannot represent.
             if (layers.use_idx && layers.idx) {
@@ -3651,13 +3655,18 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                     kvarn_tail_type, 0, false, params.kv_tail_rollback_tokens,
                     params.kv_tail_native_exact ? cparams.n_ctx : 0);
         } else {
+            const bool split_store = cparams.flash_attn && !cparams.training &&
+                    !layers.reuse && kvarn_tail_type == GGML_TYPE_F16 &&
+                    (arch == LLM_ARCH_LLAMA || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_QWEN3 ||
+                     arch == LLM_ARCH_QWEN3MOE || arch == LLM_ARCH_QWEN2) &&
+                    llama_kvarn_split_supported(*this, cparams.offload_kqv, cparams.n_seq_max > 1, cparams.n_ubatch);
             return new llama_kv_cache_kvarn(
                     *this, hparams, params.kvarn, cparams.offload_kqv,
                     cparams.kv_unified, cparams.n_ctx_seq, cparams.n_seq_max,
                     cparams.n_batch, cparams.n_ubatch, 1, hparams.n_swa,
                     hparams.swa_type, filter, layers.reuse, params.kv_tail_tokens,
                     kvarn_tail_type, params.kv_tail_tokens_requested,
-                    params.kv_tail_rollback_tokens);
+                    params.kv_tail_rollback_tokens, split_store);
         }
     }
 

@@ -12,6 +12,7 @@
 struct llama_hparams;
 struct llama_model;
 
+bool llama_kvarn_split_supported(const llama_model & model, bool offload, bool mapped, uint32_t ubatch);
 bool llama_kvarn_backend_supports_native_ops(ggml_backend_dev_t dev);
 bool llama_kvarn_backend_supports_ops(ggml_backend_dev_t dev, int head_dim);
 bool llama_kvarn_backend_native_attention_uses_original_v(ggml_backend_dev_t dev);
@@ -53,30 +54,23 @@ inline uint32_t llama_kvarn_workspace_groups(uint32_t n_ubatch) {
     return 1;
 }
 
+// The oldest exact row after rolling back R tokens may start 127 rows
+// before the logical tail. Capacity here is the backing cache, not SWA W.
+inline uint32_t llama_kvarn_ring_groups(uint32_t capacity, uint32_t tail, bool rollback) {
+    const uint64_t reserve = rollback ? 128 : 1;
+    return uint32_t(std::min((uint64_t(capacity) + 127)/128, (uint64_t(tail) + reserve + 254)/128));
+}
+
 inline uint32_t llama_kvarn_non_swa_tail_groups(uint32_t n_batch, uint32_t n_ubatch) {
     GGML_UNUSED(n_batch);
     GGML_UNUSED(n_ubatch);
+    return llama_kvarn_ring_groups(UINT32_MAX, 0, true);
+}
 
-    // Reference KVarN keeps only the currently incomplete 128-token group in
-    // F16, and completed groups are quantized before the next group starts.
-    // A second transient slot is still required: llama_kvarn_can_remove_range
-    // promises a position-independent suffix rollback that reaches back into
-    // the previous group, and callers rely on that promise
-    // (common_context_seq_rm aborts when a removal it was told to expect is
-    // refused). With a single slot both groups alias one stage row range, so
-    // re-sealing a partially reopened group sources its surviving prefix from
-    // the newer group's rows. Two slots keep the reopened group's own F16
-    // source resident for exactly the depth the removal contract advertises.
-    //
-    // This second slot is rollback insurance only - it does not widen the
-    // window served from F16, so it does not move the cache away from the
-    // reference's single-incomplete-group semantics. That holds because records
-    // are eager: ggml_cuda_fattn_kvarn_group_from_stage() ignores tail_groups on
-    // the eager path and serves only the incomplete live group. Perplexity
-    // is unchanged between depth 1 and 2 (7.1898 either way, Qwen3.6-27B kvarn6
-    // at 4K). On the delayed path from_stage() DOES widen with tail_groups, so
-    // anything that turns eager records off must revisit this value.
-    return 2;
+// Eager seals can write records younger than the last query's cutoff.
+// Keep those slots distinct from the first query's oldest visible group.
+inline uint32_t llama_kvarn_swa_record_groups(uint32_t window, uint32_t ubatch) {
+    return uint32_t((uint64_t(window) + 127)/128 + (uint64_t(std::max(1u, ubatch)) + 127)/128);
 }
 
 class llama_kv_cache_kvarn;
@@ -140,6 +134,9 @@ public:
     uint32_t native_rotated_max_query_tokens(int32_t il) const;
     bool uses_compact_read_indices() const;
     bool uses_materialization_indices() const;
+    bool uses_split_store() const;
+    void retain_after(ggml_context * ctx, ggml_cgraph * graph, int32_t il,
+            ggml_tensor * attention, bool causal) const;
 
     // SWA sliding-window ring: per-cell absolute positions for KVarN reads.
     // Built as a graph input sized [n_kv]; set on the host from cells.pos_get(cell).
@@ -231,7 +228,8 @@ public:
             uint32_t tail_tokens = 0,
             ggml_type tail_type = GGML_TYPE_F16,
             uint32_t tail_tokens_requested = UINT32_MAX,
-            uint32_t tail_rollback_tokens = 0);
+            uint32_t tail_rollback_tokens = 0,
+            bool split_store = false);
 
     llama_memory_context_ptr init_batch(
             llama_batch_allocr & balloc,
@@ -307,14 +305,8 @@ public:
     bool native_attention_uses_original_v(int32_t il) const;
     uint32_t native_rotated_max_query_tokens(int32_t il) const;
 
-    // Reference-faithful staging keeps one incomplete 128-token group lossless.
-    // Completed records are committed eagerly, so physical ubatch size does not
-    // change the logical exact suffix.
-    //   non-SWA tail_groups = 2 rollback-safe slots per sequence
-    //   SWA tail_groups     = 2 physical wrap-safety slots
-    // Every stage slot belongs to the tail. The SWA record ring
-    // carries the active ubatch span because early query rows can still attend
-    // older window groups after later rows advance the ring.
+    // Physical depth includes the open group and the suffix rollback reserve.
+    bool uses_split_store() const { return split_store; }
     uint32_t get_stage_groups() const { return stage_groups; }
     uint32_t get_tail_groups()  const { return tail_groups; }
 
@@ -383,9 +375,10 @@ private:
     const uint32_t n_stream;
     const uint32_t n_seq_max;
     const uint32_t kv_size;
+    const bool split_store;
     // Declaration order matters: stage_groups depends on tail_groups, so
     // tail_groups must be declared first (C++ initializes members in order).
-    const uint32_t tail_groups;   // non-SWA scheduler span; SWA fixed local tail
+    const uint32_t tail_groups;   // retained groups per physical stream
     const uint32_t stage_groups;   // F16 stage depth
     const bool swa;
     bool indexer_mirror = false;   // set when an index-aware QSA cache mirrors this one

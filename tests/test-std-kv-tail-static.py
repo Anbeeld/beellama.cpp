@@ -520,7 +520,7 @@ def main() -> None:
     kvarn_order = [
         kvarn_cache.find("ggml_backend_alloc_ctx_tensors_from_buft"),
         kvarn_cache.find("expected complete-head axis 1"),
-        kvarn_cache.find("if (exact_tail_tokens > 0)"),
+        kvarn_cache.find("if (exact_tail_tokens > 0 && !split_store)"),
         kvarn_cache.find("metadata->finalize_tail_overlay_metadata()"),
         kvarn_cache.find('ggml_format_name(layer.k_tail, "cache_kvarn_k_tail_l%d"'),
     ]
@@ -645,7 +645,10 @@ def main() -> None:
     )[2].split("\n}\n", 1)[0]
     if (
         cuda_fattn.count("ggml_cuda_flash_attn_ext_kvarn_direct_tail_supported") != 2
-        or "dst->src[10] == nullptr" not in direct_tail_support
+        or "if (dst && dst->src[10])" not in direct_tail_support
+        or "ggml_cuda_fattn_kvarn_supported(device, dst, &plan) && kvarn_split_supported(plan, dst)" not in direct_tail_support
+        or "!dst->src[5]" not in kvarn_dispatch.split("static bool kvarn_split_supported(", 1)[1].split("\n}\n", 1)[0]
+        or "ggml_cuda_kvarn_split_attention(ctx, dst" not in kvarn_dispatch
         or "GGML_KVARN_TEST_FORCE_PORTABLE_FATTN" not in direct_tail_support
         or "ggml_cuda_flash_attn_ext_kvarn_portable_supported" not in direct_tail_support
         or "ggml_cuda_flash_attn_ext_tail(ctx, dst)" not in cuda_fattn

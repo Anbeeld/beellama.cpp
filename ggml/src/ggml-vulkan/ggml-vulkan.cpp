@@ -2553,7 +2553,7 @@ static constexpr int KVAR_N_OP_PARAM_EAGER_RECORDS = 9;
 static constexpr int KVAR_N_OP_PARAM_READ_INDIRECT = 10;
 
 static bool ggml_vk_kvarn_stage_shape_valid(const ggml_tensor * stage, const ggml_tensor * records, int stage_groups) {
-    if (stage_groups < 2 || stage->ne[2] % (KVAR_N_GROUP * stage_groups) != 0) {
+    if (stage_groups < 1 || stage->ne[2] % (KVAR_N_GROUP * stage_groups) != 0) {
         return false;
     }
     const int64_t n_stream = stage->ne[2] / (KVAR_N_GROUP * stage_groups);
@@ -9919,7 +9919,7 @@ static ggml_vk_kvarn_store_workspace_plan ggml_vk_kvarn_store_workspace_plan_for
     const int tokens_per_stream_hint =
         ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_TOKENS_PER_STREAM);
     if (current == nullptr || stage == nullptr || records == nullptr ||
-            head_slices <= 0 || stage_groups < 2 ||
+            head_slices <= 0 || stage_groups < 1 ||
             stage->ne[2] % (KVAR_N_GROUP * stage_groups) != 0) {
         return {};
     }
@@ -10004,7 +10004,7 @@ static void ggml_vk_kvarn_store(ggml_backend_vk_context * ctx, vk_context& subct
     GGML_ASSERT(ggml_vk_kvarn_valid_bits(bits));
     GGML_ASSERT(head_slices == 1 || head_slices == 2 || head_slices == 4);
     GGML_ASSERT(current->ne[1] % head_slices == 0);
-    GGML_ASSERT(stage_groups >= 2);
+    GGML_ASSERT(stage_groups >= 1);
     GGML_ASSERT(tail_groups >= 1 && tail_groups <= stage_groups);
     GGML_ASSERT(stage->ne[2] % (KVAR_N_GROUP * stage_groups) == 0);
     const int n_stream = (int) (stage->ne[2] / (KVAR_N_GROUP * stage_groups));
@@ -10038,6 +10038,45 @@ static void ggml_vk_kvarn_store(ggml_backend_vk_context * ctx, vk_context& subct
     const vk_subbuffer indices_buf = ggml_vk_tensor_subbuffer(ctx, indices);
     const vk_subbuffer stage_buf = ggml_vk_tensor_subbuffer(ctx, stage);
     const vk_subbuffer records_buf = ggml_vk_tensor_subbuffer(ctx, records);
+
+    if (dst->op_params[11]) {
+        GGML_ASSERT(n_stream == 1 && eager_records);
+        if (dst->op_params[11] == 2) {
+            pc.mode = 8;
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                { current_buf, indices_buf, stage_buf, records_buf, stage_buf, stage_buf },
+                pc, { pc.n_heads, pc.n_tokens, 1 });
+            return;
+        }
+        pc.tokens_per_stream = pc.n_tokens;
+        pc.active_streams = 1;
+        pc.flush_candidates = (pc.n_tokens + 127)/128;
+        const uint32_t rows = pc.flush_candidates*128;
+        const size_t bytes = size_t(rows)*pc.n_heads*128*sizeof(ggml_fp16_t);
+        GGML_ASSERT(bytes <= ctx->device->properties.limits.maxStorageBufferRange);
+        if (ctx->prealloc_size_y < bytes) {
+            ctx->prealloc_size_y = bytes;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        const auto scratch = ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 2);
+        pc.mode = 6;
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            { current_buf, indices_buf, stage_buf, records_buf, scratch, stage_buf },
+            pc, { pc.n_heads/pc.head_slices, rows, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        pc.mode = 7;
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            { current_buf, indices_buf, stage_buf, records_buf, scratch, stage_buf },
+            pc, { pc.n_heads, pc.flush_candidates, 1 });
+        ctx->prealloc_y_need_sync = true;
+        ctx->prealloc_y_last_pipeline_used = nullptr;
+        return;
+    }
 
     if (!workspace.use_workspace) {
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -10150,7 +10189,7 @@ static size_t ggml_vk_kvarn_materialize_workspace_size(const ggml_tensor * dst) 
         return 0;
     }
     const int stage_groups = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_STAGE_GROUPS);
-    if (stage_groups < 2 || dst->src[1]->ne[2] % (KVAR_N_GROUP * stage_groups) != 0) {
+    if (stage_groups < 1 || dst->src[1]->ne[2] % (KVAR_N_GROUP * stage_groups) != 0) {
         return 0;
     }
     const int64_t n_stream = dst->src[1]->ne[2] / (KVAR_N_GROUP * stage_groups);
@@ -10200,7 +10239,7 @@ static void ggml_vk_kvarn_materialize(ggml_backend_vk_context * ctx, vk_context&
     const int tail_groups = tail_groups_param > 0 ? tail_groups_param : stage_groups;
     const bool eager_records = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_EAGER_RECORDS) != 0;
     const bool read_indirect = ggml_get_op_params_i32(dst, KVAR_N_OP_PARAM_READ_INDIRECT) != 0;
-    GGML_ASSERT(ggml_vk_kvarn_valid_bits(bits) && stage_groups >= 2);
+    GGML_ASSERT(ggml_vk_kvarn_valid_bits(bits) && stage_groups >= 1);
     GGML_ASSERT(head_slices == 1 || head_slices == 2 || head_slices == 4);
     GGML_ASSERT(dst->ne[1] % head_slices == 0);
     GGML_ASSERT(tail_groups >= 1 && tail_groups <= stage_groups);
@@ -12067,7 +12106,7 @@ static bool ggml_vk_kvarn_attn_parse_side(
     const ggml_tensor * indices = view->src[2];
     if (!valid_bits || stream_start < 0 || n_stream <= 0 ||
             (head_slices != 1 && head_slices != 2 && head_slices != 4) ||
-            stage_groups < 2 || stage_groups > 255 ||
+            stage_groups < 1 || stage_groups > 255 ||
             tail_groups < 1 || tail_groups > stage_groups || tail_groups > 255 ||
             records->type != GGML_TYPE_I8 || stage->type != GGML_TYPE_F16 ||
             indices->type != GGML_TYPE_I64 ||
@@ -12124,7 +12163,9 @@ static bool ggml_vk_kvarn_attn_tail_sources_supported(const ggml_tensor * dst) {
     if (k_tail == nullptr) {
         return v_tail == nullptr && tail_mask == nullptr &&
             query_order == nullptr && run_desc == nullptr &&
-            k_current == nullptr;
+            (!k_current || (k_current->type == GGML_TYPE_F32 && v_current->type == GGML_TYPE_F32 &&
+             ggml_is_contiguous(k_current) && ggml_is_contiguous(v_current) &&
+             k_current->ne[2] == q->ne[1] && v_current->ne[2] == q->ne[1]));
     }
     if (v_tail == nullptr || tail_mask == nullptr ||
             query_order == nullptr || run_desc == nullptr ||
@@ -12400,14 +12441,14 @@ static bool ggml_vk_flash_attn_kvarn(
         flags,
         (mask ? uint32_t(mask->ne[3]) : 1u) |
             ((has_tail ? uint32_t(query_order->ne[0]) : 0u) << 16u),
-        has_tail ? uint32_t(tail_mask->ne[0]) : 0u,
-        has_tail ? uint32_t(ggml_nelements(query_order)) : 0u,
+        has_tail ? uint32_t(tail_mask->ne[0]) : has_tail_current ? uint32_t(k_side.stage->op_params[12]) : 0u,
+        has_tail ? uint32_t(ggml_nelements(query_order)) : has_tail_current ? uint32_t(k_side.stage->op_params[13]) : 0u,
         has_tail ? uint32_t(run_desc->ne[0]) : 0u,
         has_tail ? uint32_t(k_tail->nb[1] / sizeof(ggml_fp16_t)) : 0u,
         has_tail ? uint32_t(k_tail->nb[2] / sizeof(ggml_fp16_t)) : 0u,
         has_tail ? uint32_t(v_tail->nb[1] / sizeof(ggml_fp16_t)) : 0u,
         has_tail ? uint32_t(v_tail->nb[2] / sizeof(ggml_fp16_t)) : 0u,
-        has_tail ? tensor_address(tail_mask) : 0u,
+        has_tail ? tensor_address(tail_mask) : has_tail_current ? tensor_address(k_side.stage->src[1]) : 0u,
         has_tail ? tensor_address(query_order) : 0u,
         has_tail ? tensor_address(run_desc) : 0u,
         has_tail_current ? tensor_address(k_tail_current) : 0u,
@@ -22010,7 +22051,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                         domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ROTATED ||
                         (domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_AUTO &&
                          op->src[0]->ne[1] == 1);
-                    const bool supported = kvarn_k && kvarn_v && rotated && tail_ok && !ggml_flash_attn_ext_bias_is_indexed(op) &&
+                    const bool split = kvarn_k && kvarn_v && !k_side.read_indirect &&
+                        k_side.n_stream == 1 && domain == GGML_FLASH_ATTN_EXT_KVARN_DOMAIN_ORIGINAL &&
+                        k_side.stage->op_params[11] == 1 && v_side.stage->op_params[11] == 1 &&
+                        !op->src[5] && op->src[10] && op->src[11];
+                    const bool supported = kvarn_k && kvarn_v && (rotated || split) && tail_ok && !ggml_flash_attn_ext_bias_is_indexed(op) &&
                         ggml_vk_kvarn_limits_supported(device) &&
                         device->shader_int64 && device->buffer_device_address &&
                         !k_side.value && v_side.value &&
