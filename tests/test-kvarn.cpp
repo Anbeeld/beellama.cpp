@@ -3934,6 +3934,9 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
     auto stats = make_test_kvarn_route_stats();
     get(&stats);
     require(stats.decode_split && stats.split_reduce && !stats.materialize_fallback, "shared split route missed");
+    if (nq >= 128 && std::getenv("GGML_KVARN_TEST_SHARED_SPLIT_ONLY")) {
+        require(stats.prompt_prefill, "packed MMA prefill route missed");
+    }
     ggml_backend_tensor_get(out, output.data(), 0, ggml_nbytes(out));
     double worst = 0;
     for (int t = 0; t < nq; ++t) {
@@ -3957,6 +3960,10 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
             for (int d = 0; d < D; ++d) {
                 const double err = std::abs(output[(t*heads*gqa + h)*D + d] - acc[d]/sum);
                 if (nq >= 64) {
+                    if (!(err < 5e-4)) {
+                        std::fprintf(stderr, "D%d t=%d h=%d d=%d got=%g expected=%g err=%g\n", D, t, h, d,
+                                output[(t*heads*gqa + h)*D + d], acc[d]/sum, err);
+                    }
                     require(err < 5e-4, "MMA split differs from scalar reference");
                 } else {
                     require(err < 2e-5, "shared split differs from scalar reference");
@@ -6940,10 +6947,22 @@ static void test_headwide_multistream_store() {
     ggml_backend_free(backend);
 }
 
+static void test_kvarn_packed_prefill() {
+    test_kvarn_shared_split<128, 16>(true, 1024, 128, 2, false, true);
+    test_kvarn_shared_split<128, 16>(true, 2048, 128, 2);
+    test_kvarn_shared_split<256, 6>(false, 1024, 129, 0, false, true);
+    test_kvarn_shared_split<256, 6>(true, 1024, 128, 2, true, true);
+    for (int tail : {128, 1024}) {
+        test_kvarn_shared_split<256, 6>(true, tail, 128, 2, false, true);
+        test_kvarn_shared_split<512, 1>(true, tail, 128, 2, false, true);
+    }
+}
+
 int main() {
     ggml_backend_load_all();
 
     if (std::getenv("GGML_KVARN_TEST_SHARED_SPLIT_ONLY")) {
+        test_kvarn_packed_prefill();
         test_kvarn_split_store_d256();
         test_kvarn_shared_split(true, 128, 128, 2, false, true);
         test_kvarn_shared_split(true, 128, 16, 2, false, false, true);
@@ -7078,6 +7097,7 @@ int main() {
     }
     test_kvarn_shared_split(false, 128, 16, 2, true);
     test_kvarn_shared_split<64, 2>(true, 128, 1, 0);
+    test_kvarn_packed_prefill();
     test_kvarn_split_store_d256();
     test_kvarn_shared_split(true, 128, 128, 2, false, true);
     test_kvarn_shared_split(true, 128, 16, 2, false, false, true);
