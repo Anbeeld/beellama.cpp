@@ -1,156 +1,125 @@
-import json
+"""Scripted ordering, deadline and recovery regressions."""
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.sinq.optimizer.selector import Group, State, coordinate_descent
-from tools.sinq.optimizer.resources import canonical_json, digest
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT),str(ROOT/'gguf-py')]
+from tools.sinq.optimizer.selector import ladder, priors, beats, SCREEN
+from tools.sinq.optimizer.selection import Budget, safety
 
 
-class GroupwiseProgressTests(unittest.TestCase):
-    def test_full_248_groups_13_choices(self):
-        assignment = {f't{i:03}': '00' for i in range(248)}
-        groups = [Group(n, (n,), tuple({n: f'{i:02}'} for i in range(13))) for n in assignment]
-        calls = []
-        def evaluate(state):
-            calls.append(state.state_id)
-            return 3000 - sum(int(v) for _, v in state.assignment)
-        result = coordinate_descent(State.create(assignment, {}), groups, evaluate,
-                                    max_evaluations=2977, max_passes=1,
-                                    recipe='T340', evaluator_policy_identity='cuda-fixture')
-        progress = result.progress
-        self.assertEqual(progress['status'], 'COMPLETE_FIRST_PASS')
-        self.assertEqual(progress['eligible_groups'], 248)
-        self.assertEqual(progress['groups_completed'], 248)
-        self.assertEqual(progress['proposals_scored'], 2976)
-        self.assertEqual(progress['evaluations'], 2977)
-        self.assertEqual(len(set(calls)), 2977)
-        self.assertEqual(progress['recipe'], 'T340')
-        self.assertEqual(progress['evaluator_policy_identity'], 'cuda-fixture')
-        for group in progress['passes'][0]['per_group']:
-            self.assertTrue(group['completed'])
-            self.assertEqual(len(group['candidates']), 13)
-            self.assertEqual(sum(c['status'] == 'current_assignment' for c in group['candidates']), 1)
-            self.assertTrue(all(c['state_id'] for c in group['candidates']))
+class LadderTests(unittest.TestCase):
+    def setUp(self):
+        self.inventory = {f'{i}.{role}':dict(layer=i,mutable=True,shape=[2,256],qtype='Q4_K',
+                          block_kind='full_attention' if i%2 else 'recurrent_ssm')
+                          for i in range(16) for role in ('ffn','attn')}
+        self.generated,self.trials,self.cache = [],[],{}
 
-    def test_failure_resume_and_atomic_progress(self):
-        initial = State.create({'x': '0', 'locked': '0'}, {})
-        groups = [Group('x', ('x',), tuple({'x': str(i)} for i in range(13))),
-                  Group('locked', ('locked',), ({'locked': '1'},))]
-        with tempfile.TemporaryDirectory() as directory:
-            checkpoint = Path(directory) / 'checkpoint.json'
-            progress_path = Path(directory) / 'progress.json'
-            calls = []
-            def evaluate(state):
-                value = dict(state.assignment)['x']
-                calls.append(state.state_id)
-                if value == '5':
-                    raise TimeoutError('fixture')
-                return 20 - int(value)
-            kwargs = dict(checkpoint=checkpoint, progress_path=progress_path,
-                          max_passes=1, locks={'locked': '0'})
-            with self.assertRaises(TimeoutError):
-                coordinate_descent(initial, groups, evaluate, **kwargs)
-            failed = json.loads(progress_path.read_text())
-            self.assertEqual(failed['status'], 'FAILED')
-            self.assertEqual(failed['eligible_groups'], 1)
-            self.assertEqual(failed['locked_groups'], 1)
-            self.assertEqual(failed['groups_completed'], 0)
-            self.assertFalse(failed['passes'][0]['per_group'][0]['completed'])
-            committed = [e['state'] for e in json.loads(checkpoint.read_text())['trace'] if e['status'] == 'evaluated']
-            resumed_calls = []
-            def resumed(state):
-                resumed_calls.append(state.state_id)
-                return 20 - int(dict(state.assignment)['x'])
-            result = coordinate_descent(initial, groups, resumed, **kwargs)
-            self.assertTrue(set(committed).isdisjoint(resumed_calls))
-            direct = coordinate_descent(initial, groups, resumed, max_passes=1, locks={'locked': '0'})
-            self.assertEqual(result.state, direct.state)
-            events = json.loads(checkpoint.read_text())['trace']
-            scored = [e['state'] for e in events if e['status'] == 'evaluated']
-            self.assertEqual(len(scored), len(set(scored)))
-            self.assertEqual(json.loads(progress_path.read_text()), result.progress)
-            self.assertEqual(result.progress['proposals_scored'], 12)
-            self.assertEqual(result.progress['proposals_deduplicated_exact'], 0)
-            self.assertEqual([e for e in result.trace if e['status'] == 'accepted'],
-                             [e for e in direct.trace if e['status'] == 'accepted'])
-            again_calls = []
-            again = coordinate_descent(initial, groups, lambda s: again_calls.append(s) or 0, **kwargs)
-            self.assertFalse(again_calls)
-            self.assertEqual(result.state, again.state)
-            self.assertEqual(result.progress, again.progress)
+    def search(self,tier,scores=None,full=None,interrupt=None):
+        def generate(label,spec):
+            self.generated.append(label)
+            return {n:label for n in spec}
 
-    def test_budget_and_per_pass_ties(self):
-        initial = State.create({'a': '0', 'b': '0'}, {})
-        groups = [Group('a', ('a',), ({'a': '1'}, {'a': '2'})), Group('b', ('b',), ({'b': '1'},))]
-        scores = {('0', '0'): 10, ('1', '0'): 5, ('2', '0'): 5,
-                  ('1', '1'): 2, ('0', '1'): 11, ('2', '1'): 3}
-        def evaluate(state):
-            return scores[tuple(v for _, v in state.assignment)]
-        short = coordinate_descent(initial, groups, evaluate, max_evaluations=2)
-        self.assertEqual(short.progress['status'], 'INCOMPLETE_BUDGET')
-        self.assertEqual(short.progress['groups_completed'], 0)
-        self.assertFalse(short.progress['passes'][0]['completed'])
-        full = coordinate_descent(initial, groups, evaluate, max_evaluations=6)
-        self.assertEqual(dict(full.state.assignment), {'a': '1', 'b': '1'})
-        self.assertEqual(full.progress['status'], 'COMPLETE_CONVERGED')
-        self.assertEqual(len(full.progress['passes']), 2)
-        self.assertEqual([p['accepted_changes'] for p in full.progress['passes']], [2, 0])
-        self.assertEqual(full.progress['groups_completed'], 2)
-        candidates = full.progress['passes'][1]['per_group'][1]['candidates']
-        self.assertEqual({c['status'] for c in candidates}, {'current_assignment', 'exact_score_cache'})
+        def evaluate(batch,limit):
+            values = []
+            for t in batch:
+                key = t.state.state_id,limit
+                if key not in self.cache:
+                    if interrupt==t.label:
+                        raise InterruptedError
+                    self.trials.append((limit,t))
+                    table = scores if limit else full
+                    self.cache[key] = (table or {}).get(t.label,1.)
+                values.append(self.cache[key])
+            return values
+        return ladder(self.inventory,'run',tier,generate,evaluate,lambda *_:True,
+                      lambda:2 if tier=='quick' else 4)
 
-    def test_checkpoint_above_old_limit_and_policy_binding(self):
-        # Two complete assignment copies make this checkpoint exceed 16 MiB.
-        initial = State.create({'x': 'a' * (9 << 20)}, {})
-        groups = [Group('x', ('x',), ())]
-        with tempfile.TemporaryDirectory() as directory:
-            checkpoint = Path(directory) / 'checkpoint.json'
-            kwargs = dict(checkpoint=checkpoint, max_passes=1, recipe='T425',
-                          evaluator_policy_identity='policy-a')
-            result = coordinate_descent(initial, groups, lambda s: 1, **kwargs)
-            self.assertGreater(checkpoint.stat().st_size, 16 << 20)
-            resumed = coordinate_descent(initial, groups, lambda s: self.fail('cached initial re-evaluated'), **kwargs)
-            self.assertEqual(result.state, resumed.state)
-            kwargs['evaluator_policy_identity'] = 'policy-b'
-            with self.assertRaisesRegex(ValueError, 'provenance'):
-                coordinate_descent(initial, groups, lambda s: 1, **kwargs)
+    def test_tiers_order_masks_and_ties(self):
+        for tier,count,screens in [('quick',2,2),('standard',4,8),('thorough',6,26)]:
+            self.setUp()
+            winner,report = self.search(tier,{'G3':.8,'depth_AB':.7,'band_7_G1':.6})
+            self.assertEqual(self.generated,[f'G{i+1}' for i in range(count)])
+            self.assertEqual(winner.label,'G1')
+            trials = [x for n,x in self.trials if n==SCREEN]
+            self.assertEqual(len(trials),screens)
+            self.assertEqual(len(report['confirmations']),2 if tier=='quick' else 4)
+            if count>2:
+                self.assertEqual([t.label for t in trials[2:6]],['depth_AB','depth_BA','type_AB','type_BA'])
+                for t in trials[2:6]:
+                    for name,value in t.state.assignment:
+                        i = self.inventory[name]['layer']
+                        mask = i<8 if t.label.startswith('depth') else i%2==1
+                        self.assertEqual(value,'G1' if mask==t.label.endswith('AB') else 'G2')
+            if count==6:
+                self.assertEqual([i for b in report['bands'] for i in range(b['start'],b['end'])],list(range(16)))
+                self.assertTrue(all(b['parent']=='G3' for b in report['bands']))
 
-    def test_legacy_v2_checkpoint_replay(self):
-        initial = State.create({'x': '0'}, {})
-        groups = [Group('x', ('x',), ({'x': '1'},))]
-        with tempfile.TemporaryDirectory() as directory:
-            checkpoint = Path(directory) / 'checkpoint.json'
-            kwargs = dict(checkpoint=checkpoint, max_passes=1)
-            expected = coordinate_descent(initial, groups, lambda s: 2-int(dict(s.assignment)['x']), **kwargs)
-            saved = json.loads(checkpoint.read_text())
-            saved.pop('group_progress')
-            for event in saved['trace']:
-                event.pop('pass', None)
-                if event['status'] == 'evaluated':
-                    event.pop('group', None)
-            saved.pop('checksum')
-            saved['checksum'] = digest(saved)
-            checkpoint.write_bytes(canonical_json(saved))
-            result = coordinate_descent(initial, groups, lambda s: self.fail('legacy cached state re-evaluated'), **kwargs)
-            self.assertEqual(result.state, expected.state)
-            self.assertEqual(result.progress['groups_completed'], 1)
-            self.assertEqual(result.progress['proposals_deduplicated_exact'], 1)
+    def test_plateau_and_reversal(self):
+        _,report = self.search('thorough')
+        self.assertEqual(report['stop_reason'],'plateau')
+        self.assertEqual(len(self.generated),4)
+        self.setUp()
+        winner,r = self.search('thorough',{'depth_AB':.7,'G3':.6,'band_0_G1':.5,'G6':.4},{'G6':.3})
+        self.assertEqual(r['bands'][1]['parent'],'band_0_G1')
+        self.assertEqual(r['confirmations'][0]['label'],'G6')
+        self.assertEqual(winner.label,'G6')
+        self.setUp()
+        winner,_ = self.search('standard',{'depth_AB':.7},{'G2':.6,'depth_AB':.65})
+        self.assertEqual(winner.label,'G2')
+        self.setUp()
+        winner,_ = self.search('standard',{'depth_AB':.7},{'G2':.6,'depth_AB':.59})
+        self.assertEqual(winner.label,'depth_AB')
+        self.assertFalse(beats(.999,1.))
+        self.assertFalse(beats(1e-7,2e-7))
 
-    def test_all_locked_and_exact_budget_completion(self):
-        initial = State.create({'a': '0'}, {})
-        groups = [Group('a', ('a',), ({'a': '1'},))]
-        locked = coordinate_descent(initial, groups, lambda s: 1, locks={'a': '0'}, max_evaluations=1)
-        self.assertEqual(locked.progress['eligible_groups'], 0)
-        self.assertEqual(locked.progress['locked_groups'], 1)
-        self.assertEqual(locked.progress['status'], 'COMPLETE_CONVERGED')
-        exact = coordinate_descent(initial, groups, lambda s: 1, max_evaluations=2)
-        self.assertEqual(exact.progress['status'], 'COMPLETE_CONVERGED')
-        self.assertFalse(exact.budget_exhausted)
-        self.assertEqual(exact.progress['groups_completed'], 1)
+    def test_interrupted_band_replay(self):
+        scores = {'G3':.8,'band_0_G1':.4,'band_0_G2':.5}
+        with self.assertRaises(InterruptedError):
+            self.search('thorough',scores,interrupt='band_1_G2')
+        resumed = self.search('thorough',scores)
+        ordered = self.trials
+        self.setUp()
+        self.assertEqual(self.search('thorough',scores),resumed)
+        self.assertEqual(ordered,self.trials)
+        alternatives = [dict(t.state.assignment) for n,t in ordered if n and t.label.startswith('band_0')]
+        self.assertEqual(len(alternatives),2)
+        self.assertEqual({a['0.ffn'] for a in alternatives},{'G1','G2'})
+
+    def test_physical_rows_and_substitution(self):
+        self.inventory['0.ffn'].update(qtype='Q2_K')
+        self.inventory['0.attn'].update(shape=[2,48])
+        maps,changed = priors(self.inventory)
+        self.assertEqual(maps[0]['0.ffn']['strip_width'],32)
+        self.assertEqual(maps[0]['0.attn']['strip_width'],16)
+        self.assertTrue(changed)
+        for d in self.inventory.values():
+            d.update(qtype='IQ1_M')
+        with self.assertRaises(ValueError):
+            priors(self.inventory)
+
+    def test_deadline_reserve(self):
+        now = [0]
+        b = Budget('100s',0,10,lambda:now[0])
+        b.bounds = dict(generate=10,screen=10,full=10,publish=10)
+        self.assertTrue(b.admit('G1',1,1))
+        self.assertEqual(b.slots,1)
+        self.assertTrue(b.admit('G2',1,1))
+        self.assertEqual(b.slots,2)
+        now[0] = 41*10**9
+        self.assertFalse(b.admit('depth_AB',2,1))
+        self.assertEqual(b.slots,3)
+        now[0] = 100*10**9
+        self.assertFalse(b.admit('G3',3,1))
+        b.history = [dict(kind='screen',seconds=x) for x in [100]+list(range(8))]
+        self.assertEqual(b.upper('screen'),8.75)
+
+    def test_safety(self):
+        self.assertIsNone(safety(.1,.2)['warning'])
+        self.assertIn('+0',safety(.2,.2)['warning'])
+        self.assertEqual(safety(.3,.2)['delta'],.3-.2)
 
 
-if __name__ == '__main__':
+if __name__=='__main__':
     unittest.main()

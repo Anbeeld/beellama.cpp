@@ -45,15 +45,18 @@ class PreparedAssemblyTests(unittest.TestCase):
                     assembly.assemble(source,d/'expired.gguf',None,{},stock_baseline=manifest,prepared=prepared,native_validate=lambda _:None)
 
     def test_normal_assemble_config_reuses_guarded_inventory(self):
-        from tools.sinq.optimizer import stages,prepared as module
+        from tools.sinq.optimizer import assembly as stages,prepared as module
         with tempfile.TemporaryDirectory() as temp:
             d=Path(temp);source,stock,manifest=self.fixture(d)
             lock=json.loads(manifest.read_text())
-            run={'schema_version':2,'source_gguf':source.name,'source_sha256':lock['source_sha256'],
+            identity={'kind':'sinq-generation-run'}
+            identity['checksum']=digest(identity)
+            (d/'run-identity.json').write_text(json.dumps(identity))
+            run={'schema_version':3,'generation_identity_sha256':identity['checksum'],'registry_sha256':digest({}),'source_gguf':source.name,'source_sha256':lock['source_sha256'],
                 'cache':'cache','recipe_sha256':lock['recipe_sha256'],'imatrix_sha256':None,'tensors':{},
                 'stock_baseline':{'manifest':manifest.name,'manifest_sha256':file_digest(manifest),
                     'baseline_sha256':lock['baseline_sha256'],'recipe_sha256':lock['recipe_sha256']}}
-            run['checksum']=digest(run);run_path=d/'run-manifest.json';run_path.write_text(json.dumps(run))
+            run['checksum']=digest(run);run_path=d/('snapshot-'+run['checksum']+'.json');run_path.write_text(json.dumps(run))
             config={'operation':'assemble','source_gguf':str(source),'candidate_manifest':str(run_path),
                 'stock_baseline_manifest':str(manifest),'assignment':{},'native_loader':'mock-loader',
                 'output_gguf':str(d/'configured.gguf'),'threads':1,

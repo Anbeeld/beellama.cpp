@@ -45,13 +45,13 @@ def request(binary, config, directory, *, timeout=300):
     return _run(binary, [path], timeout, threads=threads)
 
 
-def resolve_plan(binary, config, inventory, *, threads=None):
+def resolve_plan(binary, config, inventory, *, threads=None, timeout=300):
     """Use the direct quantizer's native selector/parameter resolver, without encoding."""
     with tempfile.TemporaryDirectory(prefix='sinq-resolve-') as temp:
         direct=Path(temp)/'config.json';tensors=Path(temp)/'inventory.json'
         direct.write_text(json.dumps(config,sort_keys=True,allow_nan=False),encoding='utf-8')
         tensors.write_text(json.dumps(inventory,sort_keys=True,allow_nan=False),encoding='utf-8')
-        return _run(binary,['--plan-config',direct,tensors],threads=threads)
+        return _run(binary,['--plan-config',direct,tensors],threads=threads,timeout=timeout)
 
 
 def copy_tensor_bytes(tensor, destination, *, max_bytes):

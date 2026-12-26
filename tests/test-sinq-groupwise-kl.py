@@ -2,7 +2,7 @@ import sys, tempfile, unittest, math, os, subprocess, hashlib, importlib.util, j
 from pathlib import Path
 import numpy as np
 ROOT=Path(__file__).resolve().parents[1]; sys.path[:0]=[str(ROOT),str(ROOT/'gguf-py')]
-from tools.sinq.optimizer.selector import coordinate_descent, Group, State
+from tools.sinq.optimizer.selector import State
 from tools.sinq.optimizer.kl import full_vocabulary_kl, validate_split, NativeKLEvaluator
 import gguf
 
@@ -14,21 +14,6 @@ class SelectionTest(unittest.TestCase):
         self.assertAlmostEqual(full_vocabulary_kl(p,q,[1],[1]),.75*math.log(1.5)+.25*math.log(.5))
         with self.assertRaises(ValueError): full_vocabulary_kl(p,q,[1],[0])
         with self.assertRaises(ValueError): validate_split('final-test')
-    def test_search_resume_ties_budget(self):
-        with tempfile.TemporaryDirectory() as d:
-            groups=[Group('a',('a',),({'a':'1'},{'a':'2'})),Group('b',('b',),({'b':'1'},))]
-            scores={('0','0'):10,('1','0'):5,('2','0'):5,('1','1'):2,('2','1'):3,('0','1'):11}
-            calls=[]
-            def evaluate(s):
-                calls.append(s.state_id)
-                return scores[(dict(s.assignment)['a'],dict(s.assignment)['b'])]
-            initial=State.create({'a':'0','b':'0'},{'source':'fixture'})
-            r=coordinate_descent(initial,groups,evaluate,checkpoint=Path(d)/'state.json',max_evaluations=8,max_passes=3)
-            self.assertEqual(dict(r.state.assignment),{'a':'1','b':'1'})
-            n=len(calls)
-            r2=coordinate_descent(initial,groups,evaluate,checkpoint=Path(d)/'state.json',max_evaluations=8,max_passes=3)
-            self.assertEqual(r.state,r2.state); self.assertEqual(n,len(calls))
-            self.assertLessEqual(r.evaluations,8)
     @unittest.skipUnless(os.environ.get('SINQ_NATIVE_BIN'),'set SINQ_NATIVE_BIN for actual native CPU KL/assembly smoke')
     def test_native_cpu_kl_and_hybrid(self):
         from tools.sinq.optimizer.cache import CandidateStore
@@ -38,10 +23,10 @@ class SelectionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d=Path(d); source=d/'source.gguf'; native_fixture(source)
             for count in (24,32):
-                forward=subprocess.run([str(binaries/('llama-sinq-model'+suffix)),'--forward',str(source),*map(str,[1]+[3]*(count-1))],capture_output=True,timeout=120)
+                forward=subprocess.run([str(binaries/('llama-sinq-model'+suffix)),'--forward',str(source),*map(str,[1]+[3]*(count-1))],capture_output=True,timeout=120,env=dict(os.environ,CUDA_VISIBLE_DEVICES='-1'))
                 self.assertEqual(forward.returncode,0,forward.stderr.decode(errors='replace')[-1500:])
                 self.assertTrue(np.isfinite(json.loads(forward.stdout)['logits']).all())
-            rejected=subprocess.run([str(binaries/('llama-sinq-model'+suffix)),'--forward',str(source),*map(str,[1]+[3]*32)],capture_output=True,timeout=120)
+            rejected=subprocess.run([str(binaries/('llama-sinq-model'+suffix)),'--forward',str(source),*map(str,[1]+[3]*32)],capture_output=True,timeout=120,env=dict(os.environ,CUDA_VISIBLE_DEVICES='-1'))
             self.assertEqual(rejected.returncode,1)
             self.assertIn(b'forward token budget',rejected.stderr)
             corpus=d/'tokens.txt'; corpus.write_text('abcdefg',encoding='utf-8')
@@ -60,7 +45,7 @@ class SelectionTest(unittest.TestCase):
             r=gguf.GGUFReader(quantized); original=gguf.GGUFReader(source)
             tensor=next(t for t in r.tensors if t.name==name); scale=next(t for t in r.tensors if t.name==name+'.sinq_scale2')
             h=file_digest(source)
-            p=dict(source_sha256=h,tensor_name=name,shape=[512,256],source_qtype='F32',qtype='Q5_0',input_sha256=hashlib.sha256(next(t for t in original.tensors if t.name==name).data.tobytes()).hexdigest(),recipe_sha256=h,imatrix_sha256=None,codec={'implementation':'ggml','chunk_rows':512},sinq={'strip_width':64,'iterations':16,'strength':1.0,'algorithm':'sinkhorn_log','numerics':'serialized-f16-diagonal'},generator={'generator':'sinq','strip_width':64,'iterations':16,'strength':1.0},activation=None,producer={'source_sha256':h,'binary_sha256':file_digest(binaries/('llama-quantize'+suffix))})
+            p=dict(source_sha256=h,tensor_name=name,shape=[512,256],source_qtype='F32',qtype='Q5_0',input_sha256=hashlib.sha256(next(t for t in original.tensors if t.name==name).data.tobytes()).hexdigest(),recipe_sha256=h,imatrix_sha256=None,codec={'implementation':'ggml','chunk_rows':64,'rows_per_expert':512},sinq={'strip_width':64,'iterations':16,'strength':1.0,'algorithm':'sinkhorn_log','numerics':'serialized-f16-diagonal'},generator={'generator':'sinq','strip_width':64,'iterations':16,'strength':1.0},producer={'runtime_sha256':h,'source_sha256':h,'binary_sha256':file_digest(binaries/('llama-quantize'+suffix))})
             store=CandidateStore(d/'cache'); key=store.put(p,tensor.data.tobytes(),scale.data.tobytes())
             r.data._mmap.close(); original.data._mmap.close()
             output=d/'hybrid.gguf'
@@ -69,25 +54,9 @@ class SelectionTest(unittest.TestCase):
             self.assertTrue(math.isfinite(score)); self.assertGreaterEqual(score,0)
             self.assertEqual(score,evaluator.evaluate(output,corpus,ref,cache_directory=d/'kl-cache'))
 
-    def test_budget_and_failure_recovery(self):
-        state=State.create({'x':'0'},{'reference':'fixture'})
-        groups=[Group('x',('x',),({'x':'1'},{'x':'2'}))]
-        result=coordinate_descent(state,groups,lambda s:3,max_evaluations=1)
-        self.assertEqual(result.state,state); self.assertTrue(result.budget_exhausted)
-        with tempfile.TemporaryDirectory() as d:
-            path=Path(d)/'resume.json'; calls=[]
-            def failing(s):
-                value=dict(s.assignment)['x']; calls.append(value)
-                if value=='2': raise TimeoutError('synthetic evaluator timeout')
-                return 3-int(value)
-            with self.assertRaises(TimeoutError): coordinate_descent(state,groups,failing,checkpoint=path)
-            result=coordinate_descent(state,groups,lambda s:3-int(dict(s.assignment)['x']),checkpoint=path)
-            self.assertEqual(dict(result.state.assignment),{'x':'2'})
-            self.assertEqual(calls.count('0'),1); self.assertEqual(calls.count('1'),1)
-            with self.assertRaises(ValueError): coordinate_descent(State.create({'x':'0'},{'reference':'different'}),groups,lambda s:0,checkpoint=path)
-
-    def test_overlap_rejected(self):
-        with self.assertRaises(ValueError):
-            coordinate_descent(State.create({'a':'0'},{}),[Group('x',('a',),()),Group('y',('a',),())],lambda s:0)
+    def test_state_identity(self):
+        a=State.create(dict(x='a',y='b'),{'recipe':1})
+        self.assertEqual(a.state_id,State.create(dict(y='b',x='a'),{'recipe':1}).state_id)
+        self.assertNotEqual(a.state_id,State.create(dict(a.assignment),{'recipe':2}).state_id)
 
 if __name__=='__main__': unittest.main()

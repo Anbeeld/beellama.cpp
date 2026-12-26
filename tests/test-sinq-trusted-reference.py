@@ -153,30 +153,13 @@ class RunnerTripwireTests(unittest.TestCase):
             model_sha = resources.file_digest(model)
             fixed = [{'arm': f'{recipe}-{i}', 'recipe': recipe, 'model_sha256': model_sha}
                      for recipe in ('T340', 'T425') for i in range(12)]
-            labels = ('AUTO-LOCAL-L1','AUTO-LOCAL-MSE','AUTO-BLOCK-MSE','AUTO-FISHER','AUTO-GROUP-KLD-BUDGETED')
-            autos = [{'recipe': recipe, 'label': label, 'model_sha256': model_sha}
-                     for recipe in ('T340', 'T425') for label in labels]
             put('locks/hardware-build-lock.json', {'gpus': ['GPU-test,device', 'GPU-other,device']})
             put('report/fixed-model-audit.json', {'status': 'PASS', 'records': fixed})
-            put('report/fixed-selection-ranking.json', {})
-            put('report/auto-model-audit.json', {'status': 'PASS', 'models': autos})
             stages = {key: {'exit_code': 0, 'status': 'PASS'} for key in ('load_only', 'cpu_forward', 'cuda_forward')}
             put('report/fixed-model-runtime-validation.json', {'status': 'PASS', 'validated_arms': 24,
                 'results': [dict(stages, arm=row['arm'], status='PASS', model_sha256_before=model_sha,
                                  model_sha256_after=model_sha) for row in fixed]})
-            put('report/auto-model-runtime-validation.json', {'status': 'PASS', 'validated_models': 10,
-                'results': [dict(row, status='PASS', model_sha256_before=model_sha,
-                                 model_sha256_after=model_sha, stages=[{'exit_code': 0}] * 3) for row in autos]})
-            put('report/surrogate-score-matrix-audit.json', {'status': 'PASS', 'audited_score_files': 8})
-            cost = put('cost.json', {'synthetic': True})
-            put('report/selector-costs-index.json', {'status': 'PASS', 'records': [
-                {'path': str(cost), 'sha256': resources.file_digest(cost)}] * 10})
             put('report/evaluator-parity.json', {'status': 'PASS'})
-            for label in labels:
-                selected = root / 'selected/T340' / label
-                selected.mkdir(parents=True)
-                (selected / 'best.gguf').write_bytes(model.read_bytes())
-                put(str((selected / 'selection.json').relative_to(root)), {'status': 'PASS', 'best_gguf_sha256': model_sha})
             np.zeros(297194, dtype='<u4').tofile(root / 'data/final_test.u32')
             token_sha = resources.file_digest(root / 'data/final_test.u32')
             put('locks/corpus-source-provenance.json', {'token_streams': {'final_test': {'sha256': token_sha}}})
@@ -280,6 +263,7 @@ class UnsupportedTests(unittest.TestCase):
     def test_generic_selection_evaluator_rejects_large_reference_before_hashing(self):
         from tools.sinq.optimizer import kl
         evaluator = object.__new__(kl.NativeKLEvaluator)
+        evaluator.timeout, evaluator.deadline_ns = 1, None
         with mock.patch.object(kl, 'file_digest', side_effect=AssertionError('hash reached')), \
              mock.patch.object(evaluator, '_check_runtime', side_effect=AssertionError('runtime reached')):
             with self.assertRaisesRegex(ValueError, 'TrustedLargeReference'):

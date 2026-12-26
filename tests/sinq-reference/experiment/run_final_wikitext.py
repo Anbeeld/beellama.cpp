@@ -34,19 +34,6 @@ def main():
         INPUT_LOCK=ROOT/'locks/final-wikitext-input-lock.json'
         CORPUS=Path(r'C:\Users\anbee\projects\beellama.cpp\artifacts\wikitext-2-raw-v1\wikitext-2-raw\wiki.test.raw')
         TOKENS=ROOT/'data/final_test.u32';EXEC=REPO/'build-sinq-clean/bin/llama-perplexity.exe'
-        AUDIT=json.loads((ROOT/'report/fixed-model-audit.json').read_text());RANK=json.loads((ROOT/'report/fixed-selection-ranking.json').read_text());AUTO_AUDIT=json.loads((ROOT/'report/auto-model-audit.json').read_text());SCORE_AUDIT=json.loads((ROOT/'report/surrogate-score-matrix-audit.json').read_text());COST_INDEX=json.loads((ROOT/'report/selector-costs-index.json').read_text());FIXED_RUNTIME=json.loads((ROOT/'report/fixed-model-runtime-validation.json').read_text());AUTO_RUNTIME=json.loads((ROOT/'report/auto-model-runtime-validation.json').read_text())
-        if AUDIT.get('status')!='PASS' or AUTO_AUDIT.get('status')!='PASS' or len(AUTO_AUDIT.get('models',[]))!=10:raise ValueError('full-model audit gate incomplete')
-        if FIXED_RUNTIME.get('status')!='PASS' or FIXED_RUNTIME.get('validated_arms')!=24 or AUTO_RUNTIME.get('status')!='PASS' or AUTO_RUNTIME.get('validated_models')!=10:raise ValueError('CPU/CUDA runtime validation gate incomplete')
-        if SCORE_AUDIT.get('status')!='PASS' or SCORE_AUDIT.get('audited_score_files')!=8 or COST_INDEX.get('status')!='PASS' or len(COST_INDEX.get('records',[]))!=10:raise ValueError('scorer coverage or selector cost gate incomplete')
-        if any(not Path(x['path']).is_file() or file_digest(x['path'])!=x['sha256'] for x in COST_INDEX['records']):raise ValueError('selector cost records changed after lock')
-        fixed_runtime={r['arm']:r for r in FIXED_RUNTIME.get('results',[])};fixed_audit={r['arm']:r['model_sha256'] for r in AUDIT['records']}
-        if set(fixed_runtime)!=set(fixed_audit) or any(r.get('status')!='PASS' or r['model_sha256_before']!=r['model_sha256_after'] or r['model_sha256_after']!=fixed_audit.get(arm) for arm,r in fixed_runtime.items()):raise ValueError('fixed runtime validation closure mismatch')
-        auto_runtime={(r['recipe'],r['label']):r for r in AUTO_RUNTIME.get('results',[])};auto_audit={(r['recipe'],r['label']):r['model_sha256'] for r in AUTO_AUDIT['models']}
-        if set(auto_runtime)!=set(auto_audit) or any(r.get('status')!='PASS' or r['model_sha256_before']!=r['model_sha256_after'] or r['model_sha256_after']!=auto_audit.get(key) for key,r in auto_runtime.items()):raise ValueError('automatic runtime validation closure mismatch')
-        for r in fixed_runtime.values():
-         if any(r[s].get('exit_code')!=0 or r[s].get('status')!='PASS' for s in ('load_only','cpu_forward','cuda_forward')):raise ValueError('fixed model CPU/CUDA runtime stage failed')
-        for r in auto_runtime.values():
-         if len(r.get('stages',[]))!=3 or any(s.get('exit_code')!=0 for s in r['stages']):raise ValueError('automatic model CPU/CUDA runtime stage failed')
         OUT=(args.output_directory.resolve()/RECIPE if args.output_directory else ROOT/'evaluation/wikitext2'/RECIPE);OUT.mkdir(parents=True,exist_ok=True);PROGRESS=OUT/'progress.json'
         external_lock=json.loads(args.execution_lock.read_text()) if args.execution_lock else None
         expected_executable=external_lock['executable_sha256'] if external_lock else json.loads(INPUT_LOCK.read_text())['evaluator_sha256']
@@ -68,16 +55,8 @@ def main():
         ids=np.fromfile(TOKENS,dtype='<u4')
         if len(ids)!=EXPECTED['tokens'] or hashlib.sha256(TOKENS.read_bytes()).hexdigest()!=json.loads((ROOT/'locks/corpus-source-provenance.json').read_text())['token_streams']['final_test']['sha256']:raise ValueError('frozen full-test token stream mismatch')
         if hashlib.sha256(ids.astype('<u4',copy=False).tobytes()).hexdigest()!=input_lock['final_test_token_stream_sha256']:raise ValueError('final token stream differs from reference token identity')
-        models=[]
         if not args.models_manifest:
-         for row in AUDIT['records']:
-          if row['recipe']==RECIPE:
-           arm=row['arm'];models.append({'label':'FIXED-'+arm,'path':ROOT/'fixed'/RECIPE/arm/'model.gguf','expected_sha256':row['model_sha256'],'kind':'fixed','arm':arm})
-         for label in ('AUTO-LOCAL-L1','AUTO-LOCAL-MSE','AUTO-BLOCK-MSE','AUTO-FISHER','AUTO-GROUP-KLD-BUDGETED'):
-          d=ROOT/'selected'/RECIPE/label;sel=json.loads((d/'selection.json').read_text());
-          if sel.get('status')!='PASS' or sel.get('best_gguf_sha256')!=model_digest(d/'best.gguf',sel['best_gguf_sha256']):raise ValueError('automatic selection output/manifest not complete: '+label)
-          models.append({'label':label,'path':d/'best.gguf','expected_sha256':sel['best_gguf_sha256'],'kind':'auto','arm':label,'selection_sha256':file_digest(d/'selection.json')})
-         if len(models)!=17 or len({m['label'] for m in models})!=17:raise ValueError('expected exactly 12 fixed and 5 automatic outputs')
+         raise ValueError('authenticated frozen model manifest required')
         if args.models_manifest:
          frozen=json.loads(args.models_manifest.read_text())
          if frozen.get('status')!='FROZEN_BEFORE_HELD_OUT_EVALUATION':raise ValueError('external models not frozen')
@@ -88,14 +67,25 @@ def main():
            validate_stock_baseline_control(m,EXPECTED['source'])
            continue
           if m['kind']=='fixed':
-           if fixed_audit.get(m['arm'])!=m['expected_sha256']:raise ValueError('fixed control audit mismatch')
+           audit=json.loads((ROOT/'report/fixed-model-audit.json').read_text())
+           runtime=json.loads((ROOT/'report/fixed-model-runtime-validation.json').read_text())
+           if audit.get('status')!='PASS' or runtime.get('status')!='PASS':raise ValueError('fixed control audit failed')
+           if not any(r['arm']==m['arm'] and r['recipe']==RECIPE and r['model_sha256']==m['expected_sha256'] for r in audit['records']):raise ValueError('fixed control audit mismatch')
+           if not any(r['arm']==m['arm'] and r['status']=='PASS' and r['model_sha256_before']==r['model_sha256_after']==m['expected_sha256'] and all(r[k]['status']=='PASS' and not r[k]['exit_code'] for k in ('load_only','cpu_forward','cuda_forward')) for r in runtime['results']):raise ValueError('fixed runtime mismatch')
            continue
           if m['kind']=='stock':
            control=json.loads((ROOT/'locks/historical-controls.json').read_text())['historical_controls'][RECIPE+'-stock']
            if control['sha256']!=m['expected_sha256']:raise ValueError('stock control audit mismatch')
            continue
           s=Path(m['path']).parent/'selection.json';selection=json.loads(s.read_text())
-          if file_digest(s)!=m['selection_sha256'] or selection.get('status')!='PASS' or selection.get('best_gguf_sha256')!=m['expected_sha256']:raise ValueError('external selection/model closure mismatch')
+          p=s.parent/'final-selection-parity.json'
+          parity=json.loads(p.read_text())
+          if (file_digest(s)!=m['selection_sha256'] or selection['identity']['bindings']['source']!=EXPECTED['source']
+              or selection['files']['best.gguf']!=m['expected_sha256'] or file_digest(p)!=selection['files'][p.name]
+              or parity['status']!='PASS' or parity['model_sha256']!=m['expected_sha256']
+              or parity['confirmation']['rows_sha256']!=parity['canonical']['rows_sha256']
+              or parity['score']!=selection['winner_full_kld']):
+           raise ValueError('external selection/model closure mismatch')
         EXPECTED_MODELS=len(models)
         models.sort(key=lambda m:m['label'])
 

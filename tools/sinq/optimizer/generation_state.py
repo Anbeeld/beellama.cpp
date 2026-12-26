@@ -148,7 +148,10 @@ class Registry:
             candidates = [v for k,v in sorted(entries.items()) if v['parameters'] is not None]
             locked = locks.get(name)
             if name in locks and not isinstance(locked,str):
-                locked = entries[digest(parameters(locked) if locked is not None else None)]['candidate_id']
+                entry = entries.get(digest(parameters(locked) if locked is not None else None))
+                if entry is None:
+                    raise ValueError('lock is absent from candidate registry')
+                locked = entry['candidate_id']
             tensors[name] = dict(stock=stock,candidates=candidates,locked=locked)
         return tensors
 

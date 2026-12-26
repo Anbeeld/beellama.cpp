@@ -7,7 +7,25 @@ import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from threading import Lock, get_ident
-from time import perf_counter
+from time import perf_counter, monotonic_ns
+
+_DEADLINE = ContextVar('sinq_deadline', default=None)
+
+
+@contextmanager
+def io_deadline(deadline_ns):
+    token = _DEADLINE.set(deadline_ns)
+    try:
+        yield
+    finally:
+        _DEADLINE.reset(token)
+
+
+def check_deadline():
+    deadline = _DEADLINE.get()
+    if deadline is not None and monotonic_ns() >= deadline:
+        raise TimeoutError('selection deadline expired')
+
 
 _PERFORMANCE_OBSERVATIONS=ContextVar('sinq_performance_observations',default=None)
 _PHASE_STACK=ContextVar('sinq_performance_phase_stack',default=())
@@ -94,6 +112,7 @@ def file_digest(path, chunk_bytes=1 << 20):
         h = hashlib.sha256()
         with open(path, 'rb') as f:
             while block := f.read(chunk_bytes):
+                check_deadline()
                 h.update(block)
                 if measured is not None:
                     measured['bytes_hashed']+=len(block)
@@ -134,6 +153,7 @@ def tensor_hashes(items, *, threads=1):
             h = hashlib.sha256()
             for start in range(0, raw.size, 1 << 20):
                 block=raw[start:start + (1 << 20)]
+                check_deadline()
                 h.update(block)
                 if measured is not None:measured['bytes_hashed']+=block.nbytes
             return name, h.hexdigest()

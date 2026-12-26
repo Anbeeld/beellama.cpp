@@ -248,7 +248,7 @@ def _invalid_constant(value):
 
 
 def load_corpora(path):
-    """Validate a v1 lock without requiring or opening the original token files."""
+    """Validate a corpus lock without requiring or opening the original token files."""
     with Path(path).open('r', encoding='utf-8') as handle:
         value = json.load(handle, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
     return _validate(value)

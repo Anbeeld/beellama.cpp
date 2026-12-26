@@ -86,7 +86,7 @@ def _run(command, output, *, timeout, max_output_bytes, threads):
 def lock_baseline(source, baseline, recipe, output, *, quantizer, native_validate,
                   imatrix=None, workspace_bytes=64<<20, max_output_bytes=1<<34,
                   threads=None, timeout=3600):
-    """Reencode once, compare every payload, then publish an immutable v1 JSON lock."""
+    """Reencode once, compare every payload, then publish an immutable v2 JSON lock."""
     source,baseline,output,quantizer=map(lambda p:Path(p).resolve(),(source,baseline,output,quantizer))
     imatrix=Path(imatrix).resolve() if imatrix is not None else None
     reject_alias(output,[source,baseline,quantizer]+([imatrix] if imatrix else []))

@@ -1,11 +1,10 @@
-"""Bounded deterministic coordinate descent over immutable full model assignments."""
-from dataclasses import dataclass, field
+"""Deterministic selection over complete immutable assignments."""
+from dataclasses import dataclass
 import json
 import math
-from pathlib import Path
-from .resources import atomic_write, canonical_json, digest
-from .kl import validate_split
-from .schemas import read_json
+from collections import Counter
+from .resources import canonical_json, digest
+from .schemas import parameters
 
 
 @dataclass(frozen=True)
@@ -24,230 +23,183 @@ class State:
         return digest({'assignment':self.assignment,'provenance':json.loads(self.provenance_json)})
 
 
-@dataclass(frozen=True)
-class Group:
-    name: str
-    tensors: tuple
-    alternatives: tuple
+SCREEN = 8192
+CAPS = {'quick': 1, 'standard': 3, 'thorough': 5}
+PRIORS = {
+    codec: row for codecs, row in (
+        ('IQ2_XXS IQ2_XS IQ2_S Q2_K', ((32,.5),(16,1.),(16,.75),(32,.4),(16,.5),(64,.4))),
+        ('IQ3_XXS IQ3_S Q3_K', ((32,.4),(32,.5),(16,.7),(64,.1),(16,.5),(64,.4))),
+        ('IQ4_XS IQ4_NL Q4_K Q4_0 Q4_1', ((64,.5),(128,.5),(16,.75),(32,.75),(32,.5),(16,.5))),
+        ('Q5_K Q5_0 Q5_1 Q6_K', ((16,.75),(32,.75),(16,.5),(32,.5),(16,1.),(32,1.))),
+        ('Q8_0', ((32,.75),(16,.75),(32,.5),(16,.5),(32,1.),(16,1.))),
+    ) for codec in codecs.split()
+}
+
+
+def priors(inventory):
+    maps, substitutions = [], []
+    for index in range(6):
+        proposal = {}
+        for name, detail in sorted(inventory.items()):
+            if not detail['mutable']:
+                continue
+            row = PRIORS.get(detail['qtype'], ())
+            columns = detail['shape'][1]
+            cell = row[index] if row else None
+            if cell and columns % cell[0]:
+                replacement = next((x for x in row if not columns % x[0]), None)
+                substitutions.append(dict(tensor=name, global_index=index+1, requested=cell, actual=replacement))
+                cell = replacement
+            proposal[name] = (dict(generator='sinq', strip_width=cell[0], iterations=16,
+                                   strength=cell[1]) if cell else None)
+        maps.append(proposal)
+    if not any(maps[0].values()):
+        raise ValueError('no legal conditioned map')
+    return maps, substitutions
+
+
+def beats(score, previous):
+    return score < previous - max(1e-7, .001 * previous)
+
+
+def direct_recipe(specs):
+    selected = {n:parameters(p) for n,p in sorted(specs.items()) if p is not None}
+    if not selected or any(not p['strength'] for p in selected.values()):
+        raise ValueError('a positive ordinary conditioned assignment is required')
+    counts = Counter(map(canonical_json, selected.values()))
+    default = json.loads(min(counts, key=lambda k: (-counts[k], k)))
+    return dict(schema_version=2, defaults=default, targets=dict(include=list(selected)),
+                overrides=[dict(selector=dict(tensor=n), parameters=p)
+                           for n,p in selected.items() if p != default])
 
 
 @dataclass(frozen=True)
-class SelectionResult:
+class Trial:
+    label: str
+    rung: int
+    ordinal: int
     state: State
-    score: float
-    evaluations: int
-    trace: tuple
-    budget_exhausted: bool
-    progress: dict = field(default_factory=dict)
+
+    def rank(self, scores):
+        return scores[self.state.state_id], self.ordinal, self.state.state_id
 
 
-# Full assignment evidence for ~3,000 scores across 248 groups exceeds the old
-# 16 MiB writer (and 8 MiB reader) limits. Keep all evidence, with a symmetric cap.
-_SELECTION_JSON_BYTES = 128 << 20
+def ladder(inventory, provenance, tier, generate, evaluate, admit, slots):
+    """Replay decisions in proposal order. Only new globals can invoke generate."""
+    maps, substitutions = priors(inventory)
+    last = CAPS.get(tier, 5)
+    layers = 1 + max(d['layer'] for d in inventory.values() if d['block_kind'])
+    globals_, mixes, skipped, decisions = [], [], [], []
+    seen, scores, proposals = {}, {}, {}
+    stale = ordinal = 0
+    stop = 'tier' if last < 5 else 'exhausted'
 
+    def rank(trial):
+        return trial.rank(scores)
 
-def coordinate_descent(initial, groups, evaluate, *, checkpoint=None, max_evaluations=100, max_passes=4, tolerance=0.0, split='selection', locks=None, progress_path=None, recipe=None, evaluator_policy_identity=None):
-    """evaluate(State)->nonnegative full-vocabulary KL. Errors propagate after checkpoint.
+    def screen(items, rung):
+        nonlocal ordinal, stop
+        batch, resolved = [], []
+        for label, assignment in items:
+            ordinal += 1
+            state = State.create(assignment, provenance)
+            if state.state_id in seen:
+                skipped.append(dict(label=label, duplicate=seen[state.state_id].label))
+                resolved.append(seen[state.state_id])
+                continue
+            if rung in (2,4) and not admit(label, rung, len(batch)+1):
+                stop = 'deadline reserve'
+                break
+            trial = Trial(label, rung, ordinal, state)
+            seen[state.state_id] = trial
+            batch.append(trial)
+            resolved.append(trial)
+        if batch:
+            values = evaluate(batch, SCREEN)
+            for trial, score in zip(batch, values, strict=True):
+                if not math.isfinite(score) or score < 0:
+                    raise ValueError('invalid screen score')
+                scores[trial.state.state_id] = score
+        return resolved
 
-    Resume replays deterministic decisions from cached scores, not mutable models.
-    Provenance must bind source, corpus/reference/evaluator/device identities.
-    Optional recipe/policy bindings also participate in checkpoint identity.
-    Progress counts groups within the current pass; proposal and acceptance
-    counts are cumulative across the explicitly recorded passes. Fully locked
-    groups are excluded from eligible coverage. Candidate IDs bind group-local
-    assignments; state IDs bind the exact full-model scoring context. Current
-    assignment exclusions are not counted as exact score-cache deduplication.
-    The checkpoint is authoritative if interruption separates its atomic write
-    from the optional progress mirror; resume reconstructs progress from scores.
-    """
-    validate_split(split)
-    if type(max_evaluations) is not int or max_evaluations<1 or type(max_passes) is not int or max_passes<1 or not math.isfinite(tolerance) or tolerance<0:
-        raise ValueError('invalid coordinate search budget/tolerance')
-    base=dict(initial.assignment); seen=set(); names=set(); normalized=[]
-    locks=dict(locks or {})
-    if not set(locks)<=base.keys() or any(base[n]!=v for n,v in locks.items()):raise ValueError('stale/unmatched locked assignment')
-    for g in sorted(groups,key=lambda g:g.name):
-        ts=set(g.tensors)
-        if not g.name or g.name in names or not ts or len(ts)!=len(g.tensors) or ts & seen or not ts<=set(base):
-            raise ValueError('overlapping, duplicate or unmatched group')
-        seen.update(ts); names.add(g.name)
-        locked=ts&locks.keys()
-        if locked and locked!=ts:raise ValueError('split group containing locked and unlocked tensors')
-        alts=[{name:base[name] for name in sorted(ts)}]
-        for alt in (() if locked else g.alternatives):
-            if set(alt)!=ts or any(not isinstance(v,str) or not v for v in alt.values()):
-                raise ValueError('group alternatives must assign exactly the group')
-            alts.append(dict(sorted(alt.items())))
-        normalized.append({'name':g.name,'tensors':sorted(ts),'alternatives':sorted({canonical_json(a):a for a in alts}.values(),key=canonical_json)})
-    if seen!=set(base):
-        raise ValueError('groups must cover all assigned tensor names')
-    identity={'initial':initial.state_id,'groups':normalized,'tolerance':tolerance,'split':split,'max_passes':max_passes,'locks':locks}
-    # Preserve old checkpoint identities when the new optional bindings are absent.
-    if recipe is not None: identity['recipe']=recipe
-    if evaluator_policy_identity is not None: identity['evaluator_policy_identity']=evaluator_policy_identity
-    signature=digest(identity)
-    if checkpoint and progress_path and Path(checkpoint).resolve()==Path(progress_path).resolve():
-        raise ValueError('checkpoint and progress paths must differ')
-    scores={}; events=[]
-    if checkpoint and Path(checkpoint).exists():
-        saved=read_json(checkpoint,max_bytes=_SELECTION_JSON_BYTES)
-        if saved.get('schema_version')!=2 or saved.get('signature')!=signature or saved.get('checksum')!=digest({k:v for k,v in saved.items() if k!='checksum'}):
-            raise ValueError('checkpoint provenance/checksum mismatch')
-        scores=saved['scores']; events=saved['trace']
-        if any(not math.isfinite(v) or v<0 for v in scores.values()) or len(scores)>max_evaluations:
-            raise ValueError('checkpoint scores/budget invalid')
-    eligible=[g for g in normalized if not set(g['tensors'])<=locks.keys()]
-    best=initial; best_score=float('inf')
-    progress={'schema_version':1,'recipe':recipe,'pass':1,'eligible_groups':len(eligible),
-              'locked_groups':len(normalized)-len(eligible),'groups_attempted':0,'groups_completed':0,
-              'current_group':None,'proposals_scored':0,'proposals_deduplicated_exact':0,
-              'accepted_changes':0,'evaluations':len(scores),'budget_exhausted':False,
-              'selection_model_kld':None,'evaluator_policy_identity':evaluator_policy_identity,
-              'status':'IN_PROGRESS','completed_passes':0,'passes':[]}
-    active_pass=None
-    # Origins make replayed progress distinguish original scores from exact cache
-    # reuse without appending duplicate committed score or acceptance records.
-    origins={e['state']:(e.get('pass'),e.get('group')) for e in events if e['status']=='evaluated'}
-    def save():
-        progress['evaluations']=len(scores)
-        progress['selection_model_kld']=None if not math.isfinite(best_score) else best_score
-        if active_pass is not None:
-            progress['groups_attempted']=len(active_pass['per_group'])
-            progress['groups_completed']=sum(g['completed'] for g in active_pass['per_group'])
-        if checkpoint:
-            data={'schema_version':2,'signature':signature,'scores':scores,'trace':events,'best_assignment':dict(best.assignment),'best_score':progress['selection_model_kld'],'group_progress':progress}
-            data['checksum']=digest(data)
-            atomic_write(checkpoint,canonical_json(data),max_bytes=_SELECTION_JSON_BYTES,immutable=False)
-        if progress_path:
-            atomic_write(progress_path,canonical_json(progress),max_bytes=_SELECTION_JSON_BYTES,immutable=False)
-    def score(state, candidate=None):
-        key=state.state_id
-        origin=(progress['pass'],progress['current_group']) if candidate is not None else (None,None)
-        if key in scores:
-            if candidate is not None:
-                candidate['status']='scored' if origins.get(key)==origin else 'exact_score_cache'
-                candidate['score']=scores[key]
-                counter='proposals_scored' if candidate['status']=='scored' else 'proposals_deduplicated_exact'
-                progress[counter]+=1
-            return scores[key]
-        if len(scores)>=max_evaluations: return None
-        try:
-            value=float(evaluate(state))
-            if not math.isfinite(value) or value<0: raise ValueError('KL evaluator returned invalid score')
-        except Exception as error:
-            if candidate is not None: candidate['status']='failed'
-            progress['status']='FAILED'
-            events.append({'state':key,'status':'failed','error_type':type(error).__name__}); save(); raise
-        scores[key]=value; origins[key]=origin
-        event={'state':key,'assignment':dict(state.assignment),'score':value,'status':'evaluated'}
-        if candidate is not None:
-            event.update({'pass':origin[0],'group':origin[1]})
-            candidate.update({'status':'scored','score':value})
-            progress['proposals_scored']+=1
-        events.append(event)
-        return value
-    best_score=score(initial); save()
-    exhausted=False
-    for pass_number in range(1,max_passes+1):
-        changed=False
-        progress.update({'pass':pass_number,'groups_attempted':0,'groups_completed':0})
-        active_pass={'pass':pass_number,'completed':False,'accepted_changes':0,'per_group':[]}
-        progress['passes'].append(active_pass)
-        for g in eligible:
-            current=best
-            progress['current_group']=g['name']
-            coverage={'group':g['name'],'completed':False,'initial_state_id':current.state_id,'candidates':[]}
-            active_pass['per_group'].append(coverage)
-            proposals=[]
-            for alt in g['alternatives']:
-                assignment=dict(current.assignment); assignment.update(alt)
-                proposal=State.create(assignment,json.loads(initial.provenance_json))
-                candidate={'candidate_id':digest(alt),'assignment':alt,'state_id':proposal.state_id,
-                           'status':'current_assignment' if proposal==current else 'pending'}
-                if proposal==current: candidate['score']=scores[proposal.state_id]
-                coverage['candidates'].append(candidate)
-                if proposal!=current: proposals.append((proposal,candidate))
-            save()
-            for proposal,candidate in sorted(proposals,key=lambda pair:pair[0].assignment):
-                value=score(proposal,candidate)
-                if value is None:
-                    exhausted=True; break
-                # Strict improvement: current state wins ties and tolerance ties.
-                if value < best_score-tolerance:
-                    best,best_score=proposal,value
-                save()
-            coverage['completed']=not exhausted
-            coverage['selected_state_id']=best.state_id
-            if best!=current:
-                changed=True
-                active_pass['accepted_changes']+=1
-                progress['accepted_changes']+=1
-                event={'status':'accepted','group':g['name'],'state':best.state_id,'score':best_score}
-                if event not in events: events.append(event)
-            save()
-            if exhausted: break
-        if exhausted:
-            progress.update({'status':'INCOMPLETE_BUDGET','budget_exhausted':True})
+    def mix(a, b, choose_a):
+        other = dict(b.state.assignment)
+        return {n: key if choose_a(inventory[n]) else other[n] for n,key in a.state.assignment}
+
+    for rung in range(1, last+1):
+        before, count = min(scores.values(), default=math.inf), len(scores)
+        if rung in (1,3,5):
+            for index in (rung-1, rung):
+                label, spec = f'G{index+1}', maps[index]
+                key = digest(spec)
+                if key in proposals:
+                    skipped.append(dict(label=label, duplicate=proposals[key]))
+                    ordinal += 1
+                    continue
+                if not admit(label, rung, 1):
+                    stop = 'deadline reserve'
+                    break
+                proposals[key] = label
+                assignment = generate(label, spec)
+                trial, = screen([(label, assignment)], rung)
+                globals_.append(trial)
+            globals_.sort(key=rank)
+        elif len(globals_) < 2:
+            skipped.append(dict(rung=rung, reason='insufficient donors'))
+        elif rung == 2:
+            a, b = globals_[:2]
+            masks = [('depth', lambda d: d['layer'] < layers//2),
+                     ('type', lambda d: d['block_kind'] == 'full_attention')]
+            items = [(kind+'_'+order, mix(x,y,mask)) for kind,mask in masks
+                     for order,x,y in [('AB',a,b),('BA',b,a)]]
+            mixes.extend(screen(items, rung))
+        else:
+            donors = globals_[:3]
+            current = donors[0]
+            for band in range(8):
+                lo, hi = band*layers//8, (band+1)*layers//8
+                if lo == hi:
+                    continue
+                parent = current
+                items = [(f'band_{band}_{donor.label}', mix(donor,parent,
+                          lambda d: lo <= d['layer'] < hi)) for donor in donors[1:]]
+                alternatives = screen(items, rung)
+                if stop == 'deadline reserve':
+                    break
+                best = min(alternatives, key=rank)
+                if beats(rank(best)[0], rank(parent)[0]):
+                    current = best
+                    mixes.append(best)
+                decisions.append(dict(band=band, start=lo, end=hi, parent=parent.label,
+                                      alternatives=[x.label for x in alternatives], accepted=current.label))
+        if stop == 'deadline reserve':
             break
-        active_pass['completed']=True
-        progress['completed_passes']+=1
-        progress['current_group']=None
-        if not changed:
-            progress['status']='COMPLETE_CONVERGED'
-            break
-        progress['status']='COMPLETE_FIRST_PASS'
-        if pass_number<max_passes: progress['status']='IN_PROGRESS'
-    save()
-    return SelectionResult(best,best_score,len(scores),tuple(events),exhausted,progress)
+        if rung >= 3 and len(scores) > count:
+            stale = 0 if beats(min(scores.values()), before) else stale+1
+            if stale == 2:
+                stop = 'plateau'
+                break
 
-
-def filter_groups(initial,groups,records,*,context_identity,keep,locks=None):
-    """Rank alternatives under one explicitly frozen scorer/context; no model mutation.
-
-    Baseline is always available to downstream coordinate descent. Locked groups
-    have no alternatives. Scores are estimates, not final-model KL guarantees.
-    """
-    if type(keep) is not int or keep<1:raise ValueError('shortlist count must be positive')
-    base=dict(initial.assignment);locks=dict(locks or {});seen=set();result=[]
-    if not set(locks)<=base.keys() or any(base[n]!=v for n,v in locks.items()):raise ValueError('stale/unmatched lock')
-    metric=None;observed={}
-    for r in records:
-        required={'assignment','score','context_identity','scorer_configuration_identity','objective','direction','scope'}
-        if not required<=r.keys() or r['context_identity']!=context_identity or r['direction']!='minimize' or r['scope'] not in ('tensor','group'):
-            raise ValueError('score record context/direction/scope mismatch')
-        signature=(r['scorer_configuration_identity'],r['objective'])
-        if metric is None:metric=signature
-        if signature!=metric:raise ValueError('cannot compare different scorer configurations/objectives')
-        score=r['score']
-        if type(score) not in (float,int) or not math.isfinite(score) or score<0:raise ValueError('invalid score')
-        key=canonical_json(r['assignment'])
-        if key in observed:raise ValueError('duplicate score assignment')
-        observed[key]=float(score)
-    for group in sorted(groups,key=lambda g:g.name):
-        members=set(group.tensors)
-        if not members or members&seen or not members<=base.keys():raise ValueError('overlapping/unmatched group')
-        seen.update(members)
-        locked=members&locks.keys()
-        if locked and locked!=members:raise ValueError('split group with locked and unlocked members')
-        if locked:
-            result.append(Group(group.name,group.tensors,()));continue
-        current={n:base[n] for n in sorted(members)}
-        alternatives={canonical_json(current):current}
-        for assignment in group.alternatives:
-            if set(assignment)!=members:raise ValueError('alternative must exactly cover group')
-            alternatives[canonical_json(assignment)]=dict(assignment)
-        if any(k not in observed for k in alternatives):raise ValueError('missing candidate/group score')
-        # Stable initial assignment wins numeric ties, then canonical assignment order.
-        ranked=sorted(alternatives,key=lambda k:(observed[k],k!=canonical_json(current),k))
-        result.append(Group(group.name,group.tensors,tuple(alternatives[k] for k in ranked[:keep])))
-    if seen!=base.keys():raise ValueError('groups must cover complete assignment')
-    return tuple(result)
-
-
-def per_group_score_select(initial,groups,records,*,context_identity,locks=None):
-    """Choose deterministic independent minima under a frozen surrogate context."""
-    shortlist=filter_groups(initial,groups,records,context_identity=context_identity,keep=1,locks=locks)
-    assignment=dict(initial.assignment)
-    for group in shortlist:
-        if group.alternatives:assignment.update(group.alternatives[0])
-    return State.create(assignment,json.loads(initial.provenance_json))
+    if not globals_:
+        raise ValueError('no screened conditioned global')
+    capacity = slots()
+    finalists = globals_[:min(2 if last == 1 else 3, capacity)]
+    # Every mixed tensor comes from a generated global. A complete assignment
+    # differing from every global therefore needs at least two donors.
+    eligible = [m for m in mixes if m not in globals_ and beats(rank(m)[0], rank(globals_[0])[0])]
+    if eligible and capacity >= 4:
+        finalists.append(min(eligible, key=rank))
+    full = {}
+    for trial, score in zip(finalists, evaluate(finalists, 0), strict=True):
+        if not math.isfinite(score) or score < 0:
+            raise ValueError('invalid confirmation score')
+        full[trial.state.state_id] = score
+    ranked = sorted(finalists, key=lambda x: x.rank(full))
+    winner = next(x for x in ranked if x in globals_)
+    if ranked[0] not in globals_ and beats(ranked[0].rank(full)[0], winner.rank(full)[0]):
+        winner = ranked[0]
+    return winner, dict(stop_reason=stop, skipped=skipped, substitutions=substitutions,
+                        bands=decisions, plateau_count=stale, reserved_slots=capacity,
+                        global_ranking=[x.label for x in globals_],
+                        confirmations=[dict(label=x.label, score=x.rank(full)[0],
+                                            state_id=x.state.state_id) for x in ranked])

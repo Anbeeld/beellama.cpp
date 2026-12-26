@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import numpy as np
 import gguf
-from .resources import atomic_write, canonical_json, digest, file_digest, reject_alias, record_cache, observe_phase
+from .resources import check_deadline, atomic_write, canonical_json, digest, file_digest, reject_alias, record_cache, observe_phase
 from .schemas import read_json
 
 
@@ -91,6 +91,8 @@ def score_rows(path, header, ctx_limit=0):
         if next(rows, None) != list(ROW_FIELDS):
             raise ValueError('invalid native KL header')
         for i in prediction_indices(header, ctx_limit):
+            if i % 4096 == 0:
+                check_deadline()
             row = next(rows, None)
             if row is None or len(row) != len(ROW_FIELDS):
                 raise ValueError('native KL row count or column count mismatch')
@@ -207,7 +209,17 @@ class NativeKLEvaluator:
                 if device!=self.gpu['index'] and str(device).lower()!=self.gpu['uuid'].lower():
                     raise ValueError('resolved CUDA device mismatch')
                 probe=subprocess.run([str(self.executable),'--list-devices'],env=self._environment(),capture_output=True,timeout=remaining_timeout(min(30,timeout),deadline_ns),check=True)
-                if re.findall(rb'CUDA[0-9]+:',probe.stdout+probe.stderr)!=[b'CUDA0:']:raise RuntimeError('native executable has no CUDA support/device')
+                text=probe.stdout+probe.stderr
+                if not text:
+                    # Some Windows builds exit before buffered list output is flushed.
+                    probe=subprocess.run([str(self.executable),'--verbose','--list-devices'],
+                        env=self._environment(),capture_output=True,
+                        timeout=remaining_timeout(min(30,timeout),deadline_ns),check=True)
+                    text=probe.stdout+probe.stderr
+                devices=re.findall(rb'CUDA[0-9]+:',text)
+                if devices!=[b'CUDA0:'] and (devices or b'found 1 CUDA devices' not in text
+                        or re.findall(rb'Device (\d+):',text)!=[b'0']):
+                    raise RuntimeError('native executable has no CUDA support/device')
             except (TimeoutError,subprocess.TimeoutExpired):
                 raise
             except (OSError,subprocess.SubprocessError) as error:
@@ -261,11 +273,11 @@ class NativeKLEvaluator:
             timings=[line for line in text.splitlines() if re.search(r'(load time|eval time|total time|ppl-full timing:).*',line)])
         self._check_runtime()
 
-    def create_reference(self,model,corpus,output,*,expected_tokens):
+    def create_reference(self,model,corpus,output,*,expected_tokens=None):
         output=Path(output); model=Path(model); corpus=Path(corpus)
         reject_alias(output,[model,corpus,self.executable])
         if output.exists() or output.with_suffix(output.suffix+'.json').exists(): raise ValueError('reference output exists')
-        if not 2<=len(expected_tokens)<=self.max_tokens: raise ValueError('token budget exceeded')
+        if expected_tokens is not None and not 2<=len(expected_tokens)<=self.max_tokens: raise ValueError('token budget exceeded')
         if corpus.stat().st_size>self.max_tokens*1024:
             raise ValueError('corpus byte budget exceeded')
         tokenizer=_model_identity(model,reference=True)
@@ -274,11 +286,11 @@ class NativeKLEvaluator:
             ref=Path(tmp)/'reference.bin'; rows=Path(tmp)/'tokens.tsv'
             self._run(model,corpus,ref,rows,generate=True)
             header=_header(ref,self.max_tokens)
-            if header['tokens']!=list(expected_tokens) or header['context']!=self.context:
+            if (expected_tokens is not None and header['tokens']!=list(expected_tokens)) or header['context']!=self.context:
                 raise ValueError('reference tokenization/context mismatch')
             manifest={'schema_version':2,'execution_evidence':self.last_execution,'source_sha256':file_digest(model),'corpus_sha256':file_digest(corpus),'reference_sha256':file_digest(ref),'tokenizer':tokenizer,'policy':self.policy,'alignment':header}
             os.link(ref,output)
-            atomic_write(output.with_suffix(output.suffix+'.json'),canonical_json(manifest),max_bytes=1 << 20)
+            atomic_write(output.with_suffix(output.suffix+'.json'),canonical_json(manifest),max_bytes=64 << 20)
         return manifest
 
     @observe_phase('canonical_native_kl_evaluation')
@@ -297,9 +309,9 @@ class NativeKLEvaluator:
             raise ValueError('large held-out reference requires TrustedLargeReference and the final-evaluation runner; no automatic reference hash')
         self._check_runtime()
         sidecar=Path(manifest_path) if manifest_path else reference.with_suffix(reference.suffix+'.json')
-        if sidecar.stat().st_size>1 << 20 or Path(corpus).stat().st_size>self.max_tokens*1024:
+        if sidecar.stat().st_size>64 << 20 or Path(corpus).stat().st_size>self.max_tokens*1024:
             raise ValueError('reference manifest/corpus byte budget exceeded')
-        manifest=read_json(sidecar)
+        manifest=read_json(sidecar,max_bytes=64<<20)
         header=_header(reference,self.max_tokens)
         if source is not None and (manifest['source_sha256']!=file_digest(source) or _model_identity(source,True)!=manifest['tokenizer']):
             raise ValueError('native KL reference source mismatch')
@@ -337,7 +349,7 @@ class NativeKLEvaluator:
             if self.gpu and self.last_execution['total_layers']!=expected_offload['total_layers']:
                 raise ValueError('CUDA actual offload layout differs from reference')
             metrics=score_rows(rows,header,ctx_limit)
-            if file_digest(model)!=model_hash or file_digest(corpus)!=manifest['corpus_sha256'] or read_json(sidecar)!=manifest:
+            if file_digest(model)!=model_hash or file_digest(corpus)!=manifest['corpus_sha256'] or read_json(sidecar,max_bytes=64<<20)!=manifest:
                 raise ValueError('native KL inputs changed during evaluation')
             self.last_execution.update(metrics,evaluation_id=key,reference_bytes=reference.stat().st_size)
             score=metrics['score']
@@ -369,7 +381,7 @@ def _kl_evaluator(config, *, max_tokens, reference=None, prepared_gpu=None,
                                   execution=execution,deadline_ns=deadline_ns,resolved_gpu=gpu)
     reference = reference or config.get('reference')
     if reference:
-        manifest = read_json(reference['manifest'])
+        manifest = read_json(reference['manifest'],max_bytes=64<<20)
         header = _header(reference['file'],max_tokens)
         if (manifest.get('schema_version')!=2 or manifest['source_sha256']!=file_digest(config['source'])
                 or manifest['tokenizer']!=_model_identity(config['source'],reference=True)
