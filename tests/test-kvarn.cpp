@@ -3700,8 +3700,75 @@ get_kvarn_route_stats_fns(ggml_backend_t backend) {
     return { reset, get };
 }
 
+// D256 fitting must preserve the serial variance reduction and rounding.
+// Even one changed code can alter a later QSA top-k decision.
+static void test_kvarn_split_store_d256() {
+    auto * backend = init_test_backend(GGML_BACKEND_DEVICE_TYPE_GPU, false);
+    if (!backend) {
+        return;
+    }
+    const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    if (reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+        constexpr int count = 512, heads = 2, slices = 2;
+        std::vector<int64_t> positions(count);
+        std::vector<float> input(count*heads*256);
+        for (int i = 0; i < count; ++i) {
+            positions[i] = i;
+        }
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = std::sin(0.013f*i) + 0.7f*std::cos(0.00031f*i);
+        }
+        auto * cpu = init_test_backend(GGML_BACKEND_DEVICE_TYPE_CPU, true);
+        const auto encode = [&](ggml_backend_t device, bool value) {
+            auto * ctx = ggml_init({ 8*1024*1024, nullptr, true });
+            auto * indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, count);
+            auto * current = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, heads*slices, count);
+            auto * stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 128, heads*slices, 384);
+            auto * records = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,
+                    llama_kvarn_make_record_layout(128, 4, value).record_bytes, heads*slices, count/128);
+            auto * seal = ggml_kvarn_store(ctx, current, indices, stage, records, 4, 2, value, 3);
+            seal->op_params[5] = slices;
+            seal->op_params[9] = 1;
+            seal->op_params[11] = 1;
+            seal->op_params[12] = 128;
+            auto * graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, seal);
+            auto * buf = ggml_backend_alloc_ctx_tensors(ctx, device);
+            require(buf != nullptr, "D256 split allocation failed");
+            ggml_backend_tensor_set(current, input.data(), 0, ggml_nbytes(current));
+            ggml_backend_tensor_set(indices, positions.data(), 0, ggml_nbytes(indices));
+            require(ggml_backend_graph_compute(device, graph) == GGML_STATUS_SUCCESS, "D256 split store failed");
+            std::vector<uint8_t> result(ggml_nbytes(records));
+            ggml_backend_tensor_get(records, result.data(), 0, result.size());
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return result;
+        };
+        for (bool value : { false, true }) {
+            const auto fast = encode(backend, value);
+            scoped_test_env force("GGML_KVARN_TEST_FORCE_LOWSHMEM", "1");
+            require(fast == encode(backend, value), "D256 shared split records differ from low-memory fitting");
+        }
+        // CPU variance uses double accumulators. Signed impulses give exactly
+        // representable Walsh coefficients, with distinct groups and heads.
+        std::fill(input.begin(), input.end(), 0.0f);
+        for (int t = 0; t < count; ++t) {
+            for (int h = 0; h < heads; ++h) {
+                const int channel = 1 + 2*((37*(t/2) + 53*h)%128);
+                input[(t*heads + h)*256 + channel] = (t & 1 ? -1.0f : 1.0f)*(1 << (t/128 + h));
+            }
+        }
+        for (bool value : { false, true }) {
+            require(encode(backend, value) == encode(cpu, value), "D256 split records differ from CPU");
+        }
+        ggml_backend_free(cpu);
+    }
+    ggml_backend_free(backend);
+}
+
 template<int D = 128, int gqa = 16>
-static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool bf16 = false) {
+static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool bf16 = false, bool crossing = false,
+        bool wrap = false) {
     auto * backend = init_test_backend(GGML_BACKEND_DEVICE_TYPE_GPU, std::getenv("GGML_KVARN_TEST_SHARED_SPLIT_ONLY") != nullptr);
     if (!backend) {
         return;
@@ -3715,7 +3782,9 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
     constexpr int heads = 2, dim = D < 128 ? D : 128, slices = D/dim;
     constexpr float scale = 0.17f;
     const int capacity = swa ? 2048 : 65536;
-    const int first = capacity - 32;
+    const int groups = capacity/(wrap ? 256 : 128);
+    // Shift the cutoff inside both an eight-query and a sixteen-query tile.
+    const int first = capacity - (crossing ? 133 : std::max(32, nq));
     const int depth = llama_kvarn_ring_groups(capacity, tail, true);
     auto * ctx = ggml_init({ 8*1024*1024, nullptr, true });
     auto * indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, nq);
@@ -3726,7 +3795,7 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
     for (int v = 0; v < 2; ++v) {
         stage[v] = ggml_new_tensor_3d(ctx, bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F16, dim, heads*slices, depth*128);
         records[v] = ggml_new_tensor_3d(ctx, GGML_TYPE_I8,
-                llama_kvarn_make_record_layout(dim, 4, v).record_bytes, heads*slices, capacity/128);
+                llama_kvarn_make_record_layout(dim, 4, v).record_bytes, heads*slices, groups);
         current[v] = ggml_new_tensor_3d(ctx, bf16 || (swa && cap) ? stage[v]->type : GGML_TYPE_F32, dim, heads*slices, nq);
         auto * seal = ggml_kvarn_store(ctx, current[v], indices, stage[v], records[v], 4, 2, v, depth);
         seal->op_params[4] = swa;
@@ -3762,9 +3831,15 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
     // Include empty splits, distant packed rows, mixed splits and exact-only rows.
     std::vector<int> visible;
     for (int p = 0; p < capacity; ++p) {
-        const int cell = swa ? (p + 173)%capacity : p;
+        // Identity-mapped tiles take the packed fast path. Mask expired
+        // positions while retaining visible rows beyond the record ring.
+        const int cell = swa && !wrap ? (p + 173)%capacity : p;
         mapping[cell] = p;
-        if (p >= first + nq || ((!swa || nq > 1) && p%257 && p < first - 48 && p != first/128*128 - tail - 1)) {
+        if (wrap && p < capacity - groups*128) {
+            continue;
+        }
+        const bool changes_basis = crossing && p >= (first-tail)/128*128 && p < (first+nq-1-tail)/128*128;
+        if (p >= first + nq || (!changes_basis && (!swa || nq > 1) && p%257 && p < first - 48 && p != first/128*128 - tail - 1)) {
             continue;
         }
         visible.push_back(p);
@@ -3789,11 +3864,11 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
     const auto decode = [bf16](uint16_t bits) {
         return bf16 ? ggml_bf16_to_fp32({bits}) : ggml_fp16_to_fp32(bits);
     };
-    std::vector<float> decoded[2];
+    std::vector<float> decoded[2], after[2];
     for (int v = 0; v < 2; ++v) {
         const auto layout = llama_kvarn_make_record_layout(dim, 4, v);
         std::vector<uint8_t> data(ggml_nbytes(records[v]));
-        for (int i = 0; i < heads*slices*capacity/128; ++i) {
+        for (int i = 0; i < heads*slices*groups; ++i) {
             auto * record = data.data() + i*layout.record_bytes;
             for (size_t j = 0; j < layout.scale_off; ++j) {
                 record[j] = uint8_t(37*j + j/17 + 23*i + v);
@@ -3821,20 +3896,32 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
             set(current[v], narrow);
         }
         decoded[v].resize(visible.size()*heads*D);
+        after[v].resize(decoded[v].size());
         for (size_t j = 0; j < visible.size(); ++j) {
             const int p = visible[j];
             for (int h = 0; h < heads; ++h) {
                 auto * row = decoded[v].data() + (j*heads + h)*D;
+                auto * later = after[v].data() + (j*heads + h)*D;
                 if (p < (first - tail)/128*128) {
-                    const auto * rec = data.data() + (p/128*heads + h)*slices*layout.record_bytes;
+                    const auto * rec = data.data() + ((p/128)%groups*heads + h)*slices*layout.record_bytes;
                     for (int d = 0; d < D; ++d) {
                         row[d] = test_kvarn_record_value(rec + d/dim*layout.record_bytes, dim, 4, v, p%128, d%dim);
                     }
                     apply_reference_kvarn_wht_head(row, D);
+                    std::copy_n(row, D, later);
                 } else {
                     for (int d = 0; d < D; ++d) {
                         row[d] = decode(p < first ? ring[(p%(depth*128)*heads + h)*D + d] :
                                 encode(input[((p - first)*heads + h)*D + d]));
+                    }
+                    if (crossing && p < (first + nq - 1 - tail)/128*128) {
+                        const auto * rec = data.data() + ((p/128)%groups*heads + h)*slices*layout.record_bytes;
+                        for (int d = 0; d < D; ++d) {
+                            later[d] = test_kvarn_record_value(rec + d/dim*layout.record_bytes, dim, 4, v, p%128, d%dim);
+                        }
+                        apply_reference_kvarn_wht_head(later, D);
+                    } else {
+                        std::copy_n(row, D, later);
                     }
                 }
             }
@@ -3850,6 +3937,7 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
     ggml_backend_tensor_get(out, output.data(), 0, ggml_nbytes(out));
     double worst = 0;
     for (int t = 0; t < nq; ++t) {
+        const auto * reference = (first+t-tail)/128 == (first-tail)/128 ? decoded : after;
         for (int h = 0; h < heads*gqa; ++h) {
             double sum = 0, acc[D] = {};
             for (size_t j = 0; j < visible.size() && visible[j] <= first + t; ++j) {
@@ -3857,24 +3945,28 @@ static void test_kvarn_shared_split(bool swa, int tail, int nq, float cap, bool 
                 const int offset = (j*heads + h/gqa)*D;
                 double dot = 0;
                 for (int d = 0; d < D; ++d) {
-                    dot += queries[(h*nq + t)*D + d]*decoded[0][offset + d];
+                    dot += queries[(h*nq + t)*D + d]*reference[0][offset + d];
                 }
                 const double score = cap ? cap*std::tanh(dot*scale/cap) : dot*scale;
                 const double w = std::exp(score - 0.125*(p%5));
                 sum += w;
                 for (int d = 0; d < D; ++d) {
-                    acc[d] += w*decoded[1][offset + d];
+                    acc[d] += w*reference[1][offset + d];
                 }
             }
             for (int d = 0; d < D; ++d) {
                 const double err = std::abs(output[(t*heads*gqa + h)*D + d] - acc[d]/sum);
-                require(err < 2e-5, "shared split differs from scalar reference");
+                if (nq >= 64) {
+                    require(err < 5e-4, "MMA split differs from scalar reference");
+                } else {
+                    require(err < 2e-5, "shared split differs from scalar reference");
+                }
                 worst = std::max(worst, err);
             }
         }
     }
-    std::printf("shared split D%d GQA%d nkv=%d nq=%d swa=%d tail=%d cap=%g bf16=%d max_abs=%.9g\n",
-            D, gqa, capacity, nq, int(swa), tail, cap, int(bf16), worst);
+    std::printf("shared split D%d GQA%d nkv=%d groups=%d nq=%d swa=%d tail=%d cap=%g bf16=%d max_abs=%.9g\n",
+            D, gqa, capacity, groups, nq, int(swa), tail, cap, int(bf16), worst);
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     ggml_backend_free(backend);
@@ -6852,8 +6944,16 @@ int main() {
     ggml_backend_load_all();
 
     if (std::getenv("GGML_KVARN_TEST_SHARED_SPLIT_ONLY")) {
+        test_kvarn_split_store_d256();
+        test_kvarn_shared_split(true, 128, 128, 2, false, true);
+        test_kvarn_shared_split(true, 128, 16, 2, false, false, true);
+        test_kvarn_shared_split(true, 128, 64, 2, false, true);
+        test_kvarn_shared_split(false, 128, 64, 2);
         test_kvarn_shared_split(false, 0, 1, 0);
         test_kvarn_shared_split(false, 128, 16, 2, true);
+        test_kvarn_shared_split(true, 128, 16, 2, false, true);
+        test_kvarn_shared_split<256, 4>(true, 128, 17, 2, false, true);
+        test_kvarn_shared_split<512, 1>(true, 0, 16, 0);
         return 0;
     }
 
@@ -6978,8 +7078,14 @@ int main() {
     }
     test_kvarn_shared_split(false, 128, 16, 2, true);
     test_kvarn_shared_split<64, 2>(true, 128, 1, 0);
+    test_kvarn_split_store_d256();
+    test_kvarn_shared_split(true, 128, 128, 2, false, true);
+    test_kvarn_shared_split(true, 128, 16, 2, false, false, true);
     test_kvarn_shared_split<256, 4>(true, 128, 1, 2);
     test_kvarn_shared_split<512, 16>(true, 1024, 1, 2);
+    test_kvarn_shared_split(true, 128, 16, 2, false, true);
+    test_kvarn_shared_split<256, 4>(true, 128, 17, 2, false, true);
+    test_kvarn_shared_split<512, 1>(true, 0, 16, 0);
     test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_CPU, 0, 2, false);
     test_kvarn_split(GGML_BACKEND_DEVICE_TYPE_GPU, 0, 2, false);
     // W=1024, first=1023. The physical order wraps during the block.

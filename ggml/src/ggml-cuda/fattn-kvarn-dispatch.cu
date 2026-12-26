@@ -987,6 +987,56 @@ bool ggml_cuda_flash_attn_ext_kvarn_uses_views(
 }
 
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template<int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V>
+void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context &, ggml_tensor *);
+
+bool ggml_cuda_kvarn_packed_mma(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#ifdef FLASH_ATTN_AVAILABLE
+    ggml_cuda_fattn_kvarn_plan plan;
+    if (!ggml_cuda_fattn_kvarn_view_supported(ctx.device, dst, &plan)) {
+        return false;
+    }
+    // Reuse the rotated window loader once per KV row across query tiles.
+    // Bound transient storage and use direct descriptor MMA beyond the cap.
+    const size_t rows = size_t(plan.n_kv)*plan.n_kv_heads;
+    if (rows <= 81920 && plan.n_kv % FATTN_KQ_STRIDE == 0 && dst->src[0]->ne[1] >= 128) {
+        ggml_cuda_pool_alloc<ggml_cuda_fattn_kvarn_desc> descriptors(ctx.pool(), 2*plan.n_kv_heads);
+        auto * kd = descriptors.get();
+        auto * vd = kd + plan.n_kv_heads;
+        ggml_cuda_fattn_kvarn_init_descs(plan, kd, vd, 0, 0, ctx.stream());
+        ggml_cuda_pool_alloc<half> window(ctx.pool(), 2*rows*128);
+        ggml_cuda_kernel_launch_params params(dim3(plan.n_kv, plan.n_kv_heads), dim3(64), 0, ctx.stream());
+        ggml_cuda_kernel_launch(ggml_cuda_fattn_kvarn_window_dequant_get_kernel<128>(), params,
+                kd, vd, window.get(), window.get()+rows*128, 0, plan.n_kv, plan.n_kv_heads,
+                (const uint32_t *) nullptr, 0, 0);
+        CUDA_CHECK(cudaGetLastError());
+        ggml_tensor pass = *dst, kv[2];
+        for (int i = 0; i < 2; ++i) {
+            kv[i] = *dst->src[1+i];
+            kv[i].type = GGML_TYPE_F16;
+            kv[i].view_src = nullptr;
+            kv[i].view_offs = 0;
+            kv[i].data = window.get()+i*rows*128;
+            kv[i].nb[0] = sizeof(half);
+            for (int j = 1; j < 4; ++j) {
+                kv[i].nb[j] = kv[i].nb[j-1]*kv[i].ne[j-1];
+            }
+            pass.src[1+i] = &kv[i];
+        }
+        ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8, GGML_TYPE_F16, GGML_TYPE_F16>(ctx, &pass);
+        return true;
+    }
+    bool wide = false;
+    return ggml_cuda_flash_attn_ext_mma_kvarn(ctx, dst, wide);
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+#endif
+
 int ggml_cuda_kvarn_split_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * positions, int stream_start, int groups);
 
@@ -1182,6 +1232,11 @@ bool ggml_cuda_flash_attn_ext_kvarn(
         }
         const int splits = ggml_cuda_kvarn_split_attention(ctx, dst, plan.k.stage, plan.v.stage,
                 (plan.k.swa || plan.k.read_indirect) ? plan.k.indices : nullptr, plan.k.stream_start, plan.k.groups_per_stream);
+        if (ggml_cuda_fattn_kvarn_debug_routes_enabled()) {
+            std::fprintf(stderr, "kvarn-route split-store device=%d D=%d nq=%d block=%d tail=%d splits=%d\n",
+                    ctx.device, plan.head_dim, int(dst->src[0]->ne[1]), plan.k.stage->op_params[13],
+                    plan.k.stage->op_params[12], splits);
+        }
         if (splits > 1) {
             g_kvarn_route_unified_partial.fetch_add(1, std::memory_order_relaxed);
             g_kvarn_route_decode_split.fetch_add(1, std::memory_order_relaxed);
