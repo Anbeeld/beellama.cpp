@@ -2,11 +2,78 @@
 from pathlib import Path
 import sys
 import unittest
+import tempfile
+import time
+from unittest.mock import patch, Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT),str(ROOT/'gguf-py')]
 from tools.sinq.optimizer.selector import ladder, priors, beats, SCREEN
-from tools.sinq.optimizer.selection import Budget, safety
+from tools.sinq.optimizer.selection import Budget, Run, safety, teacher_tokens
+from tools.sinq.optimizer.kl import reference_bytes
+
+
+class ColdAdmissionTests(unittest.TestCase):
+    def test_existing_teacher_admission(self):
+        from tools.sinq.optimizer import selection
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root/'source.gguf'
+            teacher = root/'control'/'teacher.bin'
+            sidecar = teacher.with_suffix('.bin.json')
+            sidecar.parent.mkdir()
+            sidecar.touch()
+            config = dict(source=str(source),selection='unused',bin_dir=tmp,
+                          execution=dict(threads=4,context=65536,devices=[]),
+                          limits=dict(timeout_seconds=1800,max_output_bytes=10**10))
+            manifest = dict(schema_version=2,alignment=dict(tokens=range(297194)))
+            stat = Path.stat
+            def sizes(path,*args,**kwargs):
+                if path in (source,teacher):
+                    return Mock(st_size=8670000000 if path==source else 147601497864)
+                return stat(path,*args,**kwargs)
+            for supplied in (False,True):
+                if supplied:
+                    config['reference'] = dict(file=str(teacher),manifest=str(sidecar))
+                run = Run(config,root,'15m',time.monotonic_ns())
+                with patch.object(Path,'stat',sizes), patch.object(selection,'read_json',return_value=manifest), \
+                     patch.object(selection,'_kl_evaluator',side_effect=InterruptedError) as oracle, \
+                     patch.object(selection,'teacher_tokens',side_effect=AssertionError):
+                    with self.assertRaises(InterruptedError):
+                        run.control()
+                    self.assertEqual(oracle.call_args.kwargs['max_tokens'],297194)
+                    self.assertEqual(oracle.call_args.kwargs['reference']['file'],str(teacher))
+
+    def test_production_teacher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root/'selection.txt'
+            data = b'word '*260000
+            corpus.write_bytes(data+b'\n')
+            config = dict(selection=str(corpus),bin_dir=tmp,source='source.gguf',
+                          execution=dict(threads=4,context=65536),
+                          limits=dict(timeout_seconds=1800,max_output_bytes=147601497864))
+            run = Run(config,root,'2h',time.monotonic_ns())
+            run.devices = [0,1]
+            self.assertEqual(teacher_tokens(config,run.timer,248320),297194)
+            binary = root/('llama-tokenize.exe' if sys.platform=='win32' else 'llama-tokenize')
+            binary.touch()
+            with patch('subprocess.run',return_value=Mock(stdout=b'Total number of tokens: 297194\r\n')) as tokenize:
+                tokens = teacher_tokens(config,run.timer,248320)
+                self.assertEqual(tokenize.call_args.kwargs['input'],data)
+                self.assertEqual(tokenize.call_args.args[0][3:],
+                                 ['--no-escape','--no-parse-special','--stdin','--ids','--show-count'])
+            size = reference_bytes(tokens,248320)
+            self.assertEqual(size,147601497864)
+            run.admit_control(8670000000,size,True)
+            for budget in ('15m','30m','1h','2h','10s'):
+                run.timer = Budget(budget,time.monotonic_ns(),1800)
+                if budget=='10s':
+                    with self.assertRaises(TimeoutError):
+                        run.admit_control(8670000000,size,False)
+                else:
+                    run.admit_control(8670000000,size,False)
+                    self.assertTrue(run.timer.admit('G1',1,1))
 
 
 class LadderTests(unittest.TestCase):

@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 import gguf
-from .resources import atomic_write, canonical_json, digest, file_digest, file_digests, tensor_hashes, reject_alias, observe_phase
+from .resources import portable_relpath, atomic_write, canonical_json, digest, file_digest, file_digests, tensor_hashes, reject_alias, observe_phase
 
 PREFIX='beellama.qk_sinq.'
 
@@ -122,7 +122,7 @@ def lock_baseline(source, baseline, recipe, output, *, quantizer, native_validat
             raise ValueError('baseline inputs changed during verification')
         manifest={'version':2,'kind':'sinq-stock-baseline','verification':'native-reencode-exact',
             'source_sha256':hashes['source'],'baseline_sha256':hashes['baseline'],
-            'baseline_path':os.path.relpath(baseline,output.parent),'recipe':recipe,'recipe_sha256':digest(recipe),
+            'baseline_path':portable_relpath(baseline,output.parent),'recipe':recipe,'recipe_sha256':digest(recipe),
             'imatrix_sha256':hashes.get('imatrix'),'quantizer_sha256':hashes['quantizer'],
             'metadata_sha256':metadata_sha256,'tensors':records}
         manifest['checksum']=digest(manifest)
@@ -155,9 +155,13 @@ def load_baseline(manifest_path, source, *, threads=1, verified_inputs=None, bas
         if key=='imatrix_sha256' and value is None: continue
         if not isinstance(value,str) or re.fullmatch('[0-9a-f]{64}',value) is None:
             raise ValueError('invalid baseline digest: '+key)
-    if not isinstance(manifest['baseline_path'],str) or Path(manifest['baseline_path']).is_absolute():
-        raise ValueError('baseline path must be relative to manifest')
-    baseline=(manifest_path.parent/manifest['baseline_path']).resolve()
+    stored=manifest['baseline_path']
+    if not isinstance(stored,str):
+        raise ValueError('invalid baseline path')
+    baseline=(manifest_path.parent/stored).resolve()
+    if Path(stored).anchor and (not Path(stored).is_absolute() or
+                                stored!=portable_relpath(baseline,manifest_path.parent)):
+        raise ValueError('baseline path must be relative to manifest or canonical across drives')
     if baseline_override is not None:
         if verified_inputs is None:raise ValueError('baseline snapshot override requires guarded verification')
         baseline=Path(baseline_override).resolve()

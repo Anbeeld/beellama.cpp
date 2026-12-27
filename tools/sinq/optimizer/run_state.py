@@ -11,17 +11,23 @@ LADDER_VERSION = 1
 
 
 def selection_identity(config, *, stock_baseline, reference, corpus, priority_order,
-                       generation_identity, evaluators, binaries, verified_inputs=None):
+                       generation_identity, evaluators, binaries, verified_inputs=None, selection_reference=None):
     """Immutable prefix identity. Budget and growing bank snapshots belong to attempts."""
     from .kl import SCREENING_VERSION
     paths = dict(source=config['source'],selection=config['selection'],stock_baseline=stock_baseline,
-                 reference=reference['file'],reference_manifest=reference['manifest'])
+                 reference_manifest=reference['manifest'])
     paths.update({k:config[k] for k in ('final_test','imatrix','stock') if k in config})
     if 'types' in config['allocation']:
         paths['types'] = config['allocation']['types']
     fingerprint = verified_inputs.fingerprint if verified_inputs is not None else file_digest
+    bindings = {k:fingerprint(p) for k,p in sorted(paths.items())}
+    if selection_reference is None:
+        bindings['reference'] = fingerprint(reference['file'])
+    else:
+        from .schemas import read_json
+        bindings['reference'] = selection_reference.check(reference['file'],read_json(reference['manifest'],max_bytes=64<<20))
     body = dict(schema_version=3,kind='sinq-selection-run',config_sha256=digest(config),
-                bindings={k:fingerprint(p) for k,p in sorted(paths.items())},
+                bindings=bindings,
                 corpus_sha256=digest(corpus),generation_identity_sha256=generation_identity,
                 evaluator_policies_sha256=digest(evaluators),priority_order_sha256=digest(priority_order),
                 checkpoint_version=CHECKPOINT_VERSION,ladder_version=LADDER_VERSION,

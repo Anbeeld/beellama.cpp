@@ -18,7 +18,7 @@ from .corpora import bind_corpora, load_corpora
 from .generate import generate, preflight
 from .generation_state import generation_identity, Registry, _common
 from .implementation import implementation_fingerprint, native_runtime_fingerprint
-from .kl import _kl_evaluator, remaining_timeout, resolve_cuda_devices, score_rows, evaluation_id
+from .kl import reference_bytes, _kl_evaluator, remaining_timeout, resolve_cuda_devices, score_rows, evaluation_id
 from .model_audit import audit_assembled_model
 from .native_codec import _validator, resolve_plan
 from .prepared import PreparedAssembly
@@ -28,6 +28,26 @@ from .resources import io_deadline, atomic_write, canonical_json, digest, file_d
 from .run_state import selection_identity, selection_lock
 from .schemas import parse_budget, read_json
 from .selector import CAPS, PRIORS, SCREEN, State, direct_recipe, ladder
+
+
+def teacher_tokens(config, timer, vocab):
+    corpus = Path(config['selection'])
+    binary = Path(config['bin_dir'])/('llama-tokenize.exe' if os.name=='nt' else 'llama-tokenize')
+    if binary.is_file():
+        data = corpus.read_bytes().removesuffix(b'\n')
+        # Some Windows builds exit successfully before flushing the last stdout buffer.
+        for _ in range(3 if os.name=='nt' else 1):
+            result = subprocess.run([str(binary),'-m',config['source'],'--no-escape','--no-parse-special',
+                                     '--stdin','--ids','--show-count'],input=data,capture_output=True,
+                                    check=True,timeout=timer.remaining())
+            count = re.search(rb'(?m)^Total number of tokens: ([0-9]+)\r?$',result.stdout)
+            if count and int(count[1])>=2:
+                return int(count[1])
+            if count or os.name!='nt' or (result.stdout and not result.stdout.startswith(b'[')):
+                raise ValueError('invalid selection token count')
+    # Byte fallback plus special tokens, capped by the native record budget.
+    capacity = 1 + (config['limits']['max_output_bytes']-28)//(12+4*((vocab+1)//2))
+    return min(corpus.stat().st_size+16, max(2,capacity))
 
 
 class Budget:
@@ -133,6 +153,7 @@ class Run:
         self.threads = config['execution']['threads']
         self.bank = root/'bank'
         self.baseline = root/'control'/'stock.json'
+        self.stack = ExitStack()
         self.pool = self.prepared = self.snapshot = None
         self.resources = {}
         self.errors = []
@@ -157,40 +178,34 @@ class Run:
     def bootstrap(self):
         c = self.config
         paths = [c[k] for k in ('source','selection','imatrix','final_test','stock') if k in c]
-        paths.extend(c.get('reference',{}).values())
+        if 'reference' in c:
+            paths.append(c['reference']['manifest'])
         if 'types' in c['allocation']:
             paths.append(c['allocation']['types'])
-        return dict(config=c,inputs={p:file_digest(p) for p in paths},
+        inputs = {p:file_digest(p) for p in paths}
+        if 'reference' in c:
+            path = c['reference']['file']
+            inputs[path] = self.oracle.reference_digest(path,self.manifest)
+        return dict(config=c,inputs=inputs,
                     runtime=native_runtime_fingerprint(self.bins),
                     implementation=implementation_fingerprint()['checksum'])
 
     def identity(self):
         return selection_identity(self.config,stock_baseline=self.baseline,reference=self.reference,
+            selection_reference=self.oracle.selection_reference,
             corpus=self.corpus,priority_order=PRIORS,generation_identity=generation_identity(
                 self.generation,None)['checksum'],evaluators=[self.oracle.policy,self.devices],binaries=self.bins)
 
-    def control(self):
-        c, timer = self.config,self.timer
-        initial = self.bootstrap()
-        self.save(self.root/'inputs.json',initial)
-        self.initial = initial
-        execution = c['execution']
-        self.devices = resolve_cuda_devices(execution['devices'],deadline_ns=timer.deadline,
-            timeout=timer.timeout) if execution['devices'] else []
-        reader = gguf.GGUFReader(c['source'])
-        try:
-            count = len(reader.tensors)
-            vocab = len(reader.fields['tokenizer.ggml.tokens'].data)
-        finally:
-            reader.data._mmap.close()
-        self.max_tokens = 4*Path(c['selection']).stat().st_size+16
-        model = Path(c['source']).stat().st_size
-        teacher = 24+self.max_tokens*(12+4*((vocab+1)//2))
-        # Conservative cold bounds include repeated input scans and canonical fallback.
-        io = (model*10+teacher*3)/(16<<20)
-        timeout = timer.timeout
-        timer.bounds.update(control=timeout*5+io,generate=timeout*2*count+io,
-                            screen=timeout*4+io,full=timeout*3+io,publish=timeout*4+io,
+    def admit_control(self, model, teacher, create):
+        timer = self.timer
+        # Cold estimates assume local NVMe at 1.5 GiB/s. Include authentication, stock,
+        # screening, confirmation and parity reads. Measured phases supersede these.
+        rate = 1536<<20
+        scan, full = model/rate, teacher/rate
+        creation = 120+2*full if create else 0
+        timer.bounds.update(control=45+3*scan+2*full+creation,generate=90+2*scan,
+                            screen=20+scan+full*min(1,SCREEN/self.config['execution']['context']),
+                            full=30+scan+full,publish=45+3*scan+full,
                             shutdown=10*len(self.devices))
         prior = checked(self.progress,self.limit) if self.progress.exists() else None
         if prior and prior['host']==self.host():
@@ -204,6 +219,40 @@ class Run:
             self.root/f"result-{prior['attempt']:06d}").is_dir()
         if not reopening and not timer.fits(mandatory,1):
             raise TimeoutError('insufficient budget for control, one donor, confirmation and publication')
+
+    def control(self):
+        c, timer = self.config,self.timer
+        execution = c['execution']
+        self.devices = resolve_cuda_devices(execution['devices'],deadline_ns=timer.deadline,
+            timeout=timer.timeout) if execution['devices'] else []
+        ref = self.root/'control'/'teacher.bin'
+        self.reference = c.get('reference',dict(file=str(ref),manifest=str(ref)+'.json'))
+        create = 'reference' not in c and not Path(self.reference['manifest']).exists()
+        if create:
+            reader = gguf.GGUFReader(c['source'])
+            try:
+                vocab = len(reader.fields['tokenizer.ggml.tokens'].data)
+            finally:
+                reader.data._mmap.close()
+            self.max_tokens = teacher_tokens(c,timer,vocab)
+            teacher = reference_bytes(self.max_tokens,vocab)
+            if teacher>self.limit:
+                raise ValueError('teacher exceeds output budget')
+        else:
+            manifest = read_json(self.reference['manifest'],max_bytes=64<<20)
+            if manifest.get('schema_version')!=2 or not isinstance(manifest.get('alignment'),dict):
+                raise ValueError('invalid selection reference manifest')
+            self.max_tokens = len(manifest['alignment']['tokens'])
+            teacher = Path(self.reference['file']).stat().st_size
+        self.admit_control(Path(c['source']).stat().st_size,teacher,create)
+        kwargs = dict(max_tokens=self.max_tokens,deadline_ns=timer.deadline,resolved_devices=self.devices,
+                      stack=self.stack)
+        if not create:
+            self.oracle = _kl_evaluator(c,reference=self.reference,**kwargs)
+            self.manifest = self.oracle.reference_manifest
+        initial = self.bootstrap()
+        self.save(self.root/'inputs.json',initial)
+        self.initial = initial
         if not self.baseline.exists():
             resolve_stock(c,self.baseline.parent,deadline_ns=timer.deadline)
         self.inventory,self.lock,self.stock = preflight(self.generation)
@@ -220,24 +269,19 @@ class Run:
                 or self.model_size > min(self.limit,self.limits['scratch_bytes'])
                 or self.limits['max_files'] < 5 or shutil.disk_usage(self.root).free < self.model_size):
             raise ValueError('insufficient selection resources')
-        ref = self.root/'control'/'teacher.bin'
-        self.reference = c.get('reference',dict(file=str(ref),manifest=str(ref)+'.json'))
-        kwargs = dict(max_tokens=self.max_tokens,deadline_ns=timer.deadline,resolved_devices=self.devices)
-        if 'reference' not in c and not Path(self.reference['manifest']).exists():
-            if teacher>self.limit:
-                raise ValueError('teacher exceeds output budget')
+        if create:
             oracle = _kl_evaluator(c,**kwargs)
             with tempfile.TemporaryDirectory(dir=ref.parent) as tmp:
                 temp = Path(tmp)/ref.name
                 manifest = oracle.create_reference(c['source'],c['selection'],temp)
                 if ref.exists():
-                    if file_digest(ref)!=manifest['reference_sha256']:
+                    if file_digest(ref,allow_large_selection_reference=True)!=manifest['reference_sha256']:
                         raise ValueError('partial reference collision')
                 else:
                     os.link(temp,ref)
                 self.save(Path(self.reference['manifest']),manifest)
-        self.oracle = _kl_evaluator(c,reference=self.reference,**kwargs)
-        self.manifest = read_json(self.reference['manifest'],max_bytes=64<<20)
+            self.oracle = _kl_evaluator(c,reference=self.reference,**kwargs)
+            self.manifest = self.oracle.reference_manifest
         self.header = self.manifest['alignment']
         self.resources.update(model_bytes=self.model_size,minimum_cache_bytes=cache_min,
                               full_rows_upper=256*(len(self.header['tokens'])-1))
@@ -386,6 +430,7 @@ class Run:
 
     def start_worker(self,index):
         oracle = self.oracle if index==0 else _kl_evaluator(self.config,max_tokens=self.max_tokens,
+            selection_reference=self.oracle.selection_reference,
             reference=self.reference,prepared_gpu=index,reference_policy_sha256=digest(self.oracle.policy),
             resolved_devices=self.devices,deadline_ns=self.timer.deadline)
         worker = PreparedGroupwiseEvaluator(oracle,self.bins['sinq-groupwise'],self.config['selection'],
@@ -633,7 +678,7 @@ def select(config,output,budget,start=None):
                 raise ValueError('unsafe run path')
         run = Run(config,root,budget,time.monotonic_ns() if start is None else start)
         try:
-            with io_deadline(run.timer.deadline):
+            with run.stack, io_deadline(run.timer.deadline):
                 return run.execute()
         except BaseException:
             if run.timer.deadline is not None:

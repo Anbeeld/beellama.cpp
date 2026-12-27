@@ -11,7 +11,8 @@ import subprocess
 import tempfile
 import numpy as np
 import gguf
-from .resources import check_deadline, atomic_write, canonical_json, digest, file_digest, reject_alias, record_cache, observe_phase
+from .resources import (HELD_OUT_NAME, LARGE_REFERENCE_BYTES, check_deadline, atomic_write,
+                        canonical_json, digest, file_digest, reject_alias, record_cache, observe_phase)
 from .schemas import read_json
 
 
@@ -49,6 +50,10 @@ def _model_identity(path, reference=False, *, reader=None):
         if owned:r.data._mmap.close()
 
 
+def reference_bytes(count, vocab):
+    return 24 + count*4 + (count-1)*(8 + 4*((vocab+1)//2))
+
+
 def _header(path, max_tokens):
     if sys.byteorder != 'little':raise ValueError('unsupported reference endianness')
     with open(path,'rb') as f:
@@ -57,10 +62,10 @@ def _header(path, max_tokens):
         magic,ctx,vocab,count=struct.unpack('<8sIIQ',data)
         if magic!=b'_logitF1' or not ctx or not vocab or count<2 or count>max_tokens:
             raise ValueError('invalid native full-corpus logits header/budget')
-        expected=24+count*4+(count-1)*(2*((vocab+1)//2)+4)*2
+        expected=reference_bytes(count,vocab)
         if Path(path).stat().st_size!=expected: raise ValueError('native reference size mismatch')
         tokens=np.frombuffer(f.read(count*4),dtype='<i4').tolist()
-        if any(t<0 or t>=vocab for t in tokens): raise ValueError('invalid reference token IDs')
+        if len(tokens)!=count or any(t<0 or t>=vocab for t in tokens): raise ValueError('invalid reference token IDs')
         return {'context':ctx,'vocabulary':vocab,'tokens':tokens}
 
 
@@ -181,6 +186,32 @@ def verify_reference_policy(reference_policy, policy, *, prepared=False, referen
         raise ValueError('prepared cross-device reference changes numerical/runtime policy')
 
 
+class _SelectionReference:
+    """One fresh content check per session, bound to the exact v2 manifest."""
+    def __init__(self, path, manifest, stack):
+        from .trusted_reference import GuardedFile
+        self.path = Path(path).resolve()
+        self.guard = stack.enter_context(GuardedFile(self.path)) if os.name=='nt' and stack is not None else None
+        self.identity = self._identity()
+        self.manifest_sha256 = digest(manifest)
+        self.sha256 = file_digest(self.path,allow_large_selection_reference=True)
+        if self.sha256 != manifest['reference_sha256']:
+            raise ValueError('native KL reference identity mismatch')
+
+    def _identity(self):
+        stat = self.path.stat()
+        return stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns
+
+    def check(self, path, manifest):
+        if self.guard:
+            self.guard.check()
+        if (Path(path).resolve()!=self.path or self._identity()!=self.identity
+                or digest(manifest)!=self.manifest_sha256
+                or _header(self.path,len(manifest['alignment']['tokens']))!=manifest['alignment']):
+            raise ValueError('authenticated selection reference changed')
+        return self.sha256
+
+
 class NativeKLEvaluator:
     """Explicit CPU/CUDA native full-corpus wrapper; timeout is a hard budget.
 
@@ -225,6 +256,13 @@ class NativeKLEvaluator:
             except (OSError,subprocess.SubprocessError) as error:
                 raise RuntimeError('CUDA discovery/support unavailable') from error
         self.policy={'context':context,'batch':batch,'microbatch':microbatch,'threads':threads,'device':self.execution['backend'],'execution':self.execution,'gpu':self.gpu,'warmup':False,'fit':False,'split_mode':'none','op_offload':bool(self.gpu),'runtime':self.runtime,'reset':'every-context-no-overlap','format':'_logitF1','binary_sha256':file_digest(self.executable)}
+
+    selection_reference = None
+
+    def reference_digest(self, path, manifest):
+        if self.selection_reference is not None:
+            return self.selection_reference.check(path,manifest)
+        return file_digest(path)
 
     def _environment(self):
         # Numerical environment overrides must not leak in from the launching shell.
@@ -275,6 +313,8 @@ class NativeKLEvaluator:
 
     def create_reference(self,model,corpus,output,*,expected_tokens=None):
         output=Path(output); model=Path(model); corpus=Path(corpus)
+        if output.name.casefold()==HELD_OUT_NAME:
+            raise ValueError('held-out reference requires TrustedLargeReference')
         reject_alias(output,[model,corpus,self.executable])
         if output.exists() or output.with_suffix(output.suffix+'.json').exists(): raise ValueError('reference output exists')
         if expected_tokens is not None and not 2<=len(expected_tokens)<=self.max_tokens: raise ValueError('token budget exceeded')
@@ -288,7 +328,7 @@ class NativeKLEvaluator:
             header=_header(ref,self.max_tokens)
             if (expected_tokens is not None and header['tokens']!=list(expected_tokens)) or header['context']!=self.context:
                 raise ValueError('reference tokenization/context mismatch')
-            manifest={'schema_version':2,'execution_evidence':self.last_execution,'source_sha256':file_digest(model),'corpus_sha256':file_digest(corpus),'reference_sha256':file_digest(ref),'tokenizer':tokenizer,'policy':self.policy,'alignment':header}
+            manifest={'schema_version':2,'execution_evidence':self.last_execution,'source_sha256':file_digest(model),'corpus_sha256':file_digest(corpus),'reference_sha256':file_digest(ref,allow_large_selection_reference=True),'tokenizer':tokenizer,'policy':self.policy,'alignment':header}
             os.link(ref,output)
             atomic_write(output.with_suffix(output.suffix+'.json'),canonical_json(manifest),max_bytes=64 << 20)
         return manifest
@@ -301,11 +341,9 @@ class NativeKLEvaluator:
         self.last_execution=None
         validate_split(split)
         reference=Path(reference)
-        # Selection references retain their existing content-verification policy.
-        # Held-out large references must use the dedicated guarded final runner,
-        # never fall through to this evaluator's generic digest checks.
-        if (reference.name.casefold() == 'qwen3.5-9b-wikitext2-64k-bf16.logits' or
-                reference.stat().st_size >= 147601497864):
+        if (reference.name.casefold()==HELD_OUT_NAME or
+                (reference.stat().st_size>=LARGE_REFERENCE_BYTES and
+                 (self.selection_reference is None or reference.resolve()!=self.selection_reference.path))):
             raise ValueError('large held-out reference requires TrustedLargeReference and the final-evaluation runner; no automatic reference hash')
         self._check_runtime()
         sidecar=Path(manifest_path) if manifest_path else reference.with_suffix(reference.suffix+'.json')
@@ -315,7 +353,10 @@ class NativeKLEvaluator:
         header=_header(reference,self.max_tokens)
         if source is not None and (manifest['source_sha256']!=file_digest(source) or _model_identity(source,True)!=manifest['tokenizer']):
             raise ValueError('native KL reference source mismatch')
-        if header['context']!=self.context or manifest.get('schema_version')!=2 or manifest['policy']!=self.policy or manifest['reference_sha256']!=file_digest(reference) or manifest['corpus_sha256']!=file_digest(corpus) or manifest['alignment']!=header or _model_identity(model)!=manifest['tokenizer']:
+        if (header['context']!=self.context or manifest.get('schema_version')!=2 or manifest['policy']!=self.policy
+                or manifest['reference_sha256']!=self.reference_digest(reference,manifest)
+                or manifest['corpus_sha256']!=file_digest(corpus) or manifest['alignment']!=header
+                or _model_identity(model)!=manifest['tokenizer']):
             raise ValueError('native KL reference/model/corpus/policy mismatch')
         expected_offload=manifest.get('execution_evidence',{})
         if self.gpu and (expected_offload.get('gpu')!=self.gpu or
@@ -344,7 +385,7 @@ class NativeKLEvaluator:
             rows=Path(token_output) if token_output else Path(tmp)/f'{key}.tsv'
             if rows.exists() or rows.is_symlink():raise FileExistsError('token output exists')
             self._run(model,corpus,reference,rows,ctx_limit=ctx_limit)
-            if file_digest(reference)!=manifest['reference_sha256']:
+            if self.reference_digest(reference,manifest)!=manifest['reference_sha256']:
                 raise ValueError('native evaluator mutated the locked reference')
             if self.gpu and self.last_execution['total_layers']!=expected_offload['total_layers']:
                 raise ValueError('CUDA actual offload layout differs from reference')
@@ -360,7 +401,8 @@ class NativeKLEvaluator:
 
 
 def _kl_evaluator(config, *, max_tokens, reference=None, prepared_gpu=None,
-                  reference_policy_sha256=None, deadline_ns=None, resolved_devices=None):
+                  reference_policy_sha256=None, deadline_ns=None, resolved_devices=None,
+                  selection_reference=None, stack=None):
     """Create the selection oracle or qualify one prepared peer against its origin."""
     execution = dict(config['execution'])
     numerical = {k:execution.pop(k) for k in ('threads','context','batch','microbatch')}
@@ -381,14 +423,23 @@ def _kl_evaluator(config, *, max_tokens, reference=None, prepared_gpu=None,
                                   execution=execution,deadline_ns=deadline_ns,resolved_gpu=gpu)
     reference = reference or config.get('reference')
     if reference:
+        if Path(reference['file']).name.casefold()==HELD_OUT_NAME:
+            raise ValueError('held-out reference requires TrustedLargeReference')
         manifest = read_json(reference['manifest'],max_bytes=64<<20)
         header = _header(reference['file'],max_tokens)
         if (manifest.get('schema_version')!=2 or manifest['source_sha256']!=file_digest(config['source'])
                 or manifest['tokenizer']!=_model_identity(config['source'],reference=True)
                 or manifest['alignment']!=header or header['context']!=evaluator.context
                 or manifest['corpus_sha256']!=file_digest(config['selection'])
-                or manifest['reference_sha256']!=file_digest(reference['file'])):
+                or not re.fullmatch('[0-9a-f]{64}',manifest['reference_sha256'])):
             raise ValueError('native KL reference identity mismatch')
         verify_reference_policy(manifest.get('policy'),evaluator.policy,prepared=prepared_gpu is not None,
                                 reference_policy_sha256=reference_policy_sha256)
+        path = Path(reference['file'])
+        if selection_reference is None and path.stat().st_size>=LARGE_REFERENCE_BYTES:
+            selection_reference = _SelectionReference(path,manifest,stack)
+        evaluator.selection_reference = selection_reference
+        evaluator.reference_manifest = manifest
+        if evaluator.reference_digest(path,manifest)!=manifest['reference_sha256']:
+            raise ValueError('native KL reference identity mismatch')
     return evaluator

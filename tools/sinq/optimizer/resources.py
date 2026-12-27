@@ -98,14 +98,26 @@ def digest(value):
     return hashlib.sha256(canonical_json(value)).hexdigest()
 
 
-def file_digest(path, chunk_bytes=1 << 20):
+def portable_relpath(path, start):
+    try:
+        return os.path.relpath(path, start)
+    except ValueError:  # Windows cannot express a relative path across drives.
+        return str(Path(path).resolve())
+
+
+HELD_OUT_NAME = 'qwen3.5-9b-wikitext2-64k-bf16.logits'
+LARGE_REFERENCE_BYTES = 147601497864
+
+
+def file_digest(path, chunk_bytes=1 << 20, *, allow_large_selection_reference=False):
     # This distribution has an explicit historical-trust contract. Even legacy
     # utility scripts, failed preflights and broad inventories must fail closed,
     # never turn a cache miss into a 147.6 GB cryptographic scan. The standalone
     # audit-reference command deliberately uses its own opt-in streaming code.
     path=Path(path)
-    if (path.name.casefold()=='qwen3.5-9b-wikitext2-64k-bf16.logits' or
-            (path.suffix.casefold() in ('.logits','.bin') and path.stat().st_size>=147601497864)):
+    if (path.name.casefold()==HELD_OUT_NAME or
+            (not allow_large_selection_reference and path.suffix.casefold() in ('.logits','.bin')
+             and path.stat().st_size>=LARGE_REFERENCE_BYTES)):
         raise ValueError('large reference hashing forbidden in normal operation; use TrustedLargeReference or explicitly invoke audit-reference')
     with observe_phase('file_hash') as measured:
         if measured is not None:measured['path']=str(path.resolve())

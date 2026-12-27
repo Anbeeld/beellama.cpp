@@ -231,6 +231,47 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(_kl_evaluator(config,max_tokens=8).policy,manifest['policy'])
         with self.assertRaises(ValueError):_kl_evaluator(dict(config,source=self.models[1]),max_tokens=8)
 
+    def test_large_selection_session(self):
+        from types import SimpleNamespace
+        from tools.sinq.optimizer import kl
+        evaluator = self.evaluator('cpu')
+        reference,manifest = self.reference(evaluator)
+        executable = self.directory/('llama-perplexity.exe' if sys.platform=='win32' else 'llama-perplexity')
+        executable.write_bytes(self.executable.read_bytes())
+        sidecar = reference.with_suffix('.bin.json')
+        config = dict(source=self.models[0],selection=self.corpus,bin_dir=self.directory,
+                      execution=dict(evaluator.execution,devices=[],context=2,batch=2,microbatch=2,threads=1),
+                      limits=dict(timeout_seconds=10),reference=dict(file=reference,manifest=sidecar))
+        # Store the actual native header and IDs, simulate only the probability payload size.
+        manifest['alignment'].update(vocabulary=248320,tokens=[1]*297194)
+        reference.write_bytes(struct.pack('<8sIIQ',b'_logitF1',2,248320,297194)+b'\x01\0\0\0'*297194)
+        manifest['reference_sha256'] = file_digest(reference)
+        sidecar.write_text(json.dumps(manifest))
+        stat = Path.stat
+        def simulated(path,*args,**kwargs):
+            info = stat(path,*args,**kwargs)
+            if path!=reference:
+                return info
+            return SimpleNamespace(st_size=147601497864,st_mode=info.st_mode,st_dev=info.st_dev,st_ino=info.st_ino,
+                                   st_mtime_ns=info.st_mtime_ns,st_ctime_ns=info.st_ctime_ns)
+        with patch.object(Path,'stat',simulated), patch.object(kl,'file_digest',wraps=file_digest) as hashes, \
+             patch.object(kl,'score_rows',return_value=dict(score=.2)):
+            with self.assertRaisesRegex(ValueError,'TrustedLargeReference'):
+                file_digest(reference)
+            with self.assertRaisesRegex(ValueError,'TrustedLargeReference'):
+                evaluator.evaluate(self.models[1],self.corpus,reference)
+            hashes.assert_not_called()
+            oracle = kl._kl_evaluator(config,max_tokens=297194)
+            for model in self.models[1:]:
+                self.assertEqual(oracle.evaluate(model,self.corpus,reference),.2)
+            self.assertEqual(sum(Path(c.args[0])==reference for c in hashes.call_args_list),1)
+            with reference.open('r+b') as stream:
+                stream.seek(24)
+                stream.write(b'\x02')
+            with self.assertRaises(ValueError):
+                oracle.evaluate(self.models[1],self.corpus,reference)
+            self.assertEqual(len(self.evaluations),2)
+
     def test_prepared_device_exception(self):
         origin=self.evaluator().policy
         self.gpu_uuid='GPU-aaaaaaaa-204c-4054-14a8-5b97ae4f16fd'

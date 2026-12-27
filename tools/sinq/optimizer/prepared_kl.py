@@ -89,9 +89,11 @@ class PreparedGroupwiseEvaluator:
             self.prepared=prepared;self.store=store
             self.output=Path(output)
             self.output.mkdir(parents=True,exist_ok=False)
-            # The small selection reference is freshly authenticated, once per
-            # guarded session. No final-test distribution is accepted here.
-            self.inputs.fingerprint(self.reference)
+            if self.oracle.selection_reference is None:
+                self.inputs.fingerprint(self.reference)
+            elif self.oracle.selection_reference.guard is None:
+                from .trusted_reference import GuardedFile
+                self.stack.enter_context(GuardedFile(self.reference))
             self.inputs.fingerprint(self.sidecar)
             self.inputs.fingerprint(self.corpus)
             self.inputs.fingerprint(self.executable)
@@ -104,7 +106,9 @@ class PreparedGroupwiseEvaluator:
             self.header=_header(self.reference,self.oracle.max_tokens)
             self.total=validate_reference_evidence(self.manifest,policy=self.reference_policy,header=self.header,
                 source_sha256=prepared.manifest['source_sha256'],tokenizer=_model_identity(prepared.source,reference=True,reader=prepared.reader))
-            if (self.inputs.fingerprint(self.reference)!=self.manifest['reference_sha256']
+            reference_hash = (self.inputs.fingerprint(self.reference) if self.oracle.selection_reference is None
+                              else self.oracle.reference_digest(self.reference,self.manifest))
+            if (reference_hash!=self.manifest['reference_sha256']
                     or self.inputs.fingerprint(self.corpus)!=self.manifest['corpus_sha256']):
                 raise ValueError('prepared reference policy/content mismatch')
             self.active=dict(assignment)

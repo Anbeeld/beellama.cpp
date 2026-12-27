@@ -9,7 +9,7 @@ from .generate import (_fingerprint, _importance, _runtime_fingerprint, encode_b
                        preflight, provenance, source_identity)
 from .kl import remaining_timeout
 from .provenance import candidate_for
-from .resources import atomic_write, canonical_json, digest
+from .resources import portable_relpath, atomic_write, canonical_json, digest
 from .run_state import implementation_fingerprint, open_run, selection_lock
 from .schemas import parameters, read_json
 
@@ -224,11 +224,11 @@ def _run_generation(config,resume,proposals,verified_inputs=None):
                 registry.complete(name,list(specs.values()),encode)
 
         snapshot = registry.snapshot(locks)
-        run = dict(schema_version=3,source_gguf=os.path.relpath(config['source'],output),
+        run = dict(schema_version=3,source_gguf=portable_relpath(config['source'],output),
                    source_sha256=baseline['source_sha256'],recipe_sha256=baseline['recipe_sha256'],
                    imatrix_sha256=baseline['imatrix_sha256'],producer=producer,cache='cache',
                    generation_identity_sha256=identity['checksum'],tensors=snapshot,registry_sha256=digest(snapshot),
-                   inventory=inventory,stock_baseline=dict(manifest=os.path.relpath(config['stock_baseline_manifest'],output),
+                   inventory=inventory,stock_baseline=dict(manifest=portable_relpath(config['stock_baseline_manifest'],output),
                    manifest_sha256=identity['bindings']['stock_baseline_manifest'],baseline_sha256=baseline['baseline_sha256'],
                    recipe_sha256=baseline['recipe_sha256']))
         assignments = []

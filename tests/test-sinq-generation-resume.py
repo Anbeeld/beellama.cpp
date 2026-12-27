@@ -40,6 +40,13 @@ class Resume(unittest.TestCase):
             self.imatrix.write_bytes(b'changed')
             generate(self.config,self.proposals,resume=self.output)
 
+    def test_cross_drive_snapshot_resume(self):
+        with patch('os.path.relpath',side_effect=ValueError('different drives')):
+            first = generate(self.config,self.proposals)
+            self.assertEqual(first['source_gguf'],str(Path(self.config['source']).resolve()))
+            self.assertEqual(first['stock_baseline']['manifest'],self.config['stock_baseline_manifest'])
+            self.assertEqual(first,generate(self.config,self.proposals,resume=self.output))
+
     def test_descriptor_before_completion_and_cache_ownership(self):
         with patch.object(generation_state.Registry,'publish',side_effect=InterruptedError):
             with self.assertRaises(InterruptedError):

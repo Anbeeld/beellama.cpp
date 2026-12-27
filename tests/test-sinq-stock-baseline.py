@@ -1,6 +1,7 @@
 import sys, tempfile, unittest, importlib.util, os, subprocess
 from pathlib import Path
 import numpy as np
+from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/'gguf-py')]
 import gguf
@@ -20,6 +21,33 @@ class BaselineTest(unittest.TestCase):
                 lock_baseline(source,stock,{'output.weight':'f32','norm':'F32'},d/'lock.json',quantizer=Path(sys.executable),native_validate=lambda p:None)
             with self.assertRaisesRegex(ValueError,'allocation'):
                 lock_baseline(source,stock,{'output.weight':'Q8_0','norm':'F32'},d/'lock.json',quantizer=Path(sys.executable),native_validate=lambda p:None)
+    def test_cross_drive_baseline(self):
+        from shutil import copyfile
+        from tools.sinq.optimizer.resources import portable_relpath
+        with tempfile.TemporaryDirectory() as directory:
+            d=Path(directory).resolve()
+            source,stock,lock=d/'source.gguf',d/'stock.gguf',d/'lock.json'
+            self.fixture(source)
+            copyfile(source,stock)
+            self.assertEqual(portable_relpath(stock,d),'stock.gguf')
+            with patch('os.path.relpath',side_effect=ValueError('different drives')), \
+                 patch('tools.sinq.optimizer.baseline._run',side_effect=lambda cmd,out,**kw:copyfile(stock,out)):
+                manifest=lock_baseline(source,stock,{'output.weight':'F32','norm':'F32'},lock,
+                                       quantizer=Path(sys.executable),native_validate=lambda p:None)
+                self.assertEqual(manifest['baseline_path'],str(stock))
+                self.assertEqual(load_baseline(lock,source),(manifest,stock))
+                import json
+                from tools.sinq.optimizer.resources import digest
+                invalid = dict(manifest,baseline_path=str(d/'subdir'/'..'/'stock.gguf'))
+                invalid.pop('checksum')
+                invalid['checksum'] = digest(invalid)
+                bad = d/'bad.json'
+                bad.write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(ValueError,'canonical'):
+                    load_baseline(bad,source)
+            with self.assertRaisesRegex(ValueError,'relative'):
+                load_baseline(lock,source)
+
     def test_resource_bounds_before_native_work(self):
         with tempfile.TemporaryDirectory() as directory:
             d=Path(directory);source=d/'source.gguf';stock=d/'stock.gguf';self.fixture(source);self.fixture(stock)
