@@ -103,8 +103,9 @@ class LadderTests(unittest.TestCase):
                     self.cache[key] = (table or {}).get(t.label,1.)
                 values.append(self.cache[key])
             return values
+        confirmed = {key:score for (key,limit),score in self.cache.items() if limit==0}
         return ladder(self.inventory,'run',tier,generate,evaluate,admit,
-                      lambda:2 if tier=='quick' else 4)
+                      lambda:2 if tier=='quick' else 4,confirmed)
 
     def test_tiers_order_masks_and_ties(self):
         for tier,count,screens in [('quick',2,2),('standard',4,8),('thorough',6,26)]:
@@ -126,6 +127,32 @@ class LadderTests(unittest.TestCase):
                 self.assertEqual(self.waves,[['G1','G2'],['G3','G4'],['G5','G6']])
                 self.assertEqual([i for b in report['bands'] for i in range(b['start'],b['end'])],list(range(16)))
                 self.assertTrue(all(b['parent']=='G3' for b in report['bands']))
+
+    def test_iq3_xxs_warm_mixed_finalist_replacement(self):
+        for detail in self.inventory.values():
+            detail.update(qtype='IQ3_XXS')
+        scores = {'G1':.15,'G2':.17,'G4':.16,'depth_AB':.14,'band_3_G4':.13}
+        full = {'G1':.15004839,'depth_AB':.14982311,'band_3_G4':.151}
+        quick,_ = self.search('quick',scores,full)
+        standard,_ = self.search('standard',scores,full)
+        self.assertEqual((quick.label,standard.label),('G1','depth_AB'))
+        before = len(self.trials)
+        thorough,report = self.search('thorough',scores,full)
+        self.assertEqual([t.label for limit,t in self.trials[before:] if not limit],['band_3_G4'])
+        self.assertEqual(thorough,standard)
+        self.assertEqual(report['confirmations'][0],dict(label='depth_AB',score=full['depth_AB'],
+                                                       state_id=standard.state.state_id))
+        self.assertLessEqual(full[thorough.label],full[standard.label])
+        self.assertLessEqual(full[standard.label],full[quick.label])
+
+    def test_new_global_narrows_confirmed_mix_margin(self):
+        scores = {'depth_AB':.7,'band_0_G2':.65,'G5':.8}
+        full = {'depth_AB':.998,'G5':.9985}
+        standard,_ = self.search('standard',scores,full)
+        thorough,report = self.search('thorough',scores,full)
+        self.assertEqual(report['confirmations'][1]['label'],'G5')
+        self.assertEqual(standard.label,'depth_AB')
+        self.assertEqual(thorough,standard)
 
     def test_single_donor_reserve(self):
         budget = Budget('55s',0,10,lambda:0)

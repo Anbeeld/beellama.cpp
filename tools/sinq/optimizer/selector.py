@@ -84,7 +84,7 @@ class Trial:
         return scores[self.state.state_id], self.ordinal, self.state.state_id
 
 
-def ladder(inventory, provenance, tier, generate, evaluate, admit, slots):
+def ladder(inventory, provenance, tier, generate, evaluate, admit, slots, confirmed=None):
     """Replay decisions in proposal order. Only new globals can invoke generate."""
     maps, substitutions = priors(inventory)
     last = CAPS.get(tier, 5)
@@ -197,15 +197,26 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots):
     eligible = [m for m in mixes if m not in globals_ and beats(rank(m)[0], rank(globals_[0])[0])]
     if eligible and capacity >= 4:
         finalists.append(min(eligible, key=rank))
-    full = {}
-    for trial, score in zip(finalists, evaluate(finalists, 0), strict=True):
+    full = dict(confirmed or {})
+    pending = [x for x in finalists if x.state.state_id not in full]
+    if pending:
+        full.update(zip((x.state.state_id for x in pending), evaluate(pending, 0), strict=True))
+
+    # Replay the margin at confirmation time. A later global can narrow a
+    # winning mix's margin without actually improving on its full score.
+    best_global = math.inf
+    candidates = []
+    for state_id, score in full.items():
         if not math.isfinite(score) or score < 0:
             raise ValueError('invalid confirmation score')
-        full[trial.state.state_id] = score
-    ranked = sorted(finalists, key=lambda x: x.rank(full))
-    winner = next(x for x in ranked if x in globals_)
-    if ranked[0] not in globals_ and beats(ranked[0].rank(full)[0], winner.rank(full)[0]):
-        winner = ranked[0]
+        trial = seen[state_id]
+        if trial in globals_:
+            best_global = min(best_global, score)
+        elif not beats(score, best_global):
+            continue
+        candidates.append(trial)
+    winner = min(candidates, key=lambda x: x.rank(full))
+    ranked = sorted((seen[k] for k in full), key=lambda x: x.rank(full))
     return winner, dict(stop_reason=stop, skipped=skipped, substitutions=substitutions,
                         bands=decisions, plateau_count=stale, reserved_slots=capacity,
                         global_ranking=[x.label for x in globals_],

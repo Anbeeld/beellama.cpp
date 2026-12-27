@@ -681,8 +681,10 @@ class Run:
 
         with ExitStack() as stack:
             self.qualify(stack)
+            confirmed = {x['state_id']:x['score'] for x in self.ledger
+                         if x['ctx_limit']==0 and x['label']!='stock'}
             winner,report = ladder(self.inventory,self.run['checksum'],self.budget,self.generate,
-                                   self.evaluate,admit,lambda:self.timer.slots)
+                                   self.evaluate,admit,lambda:self.timer.slots,confirmed)
             if self.pool:
                 self.errors.extend(self.pool.failures)
             with self.timer.measure('shutdown'):
