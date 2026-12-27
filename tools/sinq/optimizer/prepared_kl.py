@@ -23,6 +23,7 @@ from uuid import uuid4
 from .kl import remaining_timeout, score_rows, verify_reference_policy
 from .provenance import candidate_for
 from .schemas import read_json
+from .selector import SCREEN, State
 
 
 def wire(message):
@@ -281,6 +282,10 @@ class PreparedGroupwiseEvaluator:
         self.close()
 
 
+class DivergentPeerError(RuntimeError):
+    pass
+
+
 class PreparedEvaluatorPool:
     """Only the coordinator builds deltas, handles retries, and commits evidence."""
 
@@ -296,7 +301,28 @@ class PreparedEvaluatorPool:
 
     def _worker(self, index):
         if self.workers[index] is None:
-            self.workers[index] = self.start(index)
+            if not index:
+                self.workers[index] = self.start(index)
+                return self.workers[index]
+            origin_worker = self._worker(0)
+            worker = self.start(index)
+            try:
+                stock = State.create(worker.active,'stock')
+                try:
+                    origin = origin_worker.score(origin_worker.request(stock,SCREEN))
+                except (ValueError,RuntimeError,OSError,subprocess.SubprocessError) as error:
+                    self._invalidate(0,error)
+                    raise
+                peer = worker.score(worker.request(stock,SCREEN))
+                fields = ('score','scored_predictions','rows_sha256')
+                if any(origin[k]!=peer[k] for k in fields):
+                    raise DivergentPeerError('divergent peer screen')
+                worker.equivalence_probe = dict(origin=origin['gpu'],peer=peer['gpu'],
+                                                **{k:peer[k] for k in fields})
+            except BaseException:
+                worker.close()
+                raise
+            self.workers[index] = worker
         return self.workers[index]
 
     def _invalidate(self, index, error):
@@ -315,11 +341,15 @@ class PreparedEvaluatorPool:
             failed = {}
             with ThreadPoolExecutor(max_workers=len(pending)) as executor:
                 tasks = {}
-                for index,state in pending.items():
+                # Peer startup may reset the origin to stock. Build its candidate delta last.
+                for index in sorted(pending,key=lambda i:i==0):
+                    state = pending[index]
                     try:
                         worker = self._worker(index)
                         request = worker.request(state,limit)
                         tasks[executor.submit(copy_context().run,worker.score,request)] = index
+                    except DivergentPeerError:
+                        raise
                     except (RuntimeError,OSError,subprocess.SubprocessError) as error:
                         self._invalidate(index,error)
                         if attempt:
@@ -329,6 +359,8 @@ class PreparedEvaluatorPool:
                     index = tasks[future]
                     try:
                         results[index] = future.result()
+                        if index:
+                            results[index] = dict(results[index],equivalence_probe=self.workers[index].equivalence_probe)
                         self.completions.append(states[index].state_id)
                     except (ValueError,RuntimeError,OSError,subprocess.SubprocessError) as error:
                         self._invalidate(index,error)
@@ -345,16 +377,7 @@ class PreparedEvaluatorPool:
     def evaluate(self, states, ctx_limit):
         size = len(self.workers) if ctx_limit else 1
         for offset in range(0,len(states),size):
-            wave = states[offset:offset+size]
-            results = self._wave(wave,ctx_limit)
-            for index,(state,result) in enumerate(zip(wave,results)):
-                if index:
-                    # Equal hardware alone does not establish numerical parity.
-                    origin, = self._wave([state],ctx_limit)
-                    if any(origin[k]!=result[k] for k in ('score','rows_sha256')):
-                        raise RuntimeError('divergent peer screen')
-                    result = dict(origin,peer=result)
-                yield result
+            yield from self._wave(states[offset:offset+size],ctx_limit)
 
     def close(self):
         with ExitStack() as stack:

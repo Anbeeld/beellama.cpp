@@ -22,7 +22,7 @@ from .kl import reference_bytes, _kl_evaluator, remaining_timeout, resolve_cuda_
 from .model_audit import audit_assembled_model
 from .native_codec import _validator, resolve_plan
 from .prepared import PreparedAssembly
-from .prepared_kl import PreparedEvaluatorPool, PreparedGroupwiseEvaluator
+from .prepared_kl import DivergentPeerError, PreparedEvaluatorPool, PreparedGroupwiseEvaluator
 from .provenance import candidate_for
 from .resources import io_deadline, atomic_write, canonical_json, digest, file_digest
 from .run_state import selection_identity, selection_lock
@@ -77,11 +77,11 @@ class Budget:
         tail = self.upper('publish') + shutdown + slots*self.upper('full')
         return (self.deadline-self.clock())/1e9 >= batch+tail
 
-    def admit(self, label, rung, count):
+    def admit(self, label, rung, count, *, generated=0):
         if self.deadline is None:
             return True
         mixed = rung in (2,4)
-        batch = count*self.upper('screen') + (0 if mixed else self.upper('generate'))
+        batch = count*self.upper('screen') + (0 if mixed else (count-generated)*self.upper('generate'))
         if not self.fits(batch,self.slots):
             return False
         target = 4 if mixed else min(3,int(label[1:]))
@@ -354,11 +354,7 @@ class Run:
             for item in self.ledger:
                 execution = item['execution']
                 self.verify_rows(execution,item['ctx_limit'])
-                if 'peer' in execution:
-                    self.verify_rows(execution['peer'],item['ctx_limit'])
-                    if execution['peer']['rows_sha256']!=execution['rows_sha256']:
-                        raise ValueError('cross-device evidence mismatch')
-                if (execution['gpu']!=self.oracle.gpu or item['score']!=execution['score']
+                if (item['score']!=execution['score']
                         or item['id']!=self.key(item['state_id'],item['ctx_limit'])):
                     raise ValueError('score evidence changed')
         for directory in sorted(self.root.glob('result-*')):
@@ -367,10 +363,23 @@ class Run:
                     or result['stock']!=self.lock or result['stock_full_kld']!=self.ledger[0]['score']):
                 raise ValueError('inconsistent result checkpoint')
             parity = read_json(directory/'final-selection-parity.json',max_bytes=self.limit)
+            self.verify_device(parity['confirmation'],0)
             self.verify_rows(parity['canonical'],0)
             self.completed.append(result)
 
+    def verify_device(self, execution, limit):
+        if execution['ctx_limit']!=limit:
+            raise ValueError('score limit changed')
+        if execution['gpu']==self.oracle.gpu:
+            return
+        probe = execution.get('equivalence_probe')
+        if (limit<=0 or execution['gpu'] not in self.devices[1:] or not isinstance(probe,dict)
+                or probe.get('origin')!=self.oracle.gpu or probe.get('peer')!=execution['gpu']
+                or not {'score','scored_predictions','rows_sha256'}<=probe.keys()):
+            raise ValueError('unqualified score device')
+
     def verify_rows(self, execution, limit):
+        self.verify_device(execution,limit)
         rows = Path(execution['token_output'])
         if not rows.resolve().is_relative_to(self.root) or rows.is_symlink() or rows.stat().st_nlink!=1:
             raise ValueError('foreign score rows')
@@ -379,6 +388,7 @@ class Run:
             raise ValueError('score rows changed')
 
     def buffer_peer(self,state,limit,execution):
+        self.verify_device(execution,limit)
         key = self.key(state.state_id,limit)
         self.buffered[key] = dict(state_id=state.state_id,execution=execution)
         self.checkpoint()
@@ -497,13 +507,10 @@ class Run:
                 if worker:
                     worker.run,worker.store = self.snapshot,self.store
             try:
-                if any(self.key(t.state.state_id,limit) in self.buffered for t in trials):
-                    # Revalidate interrupted peer work on the origin before promotion.
-                    for t in trials:
-                        yield from self.pool.evaluate([t.state],limit)
-                else:
-                    yield from self.pool.evaluate([t.state for t in trials],limit)
+                yield from self.pool.evaluate([t.state for t in trials],limit)
                 return
+            except DivergentPeerError:
+                raise
             except (OSError,RuntimeError,subprocess.SubprocessError,ValueError) as error:
                 if isinstance(error,ValueError) and not any(word in str(error) for word in (
                         'prepared message','mutable inventory','prepared execution','cross-device')):
@@ -529,17 +536,17 @@ class Run:
 
     def commit(self,label,rung,ordinal,state_id,assignment,execution):
         limit = execution['ctx_limit']
+        self.verify_device(execution,limit)
         key = self.key(state_id,limit)
-        peer = self.buffered.pop(key,None)
-        if peer is not None:
-            if peer['execution']['rows_sha256']!=execution['rows_sha256']:
-                raise ValueError('divergent buffered peer result')
-            execution = dict(execution,peer=peer['execution'])
+        peer = self.buffered.get(key)
+        if peer is not None and peer['execution']['rows_sha256']!=execution['rows_sha256']:
+            raise ValueError('divergent buffered peer result')
         record = dict(label=label,rung=rung,ordinal=ordinal,state_id=state_id,assignment=assignment,
                       ctx_limit=limit,score=execution['score'],execution=execution,id=key)
         if assignment:
             for name,candidate in assignment.items():
                 candidate_for(self.snapshot,self.store,name,candidate)
+        self.buffered.pop(key,None)
         self.ledger.append(record)
         self.records[key] = record
         self.checkpoint()
@@ -551,10 +558,18 @@ class Run:
                 for t in pending:
                     for n,k in t.state.assignment:
                         candidate_for(self.snapshot,self.store,n,k)
-                stream = self.dispatch(pending,limit)
+                # Freeze the replay set before live workers buffer out-of-order results.
+                replay = dict(self.buffered)
+                stream = self.dispatch([t for t in pending if self.key(t.state.state_id,limit) not in replay],limit)
                 for trial in pending:
-                    with self.timer.measure('screen' if limit else 'full'):
-                        execution = next(stream)
+                    key = self.key(trial.state.state_id,limit)
+                    if key in replay:
+                        execution = replay[key]['execution']
+                    else:
+                        with self.timer.measure('screen' if limit else 'full'):
+                            execution = next(stream)
+                    if execution['ctx_limit']!=limit:
+                        raise ValueError('score limit changed')
                     self.commit(trial.label,trial.rung,trial.ordinal,trial.state.state_id,
                                 dict(trial.state.assignment),execution)
                 if next(stream,None) is not None:
@@ -643,8 +658,20 @@ class Run:
                 raise ValueError('missing full stock evidence')
         self.checkpoint()
         committed = {x['label'] for x in self.ledger if x['ctx_limit']==SCREEN}
+        if self.buffered:
+            for label,entry in self.generated.items():
+                state = State.create(entry['assignment'],self.run['checksum'])
+                if self.key(state.state_id,SCREEN) in self.buffered:
+                    committed.add(label)
 
         def admit(label,rung,count):
+            if self.timer.deadline and rung in (1,3,5):
+                end = int(label[1:])
+                labels = [f'G{i}' for i in range(end-count+1,end+1)]
+                pending = [k for k in labels if k not in committed]
+                if pending:
+                    return self.timer.admit(label,rung,len(pending),
+                                            generated=sum(k in self.generated for k in pending))
             if label in committed:
                 # Restore the actual reserve of a partial duration prefix.
                 if self.timer.deadline and not self.timer.fits(0,self.timer.slots):

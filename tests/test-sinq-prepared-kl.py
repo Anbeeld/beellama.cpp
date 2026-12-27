@@ -4,11 +4,16 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/'gguf-py')]
 from tools.sinq.optimizer.prepared_kl import PreparedEvaluatorPool, wire, attest, PreparedGroupwiseEvaluator, validate_reference_evidence
 
 from tools.sinq.optimizer.kl import score_rows
+from tools.sinq.optimizer.selector import SCREEN, State, Trial
+from tools.sinq.optimizer.selection import Run
 
 
 def token_metrics(path,tokens,context):
@@ -74,7 +79,6 @@ class PreparedKLTests(unittest.TestCase):
             attest(log.replace('01:00','02:00'),gpu,3)
 
     def test_malformed_score_never_commits(self):
-        from unittest.mock import Mock
         from tools.sinq.optimizer.prepared_kl import PreparedGroupwiseEvaluator
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -98,24 +102,24 @@ class PreparedKLTests(unittest.TestCase):
 
     def test_order_retry_and_reap(self):
         import threading
-        from types import SimpleNamespace
         event = threading.Event()
         started,closed = [],[]
         class Worker:
             def __init__(self,i):
                 self.i = i
+                self.active = {'tensor':'stock'}
                 started.append(i)
             def request(self,state,n):
-                return state.state_id
+                return 'stock' if hasattr(state,'assignment') else state.state_id
             def score(self,key):
-                if self.i==1:
+                if self.i==1 and key=='b':
                     event.set()
                 elif key=='a':
                     if started.count(0)==1:
                         raise TimeoutError('timeout')
                     if not event.wait(5):
                         raise AssertionError
-                return dict(score=1,rows_sha256=key)
+                return dict(score=1,rows_sha256=key,scored_predictions=1,gpu=self.i)
             def close(self):
                 closed.append(self.i)
         pool = PreparedEvaluatorPool(2,Worker)
@@ -126,6 +130,91 @@ class PreparedKLTests(unittest.TestCase):
         pool.close()
         self.assertCountEqual(started,closed)
 
+    def test_probe_once_per_live_peer_and_origin_only_full(self):
+        calls = [[],[]]
+        class Worker:
+            def __init__(self,i):
+                self.i = i
+                self.active = {'tensor':'stock'}
+            def request(self,state,limit):
+                return dict(state.assignment)['tensor'],limit
+            def score(self,request):
+                calls[self.i].append(request)
+                key,limit = request
+                if key=='d' and calls[1].count(request)==1:
+                    raise TimeoutError
+                self.active = {'tensor':key}
+                return dict(score=1,scored_predictions=2,rows_sha256=key,gpu=self.i)
+            def close(self):
+                pass
+        pool = PreparedEvaluatorPool(2,Worker)
+        self.addCleanup(pool.close)
+        states = [State.create({'tensor':k},'test') for k in 'abcdef']
+        rows = list(pool.evaluate(states,SCREEN))
+        self.assertEqual([r['gpu'] for r in rows],[0,1]*3)
+        self.assertEqual([r['rows_sha256'] for r in rows],list('abcdef'))
+        self.assertEqual(calls[0],[(k,SCREEN) for k in ['stock','a','c','stock','e']])
+        self.assertEqual(calls[1],[(k,SCREEN) for k in ['stock','b','d','stock','d','f']])
+        self.assertEqual([r['gpu'] for r in pool.evaluate(states[:2],0)],[0,0])
+        self.assertEqual(calls[0][-2:],[('a',0),('b',0)])
+
+    def test_divergent_probe_closes_peer_before_screening(self):
+        metrics = dict(score=1,scored_predictions=2,rows_sha256='stock')
+        for field,bad in [('score',2),('scored_predictions',3),('rows_sha256','other')]:
+            workers = [Mock(active={'tensor':'stock'}) for _ in range(2)]
+            workers[0].score.return_value = metrics
+            workers[1].score.return_value = dict(metrics,**{field:bad})
+            pool = PreparedEvaluatorPool(2,workers.__getitem__)
+            with self.subTest(field=field),self.assertRaisesRegex(RuntimeError,'divergent peer screen'):
+                list(pool.evaluate([State.create({'tensor':k},'test') for k in 'ab'],SCREEN))
+            self.assertIsNone(pool.workers[1])
+            workers[1].close.assert_called_once()
+            workers[0].score.assert_called_once()
+            pool.close()
+
+    def test_peer_checkpoint_replay_and_full_origin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = dict(bin_dir=tmp,execution=dict(threads=1),
+                          limits=dict(timeout_seconds=10,max_output_bytes=1<<20))
+            def reopen():
+                run = Run(config,root,'quick',0)
+                run.devices = [dict(index=i) for i in range(2)]
+                run.oracle = SimpleNamespace(gpu=run.devices[0],policy={'gpu':run.devices[0]})
+                run.run = dict(checksum='run')
+                run.manifest = dict(corpus_sha256='corpus')
+                run.header = dict(tokens=[1,2],context=8,vocabulary=8)
+                run.restore()
+                run.records = {r['id']:r for r in run.ledger}
+                return run
+            run = reopen()
+            path = self.output(root,[[0,0,2,.1,3,4,1,2]])
+            metrics = score_rows(path,run.header,SCREEN)
+            origin,peer = run.devices
+            probe = dict(origin=origin,peer=peer,score=.2,scored_predictions=1,rows_sha256='stock')
+            execution = dict(metrics,token_output=str(path),gpu=peer,equivalence_probe=probe)
+            trial = Trial('G2',1,2,State.create({'tensor':'G2'},'run'))
+            run.buffer_peer(trial.state,SCREEN,execution)
+            run = reopen()
+            run.cache = nullcontext
+            run.dispatch = Mock(return_value=iter(()))
+            with patch('tools.sinq.optimizer.selection.candidate_for'):
+                self.assertEqual(run.evaluate([trial],SCREEN),[.1])
+            run.dispatch.assert_called_once_with([],SCREEN)
+            run = reopen()
+            self.assertFalse(run.buffered)
+            self.assertEqual(run.records[run.key(trial.state.state_id,SCREEN)]['execution'],execution)
+            full = dict(execution,**score_rows(path,run.header,0))
+            for bad in (full,dict(execution,gpu={'index':2}),dict(execution,equivalence_probe=None)):
+                with self.assertRaisesRegex(ValueError,'unqualified'):
+                    run.commit('G2',1,2,trial.state.state_id,{},bad)
+            run.commit('G2',1,2,trial.state.state_id,{},dict(full,gpu=origin))
+            run = reopen()
+            run.ledger[-1]['execution']['gpu'] = peer
+            run.checkpoint()
+            with self.assertRaisesRegex(ValueError,'unqualified'):
+                reopen()
+
 
 def physical(binaries):
     import os
@@ -133,8 +222,7 @@ def physical(binaries):
     import time
     from contextlib import ExitStack
     from importlib import import_module
-    from tools.sinq.optimizer.selection import Run
-    from tools.sinq.optimizer.selector import State, priors
+    from tools.sinq.optimizer.selector import priors
     from tools.sinq.optimizer.schemas import load_config
     from tools.sinq.optimizer.run_state import selection_lock
 
@@ -180,11 +268,12 @@ def physical(binaries):
         parallel = list(pool.evaluate(states,8))
         workers[0].score,workers[1].score = first,second
         assert pool.completions[:2]==[s.state_id for s in states[::-1]]
-        assert parallel[1]['peer']['gpu']==run.devices[1]
+        assert parallel[1]['gpu']==run.devices[1] and parallel[1]['equivalence_probe']
+        assert workers[0].active==dict(states[0].assignment)
         assert not pool.failures
         origin = workers[0]
         full = list(pool.evaluate(states[:1],0))[0]
-        assert full['scored_predictions']==42
+        assert full['scored_predictions']==42 and full['gpu']==run.devices[0]
         serial = [list(pool.evaluate([s],8))[0] for s in states]
         assert processes[0] is origin.proc
         def ordered(rows):

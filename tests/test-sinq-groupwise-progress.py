@@ -82,13 +82,16 @@ class LadderTests(unittest.TestCase):
                           block_kind='full_attention' if i%2 else 'recurrent_ssm')
                           for i in range(16) for role in ('ffn','attn')}
         self.generated,self.trials,self.cache = [],[],{}
+        self.waves = []
 
-    def search(self,tier,scores=None,full=None,interrupt=None):
+    def search(self,tier,scores=None,full=None,interrupt=None,admit=lambda *_:True):
         def generate(label,spec):
             self.generated.append(label)
             return {n:label for n in spec}
 
         def evaluate(batch,limit):
+            if limit and batch[0].label.startswith('G'):
+                self.waves.append([t.label for t in batch])
             values = []
             for t in batch:
                 key = t.state.state_id,limit
@@ -100,7 +103,7 @@ class LadderTests(unittest.TestCase):
                     self.cache[key] = (table or {}).get(t.label,1.)
                 values.append(self.cache[key])
             return values
-        return ladder(self.inventory,'run',tier,generate,evaluate,lambda *_:True,
+        return ladder(self.inventory,'run',tier,generate,evaluate,admit,
                       lambda:2 if tier=='quick' else 4)
 
     def test_tiers_order_masks_and_ties(self):
@@ -120,8 +123,38 @@ class LadderTests(unittest.TestCase):
                         mask = i<8 if t.label.startswith('depth') else i%2==1
                         self.assertEqual(value,'G1' if mask==t.label.endswith('AB') else 'G2')
             if count==6:
+                self.assertEqual(self.waves,[['G1','G2'],['G3','G4'],['G5','G6']])
                 self.assertEqual([i for b in report['bands'] for i in range(b['start'],b['end'])],list(range(16)))
                 self.assertTrue(all(b['parent']=='G3' for b in report['bands']))
+
+    def test_single_donor_reserve(self):
+        budget = Budget('55s',0,10,lambda:0)
+        budget.bounds = dict(generate=10,screen=10,full=10,publish=10)
+        self.assertFalse(budget.admit('G2',1,2))
+        winner,report = self.search('quick',admit=budget.admit)
+        self.assertEqual((winner.label,report['stop_reason']),('G1','deadline reserve'))
+        self.assertEqual(self.generated,['G1'])
+        self.assertEqual(self.waves,[['G1']])
+        self.assertTrue(budget.admit('G2',1,2,generated=1))
+
+    def test_duplicate_global_ordinals(self):
+        maps,_ = priors(self.inventory)
+        maps[1] = maps[0]
+        maps[2] = maps[0]
+        with patch('tools.sinq.optimizer.selector.priors',return_value=(maps,[])):
+            _,report = self.search('standard')
+        self.assertEqual(self.waves,[['G1'],['G4']])
+        self.assertEqual([t.ordinal for n,t in self.trials if n],[1,4])
+        self.assertEqual([s['duplicate'] for s in report['skipped'] if 'duplicate' in s],['G1','G1'])
+
+    def test_interrupted_global_replay(self):
+        with self.assertRaises(InterruptedError):
+            self.search('quick',interrupt='G2')
+        resumed = self.search('quick')
+        ordered = self.trials
+        self.setUp()
+        self.assertEqual(self.search('quick'),resumed)
+        self.assertEqual(ordered,self.trials)
 
     def test_plateau_and_reversal(self):
         _,report = self.search('thorough')

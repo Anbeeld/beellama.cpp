@@ -61,6 +61,20 @@ def workflow(d,binaries):
         assert main(args)!=0
     assert not list(root.glob('result-*'))
     partial = json.loads((root/'progress.json').read_text())
+    assert list(partial['generated'])==['G1']
+    assert [r['label'] for r in partial['ledger']]==['stock']
+    commit = Run.commit
+    def interrupt_pair(run,label,*args):
+        commit(run,label,*args)
+        if label=='G1':
+            raise InterruptedError('between screens')
+    with patch.object(Run,'commit',interrupt_pair):
+        assert main(args)!=0
+    screened = json.loads((root/'progress.json').read_text())
+    assert screened['generated']['G1']==partial['generated']['G1']
+    assert list(screened['generated'])==['G1','G2']
+    assert screened['ledger'][:1]==partial['ledger']
+    partial = screened
     assert [r['label'] for r in partial['ledger']]==['stock','G1']
     assert main(args)==0
     config = load_config(path)

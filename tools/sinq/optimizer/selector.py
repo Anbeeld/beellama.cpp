@@ -122,6 +122,27 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots):
                 scores[trial.state.state_id] = score
         return resolved
 
+    def global_items(rung):
+        nonlocal ordinal, stop
+        items, pending = [], []
+        for index in (rung-1, rung):
+            label, spec = f'G{index+1}', maps[index]
+            original = proposals.setdefault(digest(spec),label)
+            items.append((label,spec,original))
+            if original == label:
+                pending.append(label)
+        while pending and not admit(pending[-1], rung, len(pending)):
+            stop = 'deadline reserve'
+            pending.pop()
+        for label,spec,original in items:
+            if original != label:
+                skipped.append(dict(label=label, duplicate=original))
+                ordinal += 1
+            elif label in pending:
+                yield label, generate(label,spec)
+            else:
+                break
+
     def mix(a, b, choose_a):
         other = dict(b.state.assignment)
         return {n: key if choose_a(inventory[n]) else other[n] for n,key in a.state.assignment}
@@ -129,20 +150,7 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots):
     for rung in range(1, last+1):
         before, count = min(scores.values(), default=math.inf), len(scores)
         if rung in (1,3,5):
-            for index in (rung-1, rung):
-                label, spec = f'G{index+1}', maps[index]
-                key = digest(spec)
-                if key in proposals:
-                    skipped.append(dict(label=label, duplicate=proposals[key]))
-                    ordinal += 1
-                    continue
-                if not admit(label, rung, 1):
-                    stop = 'deadline reserve'
-                    break
-                proposals[key] = label
-                assignment = generate(label, spec)
-                trial, = screen([(label, assignment)], rung)
-                globals_.append(trial)
+            globals_.extend(screen(global_items(rung), rung))
             globals_.sort(key=rank)
         elif len(globals_) < 2:
             skipped.append(dict(rung=rung, reason='insufficient donors'))
