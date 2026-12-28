@@ -26,7 +26,6 @@ class State:
 
 
 SCREEN = 8192
-CAPS = {'quick': 1, 'standard': 3, 'thorough': 5}
 PRIORS = {
     codec: row for codecs, row in (
         ('IQ2_XXS IQ2_XS IQ2_S Q2_K', ((32,.5),(16,1.),(16,.75),(32,.4),(16,.5),(64,.4))),
@@ -86,15 +85,14 @@ class Trial:
         return scores[self.state.state_id], self.ordinal, self.state.state_id
 
 
-def ladder(inventory, provenance, tier, generate, evaluate, admit, slots, confirmed=None):
+def ladder(inventory, provenance, budget, generate, evaluate, admit, slots, confirmed=None):
     """Replay decisions in proposal order. Only new globals can invoke generate."""
     maps, substitutions = priors(inventory)
-    last = CAPS.get(tier, 5)
     layers = 1 + max(d['layer'] for d in inventory.values() if d['block_kind'])
     globals_, mixes, skipped, decisions = [], [], [], []
     seen, scores, proposals = {}, {}, {}
     stale = ordinal = 0
-    stop = 'tier' if last < 5 else 'exhausted'
+    stop = 'exhausted'
 
     def rank(trial):
         return trial.rank(scores)
@@ -109,6 +107,9 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots, confir
                 skipped.append(dict(label=label, duplicate=seen[state.state_id].label))
                 resolved.append(seen[state.state_id])
                 continue
+            if rung in (2,4) and budget is not None and len(scores)+len(batch) >= budget:
+                stop = 'budget'
+                break
             if rung in (2,4) and not admit(label, rung, len(batch)+1):
                 stop = 'deadline reserve'
                 break
@@ -133,6 +134,11 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots, confir
             items.append((label,spec,original))
             if original == label:
                 pending.append(label)
+        if budget is not None:
+            remaining = budget - len(scores)
+            if len(pending) > remaining:
+                stop = 'budget'
+                pending = pending[:remaining]
         while pending and not admit(pending[-1], rung, len(pending)):
             stop = 'deadline reserve'
             pending.pop()
@@ -149,7 +155,7 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots, confir
         other = dict(b.state.assignment)
         return {n: key if choose_a(inventory[n]) else other[n] for n,key in a.state.assignment}
 
-    for rung in range(1, last+1):
+    for rung in range(1, 6):
         before, count = min(scores.values(), default=math.inf), len(scores)
         if rung in (1,3,5):
             globals_.extend(screen(global_items(rung), rung))
@@ -174,7 +180,7 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots, confir
                 items = [(f'band_{band}_{donor.label}', mix(donor,parent,
                           lambda d: lo <= d['layer'] < hi)) for donor in donors[1:]]
                 alternatives = screen(items, rung)
-                if stop == 'deadline reserve':
+                if stop == 'deadline reserve' or not alternatives:
                     break
                 best = min(alternatives, key=rank)
                 if beats(rank(best)[0], rank(parent)[0]):
@@ -182,7 +188,9 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots, confir
                     mixes.append(best)
                 decisions.append(dict(band=band, start=lo, end=hi, parent=parent.label,
                                       alternatives=[x.label for x in alternatives], accepted=current.label))
-        if stop == 'deadline reserve':
+                if stop == 'budget':
+                    break
+        if stop in ('deadline reserve', 'budget'):
             break
         if rung >= 3 and len(scores) > count:
             stale = 0 if beats(min(scores.values()), before) else stale+1
@@ -195,7 +203,7 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots, confir
             raise TimeoutError(INSUFFICIENT_BUDGET)
         raise ValueError('no screened conditioned global')
     capacity = slots()
-    finalists = globals_[:min(2 if last == 1 else 3, capacity)]
+    finalists = globals_[:min(3, capacity)]
     # Every mixed tensor comes from a generated global. A complete assignment
     # differing from every global therefore needs at least two donors.
     eligible = [m for m in mixes if m not in globals_ and beats(rank(m)[0], rank(globals_[0])[0])]

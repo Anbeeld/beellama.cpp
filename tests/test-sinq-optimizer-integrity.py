@@ -69,12 +69,19 @@ class RepairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'locked'):
             candidate_for(self.run,self.store,name,self.ids[name]['ordinary'])
 
+    def test_default_budget(self):
+        with patch.object(cli,'load_config'), patch('tools.sinq.optimizer.selection.select') as select, redirect_stdout(io.StringIO()):
+            select.return_value = dict(warning=None,winner='G1',winner_full_kld=1,stock_full_kld=1,
+                                       delta=0,stop_reason='budget',directory='run')
+            self.assertEqual(cli.main(['inputs','--output','run']),0)
+            self.assertEqual(select.call_args.args[2],'6')
+
     def test_strict_cli(self):
         from contextlib import redirect_stderr
-        for argv in (['generate','--config','foo'],['select','--budget','quick'],
-                     ['inputs','--out','run','--budget','quick'],
-                     ['inputs','--output','run','--budget','quick','--budget','quick'],
-                     ['inputs','--output','run','--budget','quick','--output','run']):
+        for argv in (['generate','--config','foo'],['select','--budget','6'],
+                     ['inputs','--out','run','--budget','6'],
+                     ['inputs','--output','run','--budget','6','--budget','8'],
+                     ['inputs','--output','run','--budget','6','--output','run']):
             with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
                 cli.main(argv)
 

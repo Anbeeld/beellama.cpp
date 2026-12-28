@@ -25,9 +25,9 @@ from .prepared import PreparedAssembly
 from .prepared_kl import DivergentPeerError, PreparedEvaluatorPool, PreparedGroupwiseEvaluator
 from .provenance import candidate_for
 from .resources import io_deadline, atomic_write, canonical_json, digest, file_digest
-from .run_state import selection_identity, selection_lock
+from .run_state import check_progress, selection_identity, selection_lock
 from .schemas import parse_budget, read_json
-from .selector import CAPS, INSUFFICIENT_BUDGET, PRIORS, SCREEN, State, direct_recipe, ladder
+from .selector import INSUFFICIENT_BUDGET, PRIORS, SCREEN, State, direct_recipe, ladder
 
 
 def teacher_tokens(config, timer, vocab):
@@ -52,10 +52,11 @@ def teacher_tokens(config, timer, vocab):
 
 class Budget:
     def __init__(self, value, start, timeout, clock=time.monotonic_ns):
-        self.tier = parse_budget(value)
+        kind, amount = parse_budget(value)
         self.start, self.clock, self.timeout = start, clock, timeout
-        self.deadline = start+self.tier if isinstance(self.tier,int) else None
-        self.slots = 1 if self.deadline else (2 if value=='quick' else 4)
+        self.deadline = start+amount if kind == 'duration' else None
+        self.count = amount if kind == 'count' else None
+        self.slots = 1 if self.count is None else (self.count if self.count <= 2 else 4)
         self.history, self.costs, self.bounds = [], [], {}
 
     def upper(self, kind):
@@ -331,10 +332,7 @@ class Run:
                 self.timer.slots = prior['slots']
             self.ledger,self.generated = prior['ledger'],prior['generated']
             self.buffered = prior['buffered']
-            cap = CAPS.get(self.budget,5)
-            if (any(x['rung']>cap for x in self.ledger)
-                    or any(int(k[1:])>cap+1 for k in self.generated)):
-                raise ValueError('budget smaller than committed progress')
+            check_progress(self.timer.count, self.ledger)
             if self.generated:
                 bank_identity = checked(self.bank/'run-identity.json',self.limit)
                 if bank_identity!=generation_identity(self.generation,None):
@@ -702,7 +700,7 @@ class Run:
             self.qualify(stack)
             confirmed = {x['state_id']:x['score'] for x in self.ledger
                          if x['ctx_limit']==0 and x['label']!='stock'}
-            winner,report = ladder(self.inventory,self.run['checksum'],self.budget,self.generate,
+            winner,report = ladder(self.inventory,self.run['checksum'],self.timer.count,self.generate,
                                    self.evaluate,admit,self.timer.capacity,confirmed)
             if self.pool:
                 self.errors.extend(self.pool.failures)

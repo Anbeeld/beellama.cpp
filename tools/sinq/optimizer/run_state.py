@@ -47,7 +47,7 @@ def checkpoint(identity, budget, attempt, snapshot, progress):
             snapshot['checksum']!=digest({k:v for k,v in snapshot.items() if k!='checksum'})):
         raise ValueError('candidate registry identity mismatch')
     body = dict(schema_version=CHECKPOINT_VERSION,run_identity_sha256=identity['checksum'],
-                budget=parse_budget(budget),attempt=attempt,registry_sha256=snapshot['registry_sha256'],
+                budget=list(parse_budget(budget)),attempt=attempt,registry_sha256=snapshot['registry_sha256'],
                 snapshot_sha256=snapshot['checksum'],progress=progress)
     body['checksum'] = digest(body)
     return body
@@ -63,10 +63,16 @@ def load_checkpoint(path,identity,snapshot,budget):
             or snapshot['checksum']!=digest({k:v for k,v in snapshot.items() if k!='checksum'})
             or snapshot['generation_identity_sha256']!=identity['generation_identity_sha256']):
         raise ValueError('selection checkpoint provenance mismatch')
-    caps = {'quick':1,'standard':3,'thorough':5}
-    if saved['progress']['committed_rung'] > caps.get(parse_budget(budget),5):
-        raise ValueError('budget smaller than committed progress')
+    kind, amount = parse_budget(budget)
+    if kind == 'count':
+        check_progress(amount, saved['progress']['ledger'])
     return saved
+
+
+def check_progress(count, ledger):
+    from .selector import SCREEN
+    if count is not None and count < sum(x['ctx_limit']==SCREEN and x['label']!='stock' for x in ledger):
+        raise ValueError('budget smaller than committed progress')
 
 
 def open_run(config,resume,identity,inputs,read_json):

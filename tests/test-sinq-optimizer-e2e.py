@@ -49,7 +49,7 @@ def fixture(d,binaries,cuda=False):
 def workflow(d,binaries):
     path = fixture(d,binaries)
     root = d/'run'
-    args = [str(path),'--output',str(root),'--budget','quick']
+    args = [str(path),'--output',str(root),'--budget','2']
     from unittest.mock import patch
     from tools.sinq.optimizer.selection import Run
     generate = Run.generate
@@ -78,14 +78,24 @@ def workflow(d,binaries):
     assert [r['label'] for r in partial['ledger']]==['stock','G1']
     assert main(args)==0
     config = load_config(path)
-    quick = select(config,root,'quick')
-    assert quick['ledger'][:2]==partial['ledger']
-    assert len(quick['ledger'])==5 and len(quick['global_ranking'])==2
-    first = Path(quick['directory'])/'selection.json'
+    initial = select(config,root,'2')
+    assert initial['ledger'][:2]==partial['ledger']
+    assert len(initial['ledger'])==5 and len(initial['global_ranking'])==2
+    first = Path(initial['directory'])/'selection.json'
     checksum = file_digest(first)
-    result = select(config,root,'standard')
-    assert result['ledger'][:5]==quick['ledger'] and len(result['global_ranking'])==4
-    assert result['directory']!=quick['directory'] and file_digest(first)==checksum
+    middle = select(config,root,'6')
+    assert middle['ledger'][:5]==initial['ledger'] and len(middle['global_ranking'])==4
+    assert select(config,root,'6')==middle
+    try:
+        select(config,root,'2')
+    except ValueError as error:
+        assert str(error)=='budget smaller than committed progress'
+    else:
+        raise AssertionError('smaller budget accepted')
+    result = select(config,root,'26')
+    assert result['ledger'][:len(middle['ledger'])]==middle['ledger']
+    assert result['winner_full_kld']<=middle['winner_full_kld']<=initial['winner_full_kld']
+    assert result['directory']!=initial['directory'] and file_digest(first)==checksum
     assert main(args)!=0
     directory = Path(result['directory'])
     assert len(list(directory.iterdir()))==5
@@ -105,11 +115,11 @@ def workflow(d,binaries):
     assert score==result['winner_full_kld']==parity['score']
     assert oracle.last_execution['rows_sha256']==parity['rows_sha256']
     assert parity['scored_predictions']==42
-    assert select(config,root,'standard')==result
+    assert select(config,root,'26')==result
     with model.open('r+b') as stream:
         stream.write(b'bad!')
     try:
-        select(config,root,'standard')
+        select(config,root,'26')
     except ValueError:
         pass
     else:

@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import time
 
-from .schemas import load_config, parse_budget
+from .schemas import DEFAULT_BUDGET, load_config, parse_budget
 
 
 class Once(argparse.Action):
@@ -19,12 +19,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('inputs', type=Path)
     parser.add_argument('--output', required=True, action=Once, type=Path)
-    parser.add_argument('--budget', required=True, action=Once)
+    parser.add_argument('--budget', default=None, action=Once, metavar='N|DURATION',
+                        help=f'unique candidates (default {DEFAULT_BUDGET}) or duration such as 30m')
     args = parser.parse_args(argv)
+    budget = DEFAULT_BUDGET if args.budget is None else args.budget
     try:
-        parse_budget(args.budget)
+        parse_budget(budget)
         from .selection import select
-        result = select(load_config(args.inputs), args.output, args.budget, start)
+        result = select(load_config(args.inputs), args.output, budget, start)
         if result['warning']:
             print(result['warning'], file=sys.stderr)
         print(f"{result['winner']} full KLD {result['winner_full_kld']!r}, "

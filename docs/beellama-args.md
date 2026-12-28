@@ -9,7 +9,15 @@ limits, and measurement guidance.
 
 See the [SINQ feature guide](sinq.md#quantizer-arguments) for all SINQ quantizer
 arguments, defaults and direct JSON controls. The [offline selector](sinq.md#offline-optimizer)
-takes `--budget quick|standard|thorough|<duration>` (for example, `15m`).
+accepts an optional `--budget [N|DURATION]` (default `6`). Any integer `N >= 1`
+limits unique candidate screens. Use `--budget 2` for globals G1 and G2 alone.
+The default adds four mixes without further quantization. Use `8` to add G3
+and G4 or `26` for the full ladder including per-band mixes and G5 and G6.
+The search can stop early on a plateau or exhaustion.
+
+For a wall-clock cap, use `--budget 30m`, `1h` or `2h`. The duration must
+cover control, confirmation and publication with time left for at least
+one donor and screen.
 Conditioned GGUFs require BeeLlama at inference.
 
 ## KVarN cache types and SWA overrides

@@ -5,6 +5,7 @@ import math
 import re
 from pathlib import Path
 
+DEFAULT_BUDGET = '6'
 NATIVE_QTYPES=frozenset(('Q2_K','Q3_K','Q4_K','Q5_K','Q4_0','Q4_1','IQ1_S','IQ1_M','IQ2_XXS','IQ2_XS','IQ2_S',
     'IQ3_XXS','IQ3_S','IQ4_XS','IQ4_NL','Q5_0','Q5_1','Q6_K','Q8_0'))
 
@@ -91,13 +92,18 @@ def _finite_float(text):
 
 
 def parse_budget(value):
-    """Return a tier name or a positive duration in nanoseconds."""
-    if value in ('quick', 'standard', 'thorough'):
-        return value
-    if not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]*[smh]', value):
-        raise ValueError('invalid budget')
-    ns = int(value[:-1]) * {'s': 1, 'm': 60, 'h': 3600}[value[-1]] * 10**9
-    return _integer(ns, 'budget nanoseconds')
+    """Return a candidate count or a duration in nanoseconds, tagged by kind."""
+    try:
+        if type(value) is int:
+            return 'count', _integer(value, 'budget')
+        if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]*[smh]?', value):
+            if value[-1] in 'smh':
+                ns = int(value[:-1]) * {'s': 1, 'm': 60, 'h': 3600}[value[-1]] * 10**9
+                return 'duration', _integer(ns, 'budget nanoseconds')
+            return 'count', int(value)
+    except ValueError as error:
+        raise ValueError('invalid budget') from error
+    raise ValueError('invalid budget')
 
 
 def validate_device(device):

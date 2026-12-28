@@ -178,7 +178,7 @@ class PreparedKLTests(unittest.TestCase):
             config = dict(bin_dir=tmp,execution=dict(threads=1),
                           limits=dict(timeout_seconds=10,max_output_bytes=1<<20))
             def reopen():
-                run = Run(config,root,'quick',0)
+                run = Run(config,root,'2',0)
                 run.devices = [dict(index=i) for i in range(2)]
                 run.oracle = SimpleNamespace(gpu=run.devices[0],policy={'gpu':run.devices[0]})
                 run.run = dict(checksum='run')
@@ -234,7 +234,7 @@ def physical(binaries):
         root = d/'run'
         root.mkdir()
         stack.enter_context(selection_lock(root))
-        run = Run(config,root,'standard',time.monotonic_ns())
+        run = Run(config,root,'8',time.monotonic_ns())
         run.control()
         run.work = root/'physical'
         run.work.mkdir()

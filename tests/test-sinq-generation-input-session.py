@@ -125,12 +125,17 @@ class GenerationSessionTests(unittest.TestCase):
         from tools.sinq.optimizer.run_state import checkpoint,load_checkpoint
         from tools.sinq.optimizer.resources import atomic_write,canonical_json
         identity=dict(checksum='a'*64,generation_identity_sha256=first['generation_identity_sha256'])
-        saved=checkpoint(identity,'standard',1,first,dict(committed_rung=2))
+        from tools.sinq.optimizer.selector import SCREEN
+        ledger = [dict(label='stock',ctx_limit=0),dict(label='G1',ctx_limit=0)]
+        ledger.extend(dict(label=name,ctx_limit=SCREEN) for name in ('G1','G2','depth_AB'))
+        saved=checkpoint(identity,'8',1,first,dict(ledger=ledger))
         path=self.d/'progress.json'
         atomic_write(path,canonical_json(saved),max_bytes=4096)
-        self.assertEqual(load_checkpoint(path,identity,first,'thorough'),saved)
-        with self.assertRaises(ValueError):load_checkpoint(path,identity,extended,'standard')
-        with self.assertRaises(ValueError):load_checkpoint(path,identity,first,'quick')
+        self.assertEqual(load_checkpoint(path,identity,first,'26'),saved)
+        with self.assertRaises(ValueError):load_checkpoint(path,identity,extended,'8')
+        self.assertEqual(load_checkpoint(path,identity,first,'3'),saved)
+        with self.assertRaisesRegex(ValueError,'^budget smaller than committed progress$'):
+            load_checkpoint(path,identity,first,'2')
         config=dict(candidate_manifest=self.output/('snapshot-'+first['checksum']+'.json'),
                     source_gguf=self.config['source'],assignment=first['assignments'][0],
                     native_loader=Path(self.config['bin_dir'])/('llama-sinq-model.exe' if os.name=='nt' else 'llama-sinq-model'),

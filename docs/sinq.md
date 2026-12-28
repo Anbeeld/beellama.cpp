@@ -241,7 +241,7 @@ containing the binaries. Add `-DGGML_CUDA=ON` for CUDA.
 ```sh
 cmake -B build-sinq -DLLAMA_BUILD_SINQ_OPTIMIZER=ON
 cmake --build build-sinq --target llama-quantize llama-perplexity llama-sinq-native llama-sinq-model llama-sinq-groupwise
-python -m tools.sinq.optimizer.cli inputs.json --output run --budget quick
+python -m tools.sinq.optimizer.cli inputs.json --output run --budget 6
 ```
 
 ### Selector inputs
@@ -293,21 +293,31 @@ Adjust the resource limits to fit the model, corpus and available storage.
 
 ### Budget and selection
 
-Choose one `--budget quick|standard|thorough|DURATION`. Named budgets cap the
-priority ladder. Each longer tier includes the earlier work.
+The optional `--budget [N|DURATION]` defaults to `6`. Any integer `N >= 1`
+caps the number of unique candidates screened. Duplicate assignments, full
+stock scoring and full confirmations do not consume this count.
 
-| Budget | Additional work |
+| Count | Work in proposal order |
 | --- | --- |
-| `quick` | Measure full stock KLD and screen two global recipes based on each tensor's actual codec. |
-| `standard` | Mix the first two recipes by depth and block type in both directions, then try two more global recipes. |
-| `thorough` | Try replacements across eight layer bands using the leading globals, then try two more globals. |
-| Duration | Follow the same ladder for a positive integer number of seconds, minutes or hours, e.g. `90s`, `15m` or `2h`. |
+| `2` | Screen global recipes G1 and G2 for a fast comparison. Use `1` for G1 alone. |
+| `6` (default) | Add four mixes by depth and block type in both directions. These reuse quantized tensors without further quantization. |
+| `8` | Add global recipes G3 and G4. |
+| `26` | Run the full ladder with two alternatives per layer band across eight bands, then G5 and G6. |
 
-The selector skips duplicate assignments and can stop after two consecutive
-non-improving rungs from rung three onward. A duration includes setup and
-reserves time for full confirmation and publication. A cold run can reject a
-short budget before starting. Use a private output directory. Resume with
-unchanged inputs and the same command to reuse verified progress.
+A count can stop partway through a pair or band. If assignments repeat,
+the same count can reach later rungs. The search stops on exhaustion or
+a plateau. Starting with rung three, two consecutive rungs that screen
+new candidates without sufficient improvement trigger a plateau.
+
+For a wall-clock cap, use a positive duration such as `90s`, `15m`, `30m`,
+`1h` or `2h`. Allow more than the fixed cost of control, full confirmation
+and publication so at least one donor can be generated and screened. A cold
+run can reject a short duration before starting.
+
+Use a private output directory. Repeat the command with unchanged inputs
+to reopen a completed result, or increase the count to reuse generations,
+screens and full confirmations. A count below the number of committed
+screens is rejected.
 
 Screening uses `llama-perplexity --ppl-full --kl-divergence` with
 `--ppl-full-ctx-limit 8192`. The limit keeps the first N prediction positions
