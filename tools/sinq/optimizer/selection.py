@@ -27,7 +27,7 @@ from .provenance import candidate_for
 from .resources import io_deadline, atomic_write, canonical_json, digest, file_digest
 from .run_state import selection_identity, selection_lock
 from .schemas import parse_budget, read_json
-from .selector import CAPS, PRIORS, SCREEN, State, direct_recipe, ladder
+from .selector import CAPS, INSUFFICIENT_BUDGET, PRIORS, SCREEN, State, direct_recipe, ladder
 
 
 def teacher_tokens(config, timer, vocab):
@@ -76,6 +76,20 @@ class Budget:
         shutdown = self.upper('shutdown') if 'shutdown' in self.bounds else 0
         tail = self.upper('publish') + shutdown + slots*self.upper('full')
         return (self.deadline-self.clock())/1e9 >= batch+tail
+
+    def calibrate(self, stock):
+        # Older checkpoints only timed the native scorer inside canonical().
+        seconds = max(stock.get('canonical_seconds',0),stock['wall_seconds'])
+        self.bounds['full'] = max(self.bounds['full'],1.25*seconds)
+        # Allow one cold generation for independent assembly, export and hashing.
+        self.bounds['publish'] = max(self.bounds['publish'],1.35*seconds+self.bounds['generate'])
+        self.capacity()
+
+    def capacity(self):
+        # A restored reservation or an unexpectedly slow screen can leave fewer slots.
+        while self.slots > 1 and not self.fits(0,self.slots):
+            self.slots -= 1
+        return self.slots
 
     def admit(self, label, rung, count, *, generated=0):
         if self.deadline is None:
@@ -218,7 +232,7 @@ class Run:
         reopening = prior and prior['budget']==self.budget and (
             self.root/f"result-{prior['attempt']:06d}").is_dir()
         if not reopening and not timer.fits(mandatory,1):
-            raise TimeoutError('insufficient budget for control, one donor, confirmation and publication')
+            raise TimeoutError(INSUFFICIENT_BUDGET)
 
     def control(self):
         c, timer = self.config,self.timer
@@ -652,10 +666,15 @@ class Run:
             self.records = {x['id']:x for x in self.ledger}
             if not self.ledger:
                 state_id = self.lock['baseline_sha256']
-                self.commit('stock',0,0,state_id,{},self.canonical(self.stock,state_id,0))
+                start = self.timer.clock()
+                stock = self.canonical(self.stock,state_id,0)
+                stock['canonical_seconds'] = (self.timer.clock()-start)/1e9
+                self.commit('stock',0,0,state_id,{},stock)
             if (self.ledger[0]['label']!='stock' or self.ledger[0]['ctx_limit']!=0
                     or self.ledger[0]['state_id']!=self.lock['baseline_sha256']):
                 raise ValueError('missing full stock evidence')
+        if self.timer.deadline:
+            self.timer.calibrate(self.ledger[0]['execution'])
         self.checkpoint()
         committed = {x['label'] for x in self.ledger if x['ctx_limit']==SCREEN}
         if self.buffered:
@@ -684,7 +703,7 @@ class Run:
             confirmed = {x['state_id']:x['score'] for x in self.ledger
                          if x['ctx_limit']==0 and x['label']!='stock'}
             winner,report = ladder(self.inventory,self.run['checksum'],self.budget,self.generate,
-                                   self.evaluate,admit,lambda:self.timer.slots,confirmed)
+                                   self.evaluate,admit,self.timer.capacity,confirmed)
             if self.pool:
                 self.errors.extend(self.pool.failures)
             with self.timer.measure('shutdown'):

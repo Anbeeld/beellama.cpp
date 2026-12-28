@@ -84,6 +84,84 @@ class LadderTests(unittest.TestCase):
         self.generated,self.trials,self.cache = [],[],{}
         self.waves = []
 
+    def timed_run(self,budget):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = dict(bin_dir=tmp.name,execution=dict(threads=4,context=65536),
+                      limits=dict(timeout_seconds=3600,max_output_bytes=10**10))
+        run = Run(config,Path(tmp.name),budget,0)
+        now = 0
+        def spend(seconds):
+            nonlocal now
+            now += seconds*10**9
+
+        run.timer.clock = lambda: now
+        run.devices = [0,1]
+        run.inventory = self.inventory
+        run.run = dict(checksum='run')
+        run.lock = dict(baseline_sha256='stock')
+        run.stock = run.root/'stock.gguf'
+        def control():
+            run.admit_control(8670000000,147601497864,False)
+            spend(300)
+
+        def canonical(model,state_id,limit):
+            self.assertEqual((model,state_id,limit),(run.stock,'stock',0))
+            spend(300)
+            return dict(ctx_limit=0,score=1.,wall_seconds=280)
+
+        def generate(label,spec):
+            with run.timer.measure('generate'):
+                spend(70)
+            return {n:label for n in spec}
+
+        def evaluate(batch,limit):
+            if not limit:
+                self.assertTrue(run.timer.fits(0,len(batch)))
+            for trial in batch:
+                with run.timer.measure('screen' if limit else 'full'):
+                    spend(50 if limit else 290)
+            return [1.]*len(batch)
+
+        def publish(winner,report):
+            spend(490)
+            self.assertLess(now,run.timer.deadline)
+            return report
+
+        run.control,run.canonical,run.generate = control,canonical,generate
+        run.evaluate,run.publish = evaluate,publish
+        run.qualify,run.verify_device,run.checkpoint = Mock(),Mock(),Mock()
+        run.key = lambda state,limit: (state,limit)
+        return run
+
+    def test_stock_calibrates_confirmation_and_publication(self):
+        for budget,slots in [('30m',1),('1h',4)]:
+            with self.subTest(budget=budget):
+                run = self.timed_run(budget)
+                report = run.execute()
+                self.assertEqual(run.timer.bounds['full'],375)
+                self.assertEqual(run.timer.upper('full'),362.5)
+                self.assertGreaterEqual(run.timer.upper('publish'),490)
+                self.assertEqual(report['stop_reason'],'deadline reserve')
+                self.assertEqual(report['reserved_slots'],slots)
+                self.assertEqual(len(report['confirmations']),min(3,slots))
+
+    def test_control_leaves_no_donor_budget(self):
+        run = self.timed_run('15m')
+        with self.assertRaisesRegex(TimeoutError,
+                '^insufficient budget for control, one donor, confirmation and publication$'):
+            run.execute()
+        self.assertEqual(run.timer.clock(),600*10**9)
+
+    def test_restored_native_stock_timing_caps_slots(self):
+        run = self.timed_run('30m')
+        run.control()
+        run.timer.slots = 4
+        run.timer.calibrate(dict(wall_seconds=300))
+        self.assertEqual(run.timer.capacity(),2)
+        self.assertEqual(run.timer.upper('full'),375)
+        self.assertGreaterEqual(run.timer.upper('publish'),490)
+
     def search(self,tier,scores=None,full=None,interrupt=None,admit=lambda *_:True):
         def generate(label,spec):
             self.generated.append(label)

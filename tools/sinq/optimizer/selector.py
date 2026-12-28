@@ -6,6 +6,8 @@ from collections import Counter
 from .resources import canonical_json, digest
 from .schemas import parameters
 
+INSUFFICIENT_BUDGET = 'insufficient budget for control, one donor, confirmation and publication'
+
 
 @dataclass(frozen=True)
 class State:
@@ -189,6 +191,8 @@ def ladder(inventory, provenance, tier, generate, evaluate, admit, slots, confir
                 break
 
     if not globals_:
+        if stop == 'deadline reserve':
+            raise TimeoutError(INSUFFICIENT_BUDGET)
         raise ValueError('no screened conditioned global')
     capacity = slots()
     finalists = globals_[:min(2 if last == 1 else 3, capacity)]
