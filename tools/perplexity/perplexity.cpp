@@ -2391,7 +2391,10 @@ bool perplexity_full(llama_context * ctx, const common_params & params, uint64_t
         screened ? " screened" : "", (unsigned long long) token_count, (unsigned long long) predictions,
         n_ctx, n_batch, llama_n_ubatch(ctx));
     for (size_t first = 0; first < tokens.size() - 1; ) {
-        const auto [position, count, next] = layout.next_batch(first, n_ctx, prefix, n_batch);
+        const auto step = layout.next_batch(first, n_ctx, prefix, n_batch);
+        const int position = step.position;
+        const int count = step.count;
+        const uint64_t next = step.next;
         if (position == 0) {
             llama_memory_clear(llama_get_memory(ctx), true);
         }
